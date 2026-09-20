@@ -134,6 +134,7 @@ def test_lowestbin_v2_returns_price_auctioneer_uuid_and_item_name(tmp_path: Path
                 "price": 98_000_000.0,
                 "auctioneerUuid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 "item_name": "Hyperion",
+                "count": 1,
                 "avg7d": 98_000_000,
                 "avg30d": 98_000_000,
             },
@@ -141,6 +142,7 @@ def test_lowestbin_v2_returns_price_auctioneer_uuid_and_item_name(tmp_path: Path
                 "price": 23_437.5,
                 "auctioneerUuid": "cccccccccccccccccccccccccccccccc",
                 "item_name": "True Essence",
+                "count": 64,
                 "avg7d": 23_438,
                 "avg30d": 23_438,
             },
@@ -186,6 +188,7 @@ def test_lowestbin_v2_falls_back_to_item_key_when_item_name_is_blank(tmp_path: P
                 "price": 98_000_000.0,
                 "auctioneerUuid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 "item_name": "HYPERION",
+                "count": 1,
                 "avg7d": 98_000_000,
                 "avg30d": 98_000_000,
             }
@@ -2430,6 +2433,22 @@ def test_standalone_marketguard_app_disables_docs_when_configured() -> None:
     assert openapi_response.status_code == 404
 
 
+def test_lowestbin_index_keeps_the_stack_size_of_the_cheapest_per_unit_listing() -> None:
+    builder = service_module.LowestBinIndexBuilder()
+    builder.add_page(
+        [
+            _auction("SHINY_ORB", 42_000, item_name="Shiny Orb", auctioneer="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            _auction("SHINY_ORB", 300_000, count=64, item_name="Shiny Orb", auctioneer="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        ]
+    )
+
+    index = builder.build()
+
+    assert index.lowest_bins["SHINY_ORB"] == 4_687.5
+    assert index.metadata.stack_counts["SHINY_ORB"] == 64
+    assert index.metadata.auctioneer_uuids["SHINY_ORB"] == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
 def test_resolve_auction_item_supports_special_moulberry_keys() -> None:
     enchanted_book = _auction(
         "ENCHANTED_BOOK",
@@ -2673,12 +2692,14 @@ class _MemoryMarketGuardStorage:
         *,
         auctioneer_uuids: Mapping[str, str],
         item_names: Mapping[str, str],
+        stack_counts: Mapping[str, int] | None = None,
     ) -> None:
         normalized_items = dict(snapshot.items)
         self._lowestbin_snapshot = StoredLowestBinSnapshot(
             snapshot=replace(snapshot, items=normalized_items, is_stale=False),
             auctioneer_uuids={str(key): str(value) for key, value in auctioneer_uuids.items()},
             item_names={str(key): str(value) for key, value in item_names.items()},
+            stack_counts={str(key): int(value) for key, value in (stack_counts or {}).items()},
         )
         if snapshot.snapshot_last_updated in self._processed_snapshots:
             return

@@ -24,6 +24,8 @@ class LowestBinSnapshotMetadata:
 
     auctioneer_uuids: dict[str, str]
     item_names: dict[str, str]
+    # stack size of the listing that set the (per-unit) Lowest BIN, e.g. 64 for "64x Shiny Orb for 300k"
+    stack_counts: dict[str, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +45,7 @@ class LowestBinIndexBuilder:
     currently in flight.
     """
 
-    __slots__ = ("lowest_bins", "auctioneer_uuids", "item_names", "total_bin_auctions")
+    __slots__ = ("lowest_bins", "auctioneer_uuids", "item_names", "stack_counts", "total_bin_auctions")
 
     def __init__(self) -> None:
         self.reset()
@@ -52,6 +54,7 @@ class LowestBinIndexBuilder:
         self.lowest_bins: dict[str, float] = {}
         self.auctioneer_uuids: dict[str, str] = {}
         self.item_names: dict[str, str] = {}
+        self.stack_counts: dict[str, int] = {}
         self.total_bin_auctions = 0
 
     def add_page(self, auctions: list[dict[str, Any]]) -> None:
@@ -63,6 +66,7 @@ class LowestBinIndexBuilder:
             metadata=LowestBinSnapshotMetadata(
                 auctioneer_uuids=self.auctioneer_uuids,
                 item_names=self.item_names,
+                stack_counts=self.stack_counts,
             ),
             total_bin_auctions=self.total_bin_auctions,
         )
@@ -80,6 +84,7 @@ def fold_auctions_into_index(auctions: list[dict[str, Any]], accumulator: Lowest
     lowest_bins = accumulator.lowest_bins
     auctioneer_uuids = accumulator.auctioneer_uuids
     item_names = accumulator.item_names
+    stack_counts = accumulator.stack_counts
     page_bin_auctions = 0
 
     for auction in auctions:
@@ -101,6 +106,7 @@ def fold_auctions_into_index(auctions: list[dict[str, Any]], accumulator: Lowest
                 lowest_bins[item_key] = resolved_item.unit_price
                 auctioneer_uuids[item_key] = auctioneer_uuid
                 item_names[item_key] = _parse_item_name(auction.get("item_name"), item_key)
+                stack_counts[item_key] = resolved_item.count
 
     accumulator.total_bin_auctions += page_bin_auctions
 
@@ -191,6 +197,7 @@ class LowestBinService:
                 price=price,
                 auctioneer_uuid=auctioneer_uuid,
                 item_name=_lookup_item_name(metadata, item_key),
+                stack_count=metadata.stack_counts.get(item_key, 1),
                 avg_7d=None if average_window is None else average_window.avg_7d,
                 avg_30d=None if average_window is None else average_window.avg_30d,
             )
@@ -295,6 +302,7 @@ class LowestBinService:
                 snapshot,
                 auctioneer_uuids=metadata.auctioneer_uuids,
                 item_names=metadata.item_names,
+                stack_counts=metadata.stack_counts,
             )
         except MarketGuardStorageError:
             logger.exception(
@@ -308,6 +316,7 @@ def _metadata_from_stored(stored: StoredLowestBinSnapshot) -> LowestBinSnapshotM
     return LowestBinSnapshotMetadata(
         auctioneer_uuids=dict(stored.auctioneer_uuids),
         item_names=dict(stored.item_names),
+        stack_counts=dict(stored.stack_counts),
     )
 
 

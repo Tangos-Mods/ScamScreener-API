@@ -65,6 +65,7 @@ class LowestBinV2Entry:
     item_name: str
     avg_7d: float | None
     avg_30d: float | None
+    stack_count: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +95,7 @@ class LowestBinV2Product(BaseModel):
     price: float = Field(..., examples=[98000000.0])
     auctioneerUuid: str = Field(..., examples=["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"])
     item_name: str = Field(..., examples=["Hyperion"])
+    count: int = Field(1, description="Stack size of the listing that set the per-unit price.", examples=[64])
     avg7d: int | None = Field(None, examples=[97500000])
     avg30d: int | None = Field(None, examples=[96000000])
 

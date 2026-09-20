@@ -18,6 +18,7 @@ _PET_LEVEL_PATTERN = re.compile(r"\[Lvl (?P<level>\d+)]", re.IGNORECASE)
 class ResolvedAuctionItem:
     keys: tuple[str, ...]
     unit_price: float
+    count: int
 
 
 def resolve_auction_item(auction: dict[str, Any]) -> ResolvedAuctionItem | None:
@@ -45,7 +46,7 @@ def resolve_auction_item(auction: dict[str, Any]) -> ResolvedAuctionItem | None:
     attribute_keys = _resolve_attribute_keys(internal_name, parsed_item.extra_attributes.get("attributes"))
     keys.extend(attribute_keys)
 
-    return ResolvedAuctionItem(keys=tuple(dict.fromkeys(keys)), unit_price=price)
+    return ResolvedAuctionItem(keys=tuple(dict.fromkeys(keys)), unit_price=price, count=max(1, int(parsed_item.count)))
 
 
 def _resolve_internal_name(extra_attributes: dict[str, Any]) -> str | None:

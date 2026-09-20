@@ -187,6 +187,7 @@ def register_marketguard_routes(
                     "price": entry.price,
                     "auctioneerUuid": entry.auctioneer_uuid,
                     "item_name": entry.item_name,
+                    "count": entry.stack_count,
                     "avg7d": _round_lowestbin_average(entry.avg_7d),
                     "avg30d": _round_lowestbin_average(entry.avg_30d),
                 }

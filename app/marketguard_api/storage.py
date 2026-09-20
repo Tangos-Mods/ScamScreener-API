@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
 from app.training_hub.infra import db
@@ -27,6 +27,7 @@ class StoredLowestBinSnapshot:
     snapshot: LowestBinSnapshot
     auctioneer_uuids: dict[str, str]
     item_names: dict[str, str]
+    stack_counts: dict[str, int] = field(default_factory=dict)
 
 
 def snapshot_day_from_last_updated(snapshot_last_updated: int) -> date:
@@ -56,8 +57,9 @@ class MarketGuardStorage:
         *,
         auctioneer_uuids: Mapping[str, str],
         item_names: Mapping[str, str],
+        stack_counts: Mapping[str, int] | None = None,
     ) -> None:
-        item_rows: list[tuple[str, float, str, str]] = []
+        item_rows: list[tuple[str, float, str, str, int]] = []
         for item_key, price in snapshot.items.items():
             normalized_item_key = str(item_key or "").strip()
             auctioneer_uuid = str(auctioneer_uuids.get(item_key, "") or "").strip().lower()
@@ -76,7 +78,8 @@ class MarketGuardStorage:
             if not math.isfinite(normalized_price) or normalized_price < 0:
                 logger.warning("Skipping MarketGuard Lowest BIN row for %s with non-finite price %r.", item_key, price)
                 continue
-            item_rows.append((normalized_item_key, normalized_price, auctioneer_uuid, item_name[:255]))
+            stack_count = max(1, int((stack_counts or {}).get(item_key, 1) or 1))
+            item_rows.append((normalized_item_key, normalized_price, auctioneer_uuid, item_name[:255], stack_count))
 
         snapshot_day = snapshot_day_from_last_updated(snapshot.snapshot_last_updated).isoformat()
         prune_before = (date.fromisoformat(snapshot_day) - timedelta(days=self._retention_days - 1)).isoformat()
@@ -124,10 +127,11 @@ class MarketGuardStorage:
                             item_key,
                             price,
                             auctioneer_uuid,
-                            item_name
+                            item_name,
+                            stack_count
                         ) VALUES
                         """,
-                        "(?, ?, ?, ?)",
+                        "(?, ?, ?, ?, ?)",
                         item_rows,
                     )
 
@@ -197,7 +201,7 @@ class MarketGuardStorage:
 
                 item_rows = connection.execute(
                     """
-                    SELECT item_key, price, auctioneer_uuid, item_name
+                    SELECT item_key, price, auctioneer_uuid, item_name, stack_count
                     FROM marketguard_lowestbin_current_items
                     ORDER BY item_key ASC
                     """
@@ -208,11 +212,13 @@ class MarketGuardStorage:
         items: dict[str, float] = {}
         auctioneer_uuids: dict[str, str] = {}
         item_names: dict[str, str] = {}
+        stack_counts: dict[str, int] = {}
         for row in item_rows:
             item_key = str(row["item_key"])
             items[item_key] = float(row["price"])
             auctioneer_uuids[item_key] = str(row["auctioneer_uuid"])
             item_names[item_key] = str(row["item_name"])
+            stack_counts[item_key] = max(1, int(row["stack_count"] or 1))
 
         snapshot = LowestBinSnapshot(
             generated_at=_epoch_millis_to_datetime(int(meta_row["generated_at_epoch_ms"])),
@@ -227,6 +233,7 @@ class MarketGuardStorage:
             snapshot=snapshot,
             auctioneer_uuids=auctioneer_uuids,
             item_names=item_names,
+            stack_counts=stack_counts,
         )
 
     def get_averages(
@@ -430,7 +437,8 @@ class MarketGuardStorage:
                 item_key VARCHAR(191) NOT NULL PRIMARY KEY,
                 price DOUBLE NOT NULL,
                 auctioneer_uuid CHAR(32) NOT NULL,
-                item_name VARCHAR(255) NOT NULL
+                item_name VARCHAR(255) NOT NULL,
+                stack_count INT NOT NULL DEFAULT 1
             )
             """,
             """
@@ -482,6 +490,12 @@ class MarketGuardStorage:
                     """
                     ALTER TABLE marketguard_bazaar_current_products
                     ADD COLUMN IF NOT EXISTS item_name VARCHAR(255) NOT NULL DEFAULT ''
+                    """
+                )
+                connection.execute(
+                    """
+                    ALTER TABLE marketguard_lowestbin_current_items
+                    ADD COLUMN IF NOT EXISTS stack_count INT NOT NULL DEFAULT 1
                     """
                 )
                 connection.commit()
