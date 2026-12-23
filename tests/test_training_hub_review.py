@@ -539,6 +539,27 @@ def test_a_case_that_was_updated_after_it_was_listed_is_not_approved(hub: Hub) -
     assert _case(hub, "case-1")["status"] == "submitted"
 
 
+def test_cases_that_were_only_sent_again_are_approved(hub: Hub) -> None:
+    _upload(hub, case_payload("case-1"), case_payload("case-2"))
+    listed = _as_listed(hub, "case-1", "case-2")
+    _upload(hub, case_payload("case-1"), case_payload("case-2"), case_payload("case-3"))
+
+    assert _approve_training_cases(hub.settings.database_path, listed) == (list(listed), 0)
+
+
+@pytest.mark.parametrize(("newer", "expected"), [("same chat", "approved"), ("another chat", "submitted")])
+def test_deleting_an_upload_only_stops_the_approval_if_the_chat_changes(hub: Hub, newer: str, expected: str) -> None:
+    alice = hub.add_user("alice")
+    _upload(hub, case_payload("case-1", "same chat"), user_id=alice)
+    upload = _upload(hub, case_payload("case-1", newer), case_payload("case-2"), user_id=alice)
+    listed = _as_listed(hub, "case-1")
+
+    _delete_user_upload(hub.settings, alice, int(upload["upload_id"]))
+    _approve_training_cases(hub.settings.database_path, listed)
+
+    assert _case(hub, "case-1")["status"] == expected
+
+
 def test_cases_that_no_longer_wait_are_not_approved_together_with_others(hub: Hub) -> None:
     names = ("waiting", "approved", "rejected", "emptied", "deleted")
     _upload(hub, *[case_payload(name) for name in names])

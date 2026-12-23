@@ -524,7 +524,6 @@ def _rebuild_training_cases(
     somebody else when the owner has none left. Reviews stay unless the content changes. Tombstones of rejected
     cases stay: they hold no content and block its return.
     """
-    now = _now_utc_iso()
     updated = 0
     deleted = 0
     accounts_by_client = {
@@ -586,11 +585,10 @@ def _rebuild_training_cases(
             connection.execute(
                 f"""
                 UPDATE training_cases
-                SET source_upload_id = ?, created_by_user_id = ?, created_by_client_identity_id = ?, created_at = ?,
-                    updated_at = ?
+                SET source_upload_id = ?, created_by_user_id = ?, created_by_client_identity_id = ?, created_at = ?
                 WHERE id IN ({_placeholders(len(row_ids))})
                 """,
-                (*origin, now, *row_ids),
+                (*origin, *row_ids),
             )
         _restore_case_content(connection, content_by_entry)
     return {"updated": updated, "deleted": deleted}
@@ -620,10 +618,10 @@ def _restore_case_content(connection, training_case_ids_by_entry: dict[int, int]
             connection.execute(
                 """
                 UPDATE training_cases
-                SET status = ?, label = ?, outcome = ?, tag_ids_json = ?, payload_json = ?
+                SET updated_at = ?, status = ?, label = ?, outcome = ?, tag_ids_json = ?, payload_json = ?
                 WHERE id = ?
                 """,
-                (status, label, str(entry["outcome"]), str(entry["tag_ids_json"]), payload_json, row_id),
+                (_now_utc_iso(), status, label, str(entry["outcome"]), str(entry["tag_ids_json"]), payload_json, row_id),
             )
 
 

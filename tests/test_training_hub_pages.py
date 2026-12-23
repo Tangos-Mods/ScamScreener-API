@@ -442,12 +442,12 @@ def test_a_case_that_was_updated_in_the_meantime_is_left_out(settings: TrainingH
     page = admin.get("/admin/cases").text
     _upload(admin, _case("case-a", "a chat that nobody has seen"), _case("case-b", "two"))
 
-    response = _approve_selected(admin, page, "case-a", "case-c")
+    response = _approve_selected(admin, page, "case-a", "case-b", "case-c")
 
     page = _text(admin.get(response.headers["location"]).text)
-    assert "Approved 1 case." in page
+    assert "Approved 2 cases." in page
     assert "1 case was left out, because it was changed, rejected or deleted in the meantime." in page
-    assert _case_statuses(settings) == {"case-a": "submitted", "case-b": "submitted", "case-c": "approved"}
+    assert _case_statuses(settings) == {"case-a": "submitted", "case-b": "approved", "case-c": "approved"}
 
 
 def test_the_admin_is_told_how_many_cases_were_left_out(admin: TestClient) -> None:

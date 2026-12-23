@@ -487,7 +487,7 @@ These rules affect how the mod should serialize and resend files.
 - Whitespace between JSON tokens, blank lines, and the notation of a number, such as `1.5` or `1.50`, do not change that hash. Field order and line order do.
 - If a different client ID uploads the same cases, the upload is still accepted for that client ID. It is only linked internally as a duplicate of the first upload.
 - Case updates are keyed by `caseId`.
-- An unchanged case keeps its review. This includes a label that an admin corrected, so sending the complete file every time is fine.
+- An unchanged case keeps its review and the date of its last change. This includes a label that an admin corrected, so sending the complete file every time is fine.
 - Changed content for a known `caseId` replaces the stored case. It needs a new review when the text of a message changed, or when the case was approved with another label. A corrected label and a rejection stay as long as the chat is the same, for example when a new release of the mod exports more fields. Only the client ID that submitted the case first can change it, or another one linked to the same account. The server keeps its version when the change comes from somebody else.
 - A file that equals an older upload of the same client ID still returns `status=duplicate`, but its cases are applied again when a later upload had changed them. Taking back a change in the mod therefore reaches the server.
 - Do not include the same `caseId` multiple times in one file. Only the last line of that case counts.
