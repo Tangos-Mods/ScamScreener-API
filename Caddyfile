@@ -1,62 +1,36 @@
+# Passes a request on to one of the app containers.
+(backend) {
+	reverse_proxy {args[0]} {
+		header_up Host {host}
+		header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
+		header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
+	}
+}
+
 :80 {
-    encode zstd gzip
+	encode zstd gzip
 
-    @observability_blocked {
-        path /api/v1/health /api/v1/metrics /api/internal/* /internal/*
-        not remote_ip 127.0.0.1/32 ::1 private_ranges
-    }
-    respond @observability_blocked "Forbidden" 403
+	@observability_blocked {
+		path /api/v1/health /api/v1/metrics /api/internal/* /internal/*
+		not remote_ip 127.0.0.1/32 ::1 private_ranges
+	}
+	respond @observability_blocked "Forbidden" 403
 
-    @marketguard_api {
-        path /api/v2/lowestbin /api/v1/bazaar /api/v1/players /api/v1/ready
-    }
+	handle_path /market* {
+		import backend marketguard-hub:8082
+	}
 
-    handle_path /market* {
-        reverse_proxy marketguard-hub:8082 {
-            header_up Host {host}
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-            header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
-        }
-    }
+	@marketguard_api path /api/v2/lowestbin /api/v1/bazaar /api/v1/players /api/v1/player-finance /api/v1/ready
+	handle @marketguard_api {
+		import backend scamscreener-api:8081
+	}
 
-    @marketguard_docs {
-        path /docs /redoc /openapi.json
-    }
+	@marketguard_docs path /docs /redoc /openapi.json
+	handle @marketguard_docs {
+		import backend scamscreener-api:8081
+	}
 
-    @players_api {
-        method QUERY
-        path /api/v1/players
-    }
-
-    handle @marketguard_api {
-        reverse_proxy scamscreener-api:8081 {
-            header_up Host {host}
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-            header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
-        }
-    }
-
-    handle @marketguard_docs {
-        reverse_proxy scamscreener-api:8081 {
-            header_up Host {host}
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-            header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
-        }
-    }
-
-    handle @players_api {
-        reverse_proxy scamscreener-api:8081 {
-            header_up Host {host}
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-            header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
-        }
-    }
-
-    handle {
-        reverse_proxy scamscreener-hub:8080 {
-            header_up Host {host}
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-            header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
-        }
-    }
+	handle {
+		import backend scamscreener-hub:8080
+	}
 }

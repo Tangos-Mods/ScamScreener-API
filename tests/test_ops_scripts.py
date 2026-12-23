@@ -195,7 +195,7 @@ def test_caddyfile_routes_marketguard_hub() -> None:
     caddyfile = (Path(__file__).resolve().parents[1] / "Caddyfile").read_text(encoding="utf-8")
 
     assert "handle_path /market*" in caddyfile
-    assert "reverse_proxy marketguard-hub:8082" in caddyfile
+    assert "import backend marketguard-hub:8082" in caddyfile
     assert "/api/v1/ready" in caddyfile
 
 
