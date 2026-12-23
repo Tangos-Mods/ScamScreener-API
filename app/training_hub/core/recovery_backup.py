@@ -30,6 +30,7 @@ from typing import IO, Any
 from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
 from .common import _now_utc_iso
+from .storage_migrations import _allow_repeated_client_uploads
 from .stored_files import _FILES_LOCK
 
 logger = logging.getLogger(__name__)
@@ -471,6 +472,8 @@ def _restore_backup_archive(
             staged_dir.mkdir(exist_ok=True)
             staged_dir.chmod(0o700)
 
+        if _has_repeated_client_uploads(rows_dir / "uploads.jsonl"):
+            _allow_repeated_client_uploads(settings.database_path)
         with sqlite3.connect(settings.database_path) as connection:
             connection.row_factory = sqlite3.Row
             connection.execute("BEGIN IMMEDIATE")
@@ -710,6 +713,20 @@ def _insert_rows(connection, table: str, rows_path: Path, settings: TrainingHubS
         inserted += len(batch)
     connection.executemany("UPDATE uploads SET duplicate_of_upload_id = ? WHERE id = ?", duplicate_references)
     return inserted
+
+
+def _has_repeated_client_uploads(rows_path: Path) -> bool:
+    if not rows_path.exists():
+        return False
+    seen: set[tuple[Any, Any]] = set()
+    with rows_path.open("r", encoding="utf-8") as source:
+        for line in source:
+            row = json.loads(line)
+            key = (row.get("client_identity_id"), row.get("payload_sha256"))
+            if key[0] is not None and key in seen:
+                return True
+            seen.add(key)
+    return False
 
 
 def _insert_batch(connection, table: str, rows: list[dict[str, Any]]) -> None:

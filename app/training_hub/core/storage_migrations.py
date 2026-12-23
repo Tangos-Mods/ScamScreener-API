@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+from pathlib import Path
 
 from ..infra import db as sqlite3
 
@@ -184,3 +185,18 @@ def _ensure_unique_client_uploads(connection: sqlite3.Connection, indexes: dict[
         return
     drop = f"DROP INDEX {name}, " if is_unique is False else ""
     connection.execute(f"ALTER TABLE uploads {drop}ADD UNIQUE INDEX {name} (client_identity_id, payload_sha256)")
+
+
+def _allow_repeated_client_uploads(database_target: Path | str) -> None:
+    """Prepare for the backup of a hub that has the same upload twice, see _ensure_unique_client_uploads."""
+    name = "idx_uploads_client_identity_sha"
+    with sqlite3.connect(database_target) as connection:
+        if sqlite3._is_mariadb_dsn(database_target):
+            connection.execute(f"SET SESSION lock_wait_timeout = {_MARIADB_LOCK_WAIT_SECONDS}")
+            connection.execute(
+                f"ALTER TABLE uploads DROP INDEX {name}, ADD INDEX {name} (client_identity_id, payload_sha256)"
+            )
+        else:
+            connection.execute(f"DROP INDEX IF EXISTS {name}")
+            connection.execute(f"CREATE INDEX {name} ON uploads(client_identity_id, payload_sha256)")
+        connection.commit()

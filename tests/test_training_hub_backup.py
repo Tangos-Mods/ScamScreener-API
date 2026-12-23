@@ -22,6 +22,8 @@ from app.training_hub.core.recovery_backup import (
     _create_backup_archive,
     _restore_backup_archive,
 )
+from app.training_hub.core.storage import _init_database
+from app.training_hub.core.storage_migrations import _allow_repeated_client_uploads
 from app.training_hub.core.upload_workflow import _accept_training_upload
 from training_hub_support import Hub, case_payload, csrf_token, encode_cases, hub  # noqa: F401
 
@@ -174,6 +176,26 @@ def test_backup_of_the_first_release_can_be_restored(hub: Hub, tmp_path: Path) -
     after["tables"].pop("content_scrub_rules")
     before["tables"].pop("content_scrub_rules")
     assert after == before
+
+
+def test_backup_with_an_upload_that_is_stored_twice_can_be_restored(hub: Hub) -> None:
+    """Hubs that ran a release from before anonymous uploads can have such uploads, new hubs do not allow them."""
+    upload_id = _upload(hub, case_payload("case-1"), client_id="client-1")
+    _allow_repeated_client_uploads(hub.settings.database_path)
+    columns = ", ".join(column for column in hub.rows("SELECT * FROM uploads")[0] if column != "id")
+    hub.execute(f"INSERT INTO uploads ({columns}) SELECT {columns} FROM uploads WHERE id = ?", (upload_id,))
+    before = _snapshot(hub)
+    archive_path = Path(_create_backup_archive(hub.settings)["backup_path"])
+    hub.execute("DELETE FROM uploads WHERE id <> ?", (upload_id,))
+    if hub.driver == "sqlite":
+        hub.execute("DROP INDEX idx_uploads_client_identity_sha")
+    _init_database(hub.settings.database_path)
+
+    _restore_backup_archive(hub.settings, archive_path)
+
+    assert _snapshot(hub) == before
+    assert hub.scalar("SELECT COUNT(*) FROM uploads") == 2
+    _init_database(hub.settings.database_path)
 
 
 def test_restore_into_another_storage_directory(hub: Hub, tmp_path: Path) -> None:
