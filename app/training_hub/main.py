@@ -211,13 +211,10 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
     def _apply_no_store_headers(response, request: Request) -> None:
         path = request.url.path
         if (
-            path.startswith("/admin")
-            or path.startswith("/dashboard")
-            or path.startswith("/account")
-            or path.startswith("/auth/external")
-            or path.startswith("/api/v1/client/")
-            or path in {"/login"}
+            path.startswith(("/admin", "/dashboard", "/account", "/auth/external", "/api/v1/client/"))
             or "set-cookie" in response.headers
+            # Every page shows who is signed in and contains the CSRF token.
+            or response.headers.get("content-type", "").startswith("text/html")
         ):
             response.headers["Cache-Control"] = "no-store, max-age=0"
             response.headers["Pragma"] = "no-cache"

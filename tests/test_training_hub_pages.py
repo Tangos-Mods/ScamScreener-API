@@ -1,0 +1,133 @@
+"""Behavior that all or several pages share: caching, confirmation dialogs, the metrics stream and email logs."""
+
+from __future__ import annotations
+
+import re
+import smtplib
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.training_hub.routes import admin_analytics
+from app.training_hub.services import mailer
+
+from tests.training_hub_support import Hub, anonymous_upload, case_payload, csrf_token, encode_cases, hub  # noqa: F401
+
+SITES = Path(__file__).resolve().parents[1] / "sites"
+
+
+def test_pages_with_personal_content_are_never_cached(hub: Hub) -> None:
+    client = TestClient(hub.create_app())
+    client.get("/login")
+    hub.login(client, hub.add_user("alice"))
+    client.get("/dashboard")
+
+    for path in ("/legal-notice", "/privacy", "/dashboard", "/login"):
+        response = client.get(path)
+        assert response.headers["cache-control"] == "no-store, max-age=0", path
+
+    assert "no-store" not in client.get("/css/training-hub.css").headers.get("cache-control", "")
+
+
+def test_templates_have_no_inline_handlers_that_the_policy_blocks() -> None:
+    for template in SITES.glob("*.html"):
+        assert not re.search(r"\son[a-z]+\s*=\s*[\"']", template.read_text(encoding="utf-8")), template.name
+
+
+def test_deleting_a_case_asks_for_confirmation(hub: Hub) -> None:
+    client = TestClient(hub.create_app())
+    case_id = 'case-"><script>alert(1)</script>'
+    anonymous_upload(client, "123e4567-e89b-12d3-a456-426614174000", encode_cases(case_payload(case_id)))
+    hub.login(client, hub.add_user("owner", admin=True))
+
+    page = client.get(f"/admin/cases/{hub.scalar('SELECT id FROM training_cases')}").text
+
+    assert 'data-confirm="Delete case case-&#34;&gt;&lt;script&gt;alert(1)&lt;/script&gt;?"' in page
+    assert '<script src="/js/admin-confirm.js"></script>' in page
+    assert client.get("/js/admin-confirm.js").status_code == 200
+
+
+@pytest.mark.parametrize("change", ["session", "role"])
+def test_metrics_stream_ends_when_access_is_gone(hub: Hub, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    client = TestClient(hub.create_app())
+    admin = hub.add_user("owner", admin=True)
+    hub.login(client, admin)
+    snapshots = []
+
+    async def _snapshot(*_: Any) -> dict[str, int]:
+        snapshots.append(1)
+        assert len(snapshots) < 10, "The stream did not end."
+        if len(snapshots) == 2:
+            if change == "session":
+                hub.execute("UPDATE sessions SET revoked_at = '2026-01-01T00:00:00Z'")
+            else:
+                hub.execute("UPDATE users SET is_admin = 0 WHERE id = ?", (admin,))
+        return {"number": len(snapshots)}
+
+    async def _no_wait(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(admin_analytics, "_combined_live_api_metrics_snapshot", _snapshot)
+    monkeypatch.setattr(admin_analytics, "_STREAM_ACCESS_CHECK_SECONDS", 0)
+    monkeypatch.setattr(admin_analytics.asyncio, "sleep", _no_wait)
+
+    response = client.get("/admin/analytics/metrics/stream")
+
+    assert response.status_code == 200
+    assert response.text == 'event: snapshot\ndata: {"number":1}\n\nevent: snapshot\ndata: {"number":2}\n\n'
+
+
+class _RefusingServer:
+    def __init__(self, *_: Any, **__: Any) -> None:
+        pass
+
+    def __enter__(self) -> _RefusingServer:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        return None
+
+    def ehlo(self) -> None:
+        return None
+
+    def starttls(self, **_: Any) -> None:
+        return None
+
+    def send_message(self, message: Any) -> None:
+        raise smtplib.SMTPRecipientsRefused({message["To"]: (550, b"no such user alice@example.com")})
+
+
+def test_failed_deletion_email_keeps_the_address_out_of_the_log(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    site = hub.with_settings(smtp_host="mail.invalid", smtp_from_email="hub@example.com")
+    monkeypatch.setattr(mailer.smtplib, "SMTP", _RefusingServer)
+    client = TestClient(site.create_app())
+    alice = hub.add_user("alice")
+    hub.login(client, hub.add_user("owner", admin=True))
+
+    response = client.post(
+        f"/admin/users/{alice}/delete",
+        data={"csrf_token": csrf_token(client), "confirm_delete": "yes", "notify_user_email": "yes"},
+    )
+
+    assert "notification email could not be sent" in response.text
+    assert hub.scalar("SELECT COUNT(*) FROM users WHERE username = 'alice'") == 0
+    assert "SMTPRecipientsRefused, SMTP code 550" in caplog.text
+    assert "alice@example.com" not in caplog.text
+    details = hub.scalar("SELECT details FROM audit_logs WHERE action = 'user.delete.email.failed'")
+    assert "SMTPRecipientsRefused" in details and "alice@example.com" not in details
+
+
+@pytest.mark.parametrize("error", [ConnectionRefusedError("refused"), smtplib.SMTPServerDisconnected("closed"), TimeoutError()])
+def test_every_delivery_problem_becomes_one_error(hub: Hub, monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    def _fail(*_: Any, **__: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(mailer.smtplib, "SMTP", _fail)
+    site = hub.with_settings(smtp_host="mail.invalid", smtp_from_email="hub@example.com")
+
+    with pytest.raises(mailer.EmailDeliveryError, match=type(error).__name__):
+        mailer.send_account_deletion_email(site.settings, "alice@example.com", "alice", "2026-01-01T00:00:00Z")

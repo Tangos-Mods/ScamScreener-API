@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any
 
 import httpx
@@ -11,8 +12,12 @@ from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 
 from ..config.settings import TrainingHubSettings
 from ..core.rendering import _admin_context
+from ..core.session_auth import _current_user_from_request
 from ..http.live_api_metrics import live_api_metrics_snapshot, merge_live_api_metrics_snapshots
 from ..http.persistent_api_metrics import combine_live_and_persistent_api_metrics
+
+
+_STREAM_ACCESS_CHECK_SECONDS = 15
 
 
 async def _combined_live_api_metrics_snapshot(app: FastAPI, settings: TrainingHubSettings) -> dict[str, Any]:
@@ -122,6 +127,7 @@ def register_admin_analytics_routes(app: FastAPI, settings: TrainingHubSettings)
             return redirect
 
         async def event_stream():
+            next_check = time.monotonic() + _STREAM_ACCESS_CHECK_SECONDS
             while True:
                 payload = json.dumps(
                     await _combined_live_api_metrics_snapshot(request.app, settings),
@@ -131,6 +137,12 @@ def register_admin_analytics_routes(app: FastAPI, settings: TrainingHubSettings)
                 await asyncio.sleep(1)
                 if await request.is_disconnected():
                     break
+                if time.monotonic() >= next_check:
+                    # The page stays open for hours. End it when the session or the admin role is gone.
+                    current_user = await run_in_threadpool(_current_user_from_request, request, settings)
+                    if current_user is None or int(current_user["is_admin"]) != 1:
+                        break
+                    next_check = time.monotonic() + _STREAM_ACCESS_CHECK_SECONDS
 
         return StreamingResponse(
             event_stream(),

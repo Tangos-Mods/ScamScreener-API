@@ -20,7 +20,7 @@ from ..core.account_ops import _delete_user_account
 from ..core.common import _now_utc_iso
 from ..infra import db as sqlite3
 from ..config.settings import TrainingHubSettings
-from ..services.mailer import send_account_deletion_email
+from ..services.mailer import EmailDeliveryError, send_account_deletion_email
 from .admin_utils import request_meta as _request_meta
 
 logger = logging.getLogger(__name__)
@@ -357,10 +357,10 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                 )
                 notice = f"{notice} Notification email sent to {deleted_email}."
             except Exception as exc:
+                reason = str(exc) if isinstance(exc, EmailDeliveryError) else f"Error type: {type(exc).__name__}."
                 logger.exception(
-                    "Account deletion notification email failed for deleted user_id=%s recipient=%s.",
+                    "Account deletion notification email failed for deleted user_id=%s.",
                     int(result["target_id"]),
-                    deleted_email,
                 )
                 await run_in_threadpool(
                     _create_audit_log,
@@ -371,7 +371,7 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                     target_id=int(result["target_id"]),
                     details=(
                         f"Failed to send account deletion notification email for deleted user {deleted_name}. "
-                        f"Error type: {type(exc).__name__}."
+                        f"{reason}"
                     ),
                     source_ip=source_ip,
                     user_agent=user_agent,
