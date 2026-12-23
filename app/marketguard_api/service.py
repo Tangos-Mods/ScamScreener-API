@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from .client import HypixelAuctionClient, HypixelBazaarClient
 from .config import MarketGuardSettings
@@ -22,10 +22,12 @@ from .storage import (
 
 logger = logging.getLogger(__name__)
 
+SnapshotT = TypeVar("SnapshotT", StoredLowestBinSnapshot, BazaarSnapshot)
+
 
 @dataclass(frozen=True, slots=True)
-class LowestBinSnapshotMetadata:
-    """Per-item metadata belonging to exactly one Lowest BIN snapshot."""
+class LowestBinIndexMetadata:
+    """Details of the listing that set each price, by item key."""
 
     auctioneer_uuids: dict[str, str]
     item_names: dict[str, str]
@@ -36,7 +38,7 @@ class LowestBinSnapshotMetadata:
 @dataclass(frozen=True, slots=True)
 class LowestBinIndex:
     lowest_bins: dict[str, float]
-    metadata: LowestBinSnapshotMetadata
+    metadata: LowestBinIndexMetadata
     total_bin_auctions: int
 
 
@@ -83,7 +85,7 @@ class LowestBinIndexBuilder:
             )
         return LowestBinIndex(
             lowest_bins=dict(sorted(self.lowest_bins.items(), key=lambda item: item[0].lower())),
-            metadata=LowestBinSnapshotMetadata(
+            metadata=LowestBinIndexMetadata(
                 auctioneer_uuids=self.auctioneer_uuids,
                 item_names=self.item_names,
                 stack_counts=self.stack_counts,
@@ -170,16 +172,21 @@ class _IndexingPageConsumer:
         return self._builder.build()
 
 
-class LowestBinService:
+class _SnapshotService(Generic[SnapshotT]):
+    """Serving and refresh policy shared by the two market datasets."""
+
+    # Dataset name as it appears in log messages.
+    _dataset: str
+
     def __init__(
         self,
         settings: MarketGuardSettings,
-        client: HypixelAuctionClient | None = None,
-        clock: Callable[[], float] | None = None,
-        storage: MarketGuardStorage | None = None,
+        client: HypixelAuctionClient | HypixelBazaarClient,
+        clock: Callable[[], float] | None,
+        storage: MarketGuardStorage | None,
     ) -> None:
         self._settings = settings
-        self._client = client or HypixelAuctionClient(settings)
+        self._client = client
         self._clock = clock or _utc_epoch_seconds
         self._storage = storage or MarketGuardStorage(settings.database_url, settings.history_retention_days)
         self._lock = asyncio.Lock()
@@ -188,6 +195,21 @@ class LowestBinService:
         # costs tens of seconds, and paying it inside a request is what turned
         # a slow refresh into an outage for every other caller.
         self._inline_refresh_enabled = True
+
+    # What the datasets do differently. _read and _write block and run in a worker thread.
+
+    def _read(self) -> SnapshotT | None:
+        raise NotImplementedError
+
+    def _write(self, snapshot: SnapshotT) -> None:
+        raise NotImplementedError
+
+    async def _fetch(self) -> SnapshotT:
+        raise NotImplementedError
+
+    @staticmethod
+    def _as_stale(snapshot: SnapshotT) -> SnapshotT:
+        raise NotImplementedError
 
     @property
     def inline_refresh_enabled(self) -> bool:
@@ -202,30 +224,112 @@ class LowestBinService:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def get_lowest_bins(self) -> LowestBinSnapshot:
-        snapshot, _metadata = await self._load_snapshot()
+    async def _refresh(self) -> SnapshotT:
+        """Fetch a fresh snapshot from Hypixel and persist it.
+
+        Entry point for the background refresher. Serialized against inline
+        refreshes by the same lock so only one upstream fetch is ever in flight.
+        """
+        async with self._lock:
+            return await self._fetch_and_persist()
+
+    async def _load(self) -> SnapshotT:
+        """Serve the current snapshot, refreshing inline only when unavoidable.
+
+        The read path deliberately takes no lock: a stored snapshot is served
+        straight from MariaDB even while a refresh is running, so a slow Hypixel
+        fetch can never queue up client requests behind it.
+        """
+        now = self._clock()
+        stored = await asyncio.to_thread(self._read)
+        if stored is not None:
+            if _is_snapshot_fresh(stored, now, self._settings.cache_ttl_seconds):
+                return stored
+            if not self._inline_refresh_enabled and _can_serve_snapshot_stale(
+                stored,
+                now,
+                self._settings.stale_if_error_seconds,
+            ):
+                # The refresher is behind (Hypixel slow or down). Serving the
+                # last good snapshot beats making the caller wait for upstream.
+                return self._as_stale(stored)
+
+        async with self._lock:
+            # Another caller may have refreshed while we waited for the lock.
+            recheck_now = self._clock()
+            recheck = await asyncio.to_thread(self._read)
+            if recheck is not None and _is_snapshot_fresh(recheck, recheck_now, self._settings.cache_ttl_seconds):
+                return recheck
+
+            fallback = recheck if recheck is not None else stored
+            try:
+                return await self._fetch_and_persist()
+            except HypixelUpstreamError:
+                if fallback is None or not _can_serve_snapshot_stale(
+                    fallback,
+                    recheck_now,
+                    self._settings.stale_if_error_seconds,
+                ):
+                    raise
+                logger.warning(
+                    "Serving stale MarketGuard %s data from MariaDB after Hypixel refresh failure.",
+                    self._dataset,
+                )
+                return self._as_stale(fallback)
+
+    async def _fetch_and_persist(self) -> SnapshotT:
+        snapshot = await self._fetch()
+        try:
+            await asyncio.to_thread(self._write, snapshot)
+        except MarketGuardStorageError:
+            logger.exception(
+                "Failed to persist MarketGuard %s snapshot %s.",
+                self._dataset,
+                snapshot.snapshot_last_updated,
+            )
+            raise
         return snapshot
 
+
+class LowestBinService(_SnapshotService[StoredLowestBinSnapshot]):
+    _dataset = "Lowest BIN"
+
+    def __init__(
+        self,
+        settings: MarketGuardSettings,
+        client: HypixelAuctionClient | None = None,
+        clock: Callable[[], float] | None = None,
+        storage: MarketGuardStorage | None = None,
+    ) -> None:
+        super().__init__(settings, client or HypixelAuctionClient(settings), clock, storage)
+
+    async def refresh(self) -> LowestBinSnapshot:
+        return (await self._refresh()).snapshot
+
+    async def get_lowest_bins(self) -> LowestBinSnapshot:
+        return (await self._load()).snapshot
+
     async def get_lowest_bins_v2(self) -> LowestBinV2Snapshot:
-        snapshot, metadata = await self._load_snapshot()
-        anchor_day = snapshot_day_from_last_updated(snapshot.snapshot_last_updated)
+        stored = await self._load()
+        snapshot = stored.snapshot
         averages = await asyncio.to_thread(
             self._storage.get_averages,
             list(snapshot.items.keys()),
-            anchor_day=anchor_day,
+            anchor_day=snapshot_day_from_last_updated(snapshot.snapshot_last_updated),
         )
         items: dict[str, LowestBinV2Entry] = {}
 
         for item_key, price in snapshot.items.items():
-            auctioneer_uuid = _lookup_auctioneer_uuid(metadata, item_key, price)
-            if auctioneer_uuid is None:
+            auctioneer_uuid = stored.auctioneer_uuids.get(item_key)
+            if not auctioneer_uuid:
+                logger.warning("Missing auctioneer UUID for Lowest BIN key %s at price %s.", item_key, price)
                 continue
             average_window = averages.get(item_key)
             items[item_key] = LowestBinV2Entry(
                 price=price,
                 auctioneer_uuid=auctioneer_uuid,
-                item_name=_lookup_item_name(metadata, item_key),
-                stack_count=metadata.stack_counts.get(item_key, 1),
+                item_name=stored.item_names.get(item_key) or item_key,
+                stack_count=stored.stack_counts.get(item_key, 1),
                 avg_7d=None if average_window is None else average_window.avg_7d,
                 avg_30d=None if average_window is None else average_window.avg_30d,
             )
@@ -240,67 +344,22 @@ class LowestBinService:
             is_stale=snapshot.is_stale,
         )
 
-    async def refresh(self) -> LowestBinSnapshot:
-        """Fetch a fresh snapshot from Hypixel and persist it.
+    def _read(self) -> StoredLowestBinSnapshot | None:
+        return self._storage.read_lowestbin_snapshot()
 
-        Entry point for the background refresher. Serialized against inline
-        refreshes by the same lock so only one upstream fetch is ever in flight.
-        """
-        async with self._lock:
-            snapshot, metadata = await self._refresh_snapshot()
-            await self._persist_snapshot(snapshot, metadata)
-            return snapshot
+    def _write(self, snapshot: StoredLowestBinSnapshot) -> None:
+        self._storage.write_lowestbin_snapshot(
+            snapshot.snapshot,
+            auctioneer_uuids=snapshot.auctioneer_uuids,
+            item_names=snapshot.item_names,
+            stack_counts=snapshot.stack_counts,
+        )
 
-    async def _load_snapshot(self) -> tuple[LowestBinSnapshot, LowestBinSnapshotMetadata]:
-        """Serve the current snapshot, refreshing inline only when unavoidable.
+    @staticmethod
+    def _as_stale(snapshot: StoredLowestBinSnapshot) -> StoredLowestBinSnapshot:
+        return replace(snapshot, snapshot=replace(snapshot.snapshot, is_stale=True))
 
-        The read path deliberately takes no lock: a stored snapshot is served
-        straight from MariaDB even while a refresh is running, so a slow Hypixel
-        fetch can never queue up client requests behind it.
-        """
-        now = self._clock()
-        stored = await asyncio.to_thread(self._storage.read_lowestbin_snapshot)
-        if stored is not None:
-            metadata = _metadata_from_stored(stored)
-            if _is_snapshot_fresh(stored.snapshot, now, self._settings.cache_ttl_seconds):
-                return stored.snapshot, metadata
-            if not self._inline_refresh_enabled and _can_serve_snapshot_stale(
-                stored.snapshot,
-                now,
-                self._settings.stale_if_error_seconds,
-            ):
-                # The refresher is behind (Hypixel slow or down). Serving the
-                # last good snapshot beats making the caller wait for upstream.
-                return replace(stored.snapshot, is_stale=True), metadata
-
-        async with self._lock:
-            # Another caller may have refreshed while we waited for the lock.
-            recheck_now = self._clock()
-            recheck = await asyncio.to_thread(self._storage.read_lowestbin_snapshot)
-            if recheck is not None and _is_snapshot_fresh(
-                recheck.snapshot,
-                recheck_now,
-                self._settings.cache_ttl_seconds,
-            ):
-                return recheck.snapshot, _metadata_from_stored(recheck)
-
-            fallback = recheck if recheck is not None else stored
-            try:
-                snapshot, metadata = await self._refresh_snapshot()
-            except HypixelUpstreamError:
-                if fallback is not None and _can_serve_snapshot_stale(
-                    fallback.snapshot,
-                    recheck_now,
-                    self._settings.stale_if_error_seconds,
-                ):
-                    logger.warning("Serving stale MarketGuard Lowest BIN data from MariaDB after Hypixel refresh failure.")
-                    return replace(fallback.snapshot, is_stale=True), _metadata_from_stored(fallback)
-                raise
-
-            await self._persist_snapshot(snapshot, metadata)
-            return snapshot, metadata
-
-    async def _refresh_snapshot(self) -> tuple[LowestBinSnapshot, LowestBinSnapshotMetadata]:
+    async def _fetch(self) -> StoredLowestBinSnapshot:
         # Stream the auction house instead of collecting it: the payloads only
         # matter while they are being decoded, and holding all of them at once
         # is what made the host OOM-kill this process.
@@ -311,63 +370,25 @@ class LowestBinService:
             # Storing this would replace every known price with nothing and still report "ok".
             raise HypixelUpstreamError("Hypixel API returned an auction snapshot without usable BIN listings.")
 
-        snapshot = LowestBinSnapshot(
-            generated_at=_clock_datetime(self._clock()),
-            snapshot_last_updated=summary.last_updated,
-            total_pages=summary.total_pages,
-            total_auctions=summary.total_auctions,
-            total_bin_auctions=index.total_bin_auctions,
-            items=index.lowest_bins,
-            is_stale=False,
+        return StoredLowestBinSnapshot(
+            snapshot=LowestBinSnapshot(
+                generated_at=_clock_datetime(self._clock()),
+                snapshot_last_updated=summary.last_updated,
+                total_pages=summary.total_pages,
+                total_auctions=summary.total_auctions,
+                total_bin_auctions=index.total_bin_auctions,
+                items=index.lowest_bins,
+                is_stale=False,
+            ),
+            auctioneer_uuids=index.metadata.auctioneer_uuids,
+            item_names=index.metadata.item_names,
+            stack_counts=index.metadata.stack_counts,
         )
-        return snapshot, index.metadata
-
-    async def _persist_snapshot(
-        self,
-        snapshot: LowestBinSnapshot,
-        metadata: LowestBinSnapshotMetadata,
-    ) -> None:
-        try:
-            await asyncio.to_thread(
-                self._storage.write_lowestbin_snapshot,
-                snapshot,
-                auctioneer_uuids=metadata.auctioneer_uuids,
-                item_names=metadata.item_names,
-                stack_counts=metadata.stack_counts,
-            )
-        except MarketGuardStorageError:
-            logger.exception(
-                "Failed to persist Lowest BIN snapshot %s.",
-                snapshot.snapshot_last_updated,
-            )
-            raise
 
 
-def _metadata_from_stored(stored: StoredLowestBinSnapshot) -> LowestBinSnapshotMetadata:
-    return LowestBinSnapshotMetadata(
-        auctioneer_uuids=dict(stored.auctioneer_uuids),
-        item_names=dict(stored.item_names),
-        stack_counts=dict(stored.stack_counts),
-    )
+class BazaarService(_SnapshotService[BazaarSnapshot]):
+    _dataset = "bazaar"
 
-
-def _lookup_auctioneer_uuid(metadata: LowestBinSnapshotMetadata, item_key: str, price: float) -> str | None:
-    auctioneer_uuid = metadata.auctioneer_uuids.get(item_key)
-    if not auctioneer_uuid:
-        logger.warning("Missing auctioneer UUID for Lowest BIN key %s at price %s.", item_key, price)
-        return None
-    return auctioneer_uuid
-
-
-def _lookup_item_name(metadata: LowestBinSnapshotMetadata, item_key: str) -> str:
-    item_name = metadata.item_names.get(item_key)
-    if item_name:
-        return item_name
-    logger.warning("Missing item_name for Lowest BIN key %s.", item_key)
-    return item_key
-
-
-class BazaarService:
     def __init__(
         self,
         settings: MarketGuardSettings,
@@ -375,76 +396,25 @@ class BazaarService:
         clock: Callable[[], float] | None = None,
         storage: MarketGuardStorage | None = None,
     ) -> None:
-        self._settings = settings
-        self._client = client or HypixelBazaarClient(settings)
-        self._clock = clock or _utc_epoch_seconds
-        self._storage = storage or MarketGuardStorage(settings.database_url, settings.history_retention_days)
-        self._lock = asyncio.Lock()
-        self._inline_refresh_enabled = True
-
-    @property
-    def inline_refresh_enabled(self) -> bool:
-        return self._inline_refresh_enabled
-
-    def disable_inline_refresh(self) -> None:
-        self._inline_refresh_enabled = False
-
-    def enable_inline_refresh(self) -> None:
-        self._inline_refresh_enabled = True
-
-    async def aclose(self) -> None:
-        await self._client.aclose()
+        super().__init__(settings, client or HypixelBazaarClient(settings), clock, storage)
 
     async def refresh(self) -> BazaarSnapshot:
-        """Fetch fresh bazaar data from Hypixel and persist it."""
-        async with self._lock:
-            snapshot = await self._refresh_snapshot()
-            await self._persist_snapshot(snapshot)
-            return snapshot
+        return await self._refresh()
 
     async def get_bazaar(self) -> BazaarSnapshot:
-        now = self._clock()
-        cached = await asyncio.to_thread(self._storage.read_bazaar_snapshot)
-        if cached is not None:
-            if _is_snapshot_fresh(cached, now, self._settings.cache_ttl_seconds):
-                return cached
-            if not self._inline_refresh_enabled and _can_serve_snapshot_stale(
-                cached,
-                now,
-                self._settings.stale_if_error_seconds,
-            ):
-                return replace(cached, is_stale=True)
+        return await self._load()
 
-        async with self._lock:
-            recheck_now = self._clock()
-            recheck = await asyncio.to_thread(self._storage.read_bazaar_snapshot)
-            if recheck is not None and _is_snapshot_fresh(recheck, recheck_now, self._settings.cache_ttl_seconds):
-                return recheck
+    def _read(self) -> BazaarSnapshot | None:
+        return self._storage.read_bazaar_snapshot()
 
-            fallback = recheck if recheck is not None else cached
-            try:
-                snapshot = await self._refresh_snapshot()
-            except HypixelUpstreamError:
-                if fallback is not None and _can_serve_snapshot_stale(
-                    fallback,
-                    recheck_now,
-                    self._settings.stale_if_error_seconds,
-                ):
-                    logger.warning("Serving stale MarketGuard bazaar data from MariaDB after Hypixel refresh failure.")
-                    return replace(fallback, is_stale=True)
-                raise
+    def _write(self, snapshot: BazaarSnapshot) -> None:
+        self._storage.write_bazaar_snapshot(snapshot)
 
-            await self._persist_snapshot(snapshot)
-            return snapshot
+    @staticmethod
+    def _as_stale(snapshot: BazaarSnapshot) -> BazaarSnapshot:
+        return replace(snapshot, is_stale=True)
 
-    async def _persist_snapshot(self, snapshot: BazaarSnapshot) -> None:
-        try:
-            await asyncio.to_thread(self._storage.write_bazaar_snapshot, snapshot)
-        except MarketGuardStorageError:
-            logger.exception("Failed to persist MarketGuard bazaar snapshot %s.", snapshot.snapshot_last_updated)
-            raise
-
-    async def _refresh_snapshot(self) -> BazaarSnapshot:
+    async def _fetch(self) -> BazaarSnapshot:
         bazaar_snapshot = await self._client.fetch_snapshot()
         if not bazaar_snapshot.products:
             raise HypixelUpstreamError("Hypixel API returned a bazaar snapshot without usable products.")
@@ -530,12 +500,16 @@ def _clock_datetime(clock_value: float) -> datetime:
     return datetime.fromtimestamp(float(clock_value), tz=timezone.utc)
 
 
-def _is_snapshot_fresh(snapshot: LowestBinSnapshot | BazaarSnapshot, now_epoch_seconds: float, ttl_seconds: int) -> bool:
+def _is_snapshot_fresh(
+    snapshot: StoredLowestBinSnapshot | BazaarSnapshot,
+    now_epoch_seconds: float,
+    ttl_seconds: int,
+) -> bool:
     return (now_epoch_seconds - snapshot.generated_at.timestamp()) < ttl_seconds
 
 
 def _can_serve_snapshot_stale(
-    snapshot: LowestBinSnapshot | BazaarSnapshot,
+    snapshot: StoredLowestBinSnapshot | BazaarSnapshot,
     now_epoch_seconds: float,
     stale_if_error_seconds: int,
 ) -> bool:

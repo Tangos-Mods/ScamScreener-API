@@ -30,6 +30,14 @@ class StoredLowestBinSnapshot:
     item_names: dict[str, str]
     stack_counts: dict[str, int] = field(default_factory=dict)
 
+    @property
+    def generated_at(self) -> datetime:
+        return self.snapshot.generated_at
+
+    @property
+    def snapshot_last_updated(self) -> int:
+        return self.snapshot.snapshot_last_updated
+
 
 def snapshot_day_from_last_updated(snapshot_last_updated: int) -> date:
     try:
