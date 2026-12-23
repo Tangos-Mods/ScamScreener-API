@@ -45,7 +45,7 @@
         });
     });
     document.addEventListener("keydown", function (event) {
-        const question = document.querySelector(".ask[open]");
+        const question = event.target.closest(".ask[open]") || document.querySelector(".ask[open]");
         if (event.key === "Escape" && question) {
             closeQuestion(question);
         }
