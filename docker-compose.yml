@@ -128,6 +128,8 @@ services:
       - scamscreener_data:/app/data
     restart: unless-stopped
     init: true
+    # Running requests get 10 seconds (docker/entrypoint.sh), the rest is for a clean shutdown.
+    stop_grace_period: 15s
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -176,6 +178,7 @@ services:
       - scamscreener_data:/app/data:ro
     restart: unless-stopped
     init: true
+    stop_grace_period: 15s
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -210,6 +213,7 @@ services:
       SCAMSCREENER_EXTRA_TRUSTED_PROXIES: "172.31.255.10"
     restart: unless-stopped
     init: true
+    stop_grace_period: 15s
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m

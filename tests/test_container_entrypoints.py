@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from app.marketguard_api.main import create_marketguard_app
 from test_marketguard_api import _marketguard_settings, _noop_marketguard_services
@@ -109,6 +110,32 @@ def test_marketguard_hub_entrypoint_uses_market_app_mode(tmp_path: Path) -> None
     assert output["MARKETGUARD_TRUSTED_PROXIES"] == "127.0.0.1,172.31.255.10"
 
     assert output["UVICORN_ARGS"].startswith("app.marketguard_hub.main:create_app ")
+
+
+@pytest.mark.parametrize("mode", ["hub", "api", "market"])
+def test_app_stops_before_docker_kills_it(tmp_path: Path, mode: str) -> None:
+    """An open live metrics page is a response without an end; uvicorn waited for it until it was killed."""
+    services = yaml.safe_load((_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+    [service] = [
+        service
+        for service in services.values()
+        if isinstance(service["environment"], dict) and service["environment"].get("SCAMSCREENER_APP_MODE") == mode
+    ]
+    output = _run_entrypoint(
+        tmp_path,
+        {
+            "SCAMSCREENER_APP_MODE": mode,
+            "SCAMSCREENER_DB_MANAGED": "true",
+            "MARKETGUARD_REDIS_ENABLED": "false",
+            "TRAINING_HUB_SECRET_KEY": "x" * 32,
+        },
+        [],
+    )
+
+    timeout = re.search(r"--timeout-graceful-shutdown (\d+)(?: |$)", output["UVICORN_ARGS"])
+    assert timeout is not None
+    # After the running requests the app still has to store its metrics and stop its workers.
+    assert int(timeout.group(1)) + 5 <= int(service["stop_grace_period"].removesuffix("s"))
 
 
 @pytest.mark.parametrize("service", ["mariadb", "redis"])
