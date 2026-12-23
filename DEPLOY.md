@@ -433,6 +433,8 @@ docker compose restart marketguard-hub
 docker compose restart caddy
 ```
 
+The app containers finish running requests for up to 10 seconds before they stop. An open "Live metrics" page always uses up that time and leaves a harmless `CancelledError` in the log.
+
 ## 16) Stop Without Deleting Data
 
 ```bash

@@ -217,4 +217,8 @@ case "${APP_MODE}" in
         ;;
 esac
 
-exec uvicorn "${module_target}" --factory --host "${HOST}" --port "${PORT_VALUE}" --workers "${WORKERS}"
+# An open live metrics page is a response that never ends. Without a limit uvicorn waits for it until
+# Docker kills the process, before the app could store its metrics and stop its workers.
+# Has to stay well below stop_grace_period in docker-compose.yml.
+exec uvicorn "${module_target}" --factory --host "${HOST}" --port "${PORT_VALUE}" --workers "${WORKERS}" \
+    --timeout-graceful-shutdown 10
