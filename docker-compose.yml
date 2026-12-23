@@ -1,3 +1,31 @@
+# Every service reads the same env file. These blank out the secrets a container has no use
+# for, so that a flaw in one of them does not give away the credentials of the others.
+x-without-hub-secrets: &without-hub-secrets
+  TRAINING_HUB_SECRET_KEY: ""
+  TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET: ""
+  TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET: ""
+  TRAINING_HUB_SMTP_PASSWORD: ""
+
+x-without-secrets: &without-secrets
+  <<: *without-hub-secrets
+  MARKETGUARD_HYPIXEL_API_KEY: ""
+  TRAINING_HUB_DATABASE_URL: ""
+  TRAINING_HUB_DB_PASSWORD: ""
+  MARKETGUARD_DATABASE_URL: ""
+  MARKETGUARD_DB_PASSWORD: ""
+  MARKETGUARD_REDIS_URL: ""
+  MARKETGUARD_REDIS_PASSWORD: ""
+  MARIADB_PASSWORD: ""
+  MARIADB_ROOT_PASSWORD: ""
+
+# Docker keeps every line otherwise. The database logs next to nothing and goes without, because a change
+# here would replace its container.
+x-limited-logs: &limited-logs
+  driver: json-file
+  options:
+    max-size: 50m
+    max-file: "3"
+
 services:
   scamscreener-db:
     image: mariadb:11.4
@@ -39,11 +67,12 @@ services:
   scamscreener-redis:
     profiles:
       - marketguard-redis
-    image: redis:7.4-alpine
+    image: redis:8.12.2-alpine
     container_name: scamscreener-redis
     env_file:
       - ${ENV_FILE:-.env.production}
     environment:
+      <<: *without-secrets
       SCAMSCREENER_SHARED_DIR: /scamscreener-shared
       SCAMSCREENER_REDIS_MAXMEMORY: ${MARKETGUARD_REDIS_MAXMEMORY:-128mb}
       SCAMSCREENER_REDIS_MAXMEMORY_POLICY: ${MARKETGUARD_REDIS_MAXMEMORY_POLICY:-allkeys-lru}
@@ -55,9 +84,20 @@ services:
       - ./docker/redis-entrypoint.sh:/usr/local/bin/scamscreener-redis-entrypoint.sh:ro
       - ./docker/redis-healthcheck.sh:/usr/local/bin/scamscreener-redis-healthcheck.sh:ro
     restart: unless-stopped
+    logging: *limited-logs
     init: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
+    cap_drop:
+      - ALL
+    # For the entrypoint, which stores the password and then drops to the redis user without any.
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETPCAP
+      - SETUID
     security_opt:
       - no-new-privileges:true
     pids_limit: 128
@@ -85,6 +125,7 @@ services:
     environment:
       PORT: "8080"
       SCAMSCREENER_APP_MODE: hub
+      MARKETGUARD_HYPIXEL_API_KEY: ""
       SCAMSCREENER_DB_MANAGED: "true"
       SCAMSCREENER_DB_HOST: scamscreener-db
       SCAMSCREENER_DB_PORT: "3306"
@@ -95,7 +136,10 @@ services:
     volumes:
       - scamscreener_data:/app/data
     restart: unless-stopped
+    logging: *limited-logs
     init: true
+    # Running requests get 10 seconds (docker/entrypoint.sh), the rest is for a clean shutdown.
+    stop_grace_period: 15s
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -127,6 +171,7 @@ services:
     env_file:
       - ${ENV_FILE:-.env.production}
     environment:
+      <<: *without-hub-secrets
       PORT: "8081"
       SCAMSCREENER_APP_MODE: api
       SCAMSCREENER_DB_MANAGED: "true"
@@ -139,9 +184,12 @@ services:
       SCAMSCREENER_REDIS_PORT: "6379"
       SCAMSCREENER_EXTRA_TRUSTED_PROXIES: "172.31.255.10"
     volumes:
-      - scamscreener_data:/app/data
+      # Only for the database and Redis passwords in runtime/.
+      - scamscreener_data:/app/data:ro
     restart: unless-stopped
+    logging: *limited-logs
     init: true
+    stop_grace_period: 15s
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -167,16 +215,17 @@ services:
     build: .
     image: scamscreener-app:local
     container_name: marketguard-hub
-    depends_on:
-      scamscreener-api:
-        condition: service_healthy
     env_file:
       - ${ENV_FILE:-.env.production}
     environment:
+      <<: *without-secrets
       PORT: "8082"
       SCAMSCREENER_APP_MODE: market
+      SCAMSCREENER_EXTRA_TRUSTED_PROXIES: "172.31.255.10"
     restart: unless-stopped
+    logging: *limited-logs
     init: true
+    stop_grace_period: 15s
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -199,22 +248,21 @@ services:
       - scamscreener_net
 
   caddy:
-    image: caddy:2.8
+    image: caddy:2.11.9
     container_name: scamscreener-caddy
-    env_file:
-      - ${ENV_FILE:-.env.production}
+    environment:
+      CADDY_EXTRA_TRUSTED_PROXIES: ${CADDY_EXTRA_TRUSTED_PROXIES:-}
+    # Started, not healthy: one broken service must not take the other two offline.
     depends_on:
-      scamscreener-hub:
-        condition: service_healthy
-      scamscreener-api:
-        condition: service_healthy
-      marketguard-hub:
-        condition: service_healthy
+      - scamscreener-hub
+      - scamscreener-api
+      - marketguard-hub
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
     restart: unless-stopped
+    logging: *limited-logs
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -227,11 +275,12 @@ services:
     pids_limit: 256
     healthcheck:
       test:
+        # Asks the running process. Validating the Caddyfile would still pass if Caddy no longer answers.
         - CMD
-        - caddy
-        - validate
-        - --config
-        - /etc/caddy/Caddyfile
+        - wget
+        - -qO
+        - /dev/null
+        - http://127.0.0.1:2019/config/
       interval: 30s
       timeout: 5s
       retries: 3

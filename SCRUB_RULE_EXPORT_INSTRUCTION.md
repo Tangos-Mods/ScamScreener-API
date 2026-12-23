@@ -1,5 +1,7 @@
 # Anweisung: Content-Scrub-Regeln als `exclude.bundle.json` exportieren
 
+> Status: geplant, noch nicht umgesetzt. Den hier beschriebenen Export gibt es im Hub noch nicht.
+
 ## Zweck
 
 Die im Training Hub gepflegten Content-Scrub-Regeln sollen nicht nur serverseitig beim Upload angewendet werden, sondern auch als exportierbares Bundle vorliegen, damit die Minecraft-Mod dieselben Phrasen bereits lokal entfernen oder aus der Detection ausschließen kann.
@@ -13,7 +15,7 @@ Der manuelle Mod-Workflow soll dadurch auf Folgendes reduziert werden:
 ## Aktueller Stand
 
 - Die Regeln liegen serverseitig in `content_scrub_rules`.
-- Sie werden beim Upload serverseitig angewendet.
+- Sie werden beim Upload serverseitig angewendet. Trifft eine Regel, kommt der ganze Fall in Quarantäne. Der Server schneidet keine Textteile heraus.
 - Die Training-Pipeline baut aktuell nur ein NDJSON-Trainingsbundle.
 - Es gibt aktuell **keinen** Export der Scrub-Regeln als separates Bundle.
 
@@ -72,7 +74,7 @@ Empfohlenes JSON:
 
 ## Erwartete Semantik in der Mod
 
-Die Mod soll dieselbe Regelbedeutung verwenden wie der Server:
+Die Mod soll Treffer genauso erkennen wie der Server. Statt den ganzen Fall in Quarantäne zu schieben, entfernt sie lokal nur die Treffer:
 
 - `exact`: Wert komplett entfernen, wenn er exakt passt
 - `starts_with`: passenden Präfix entfernen
@@ -192,9 +194,9 @@ Es müssen mindestens folgende Tests ergänzt werden:
 6. Retention löscht verwaiste Exclude-Bundles mit.
 7. Backup/Restore berücksichtigt `exclude_bundle_path`.
 
-Betroffene Testdatei primär:
+Vorgesehene Testdatei:
 
-- `tests/test_training_hub.py`
+- `tests/test_training_hub_exclude_bundle.py` (neu)
 
 ## Nicht-Ziele
 

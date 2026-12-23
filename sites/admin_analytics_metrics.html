@@ -1,302 +1,177 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
+{% import "_ui.html" as ui %}
+{% set active_page = "/admin/analytics/metrics" %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Training Hub Admin Analytics Metrics{% endblock %}
-{% block page_eyebrow %}Analytics{% endblock %}
-{% block page_title %}Metrics{% endblock %}
-{% block page_intro %}Inspect internal runtime and storage signals without leaving the admin shell. All values reflect the current application process and host state.{% endblock %}
-{% block page_actions %}
-    <a class="btn btn-outline-secondary" href="/admin">Back to Overview</a>
-{% endblock %}
+{% macro figure(id, value, name, meaning="", unit="") %}
+    <div><dt>{{ name }}{% if meaning %}<span class="sub">{{ meaning }}</span>{% endif %}</dt><dd id="{{ id }}"{% if unit %} data-unit="{{ unit }}"{% endif %}>{{ value }}{{ unit }}</dd></div>
+{% endmacro %}
+
+{# On phones the second line of a row repeats the numbers of the hidden columns. #}
+{% macro group_row(name, key, group) %}
+    {% set rate = "%.2f"|format(group.requestsPerSecond10s) %}
+    <tr>
+        <th scope="row">{{ name }}<span class="narrow-only sub"><span data-copy="live-{{ key }}-rps">{{ rate }}</span> per second</span></th>
+        <td class="num"><strong id="live-{{ key }}-10s">{{ group.requestsLast10s|int_grouped }}</strong><span class="narrow-only sub" data-copy="live-{{ key }}-60s">{{ group.requestsLast60s|int_grouped }}</span></td>
+        <td class="num wide-only" id="live-{{ key }}-rps">{{ rate }}</td>
+        <td class="num wide-only" id="live-{{ key }}-60s">{{ group.requestsLast60s|int_grouped }}</td>
+        <td class="num"><span id="live-{{ key }}-today">{{ group.requestsToday|int_grouped }}</span><span class="narrow-only sub" data-copy="live-{{ key }}-total">{{ group.totalSinceStart|int_grouped }}</span></td>
+        <td class="num wide-only" id="live-{{ key }}-total">{{ group.totalSinceStart|int_grouped }}</td>
+    </tr>
+{% endmacro %}
+
+{# Long addresses and folders may break after a slash. #}
+{% macro path(text) %}{{ text|e|replace("/", "/<wbr>"|safe) }}{% endmacro %}
+
+{% macro endpoint_row(entry) %}
+    <tr>
+        <th scope="row"><span data-role="endpoint">{{ path(entry.endpoint) }}</span><span class="narrow-only sub" data-role="agent">{{ entry.agent }}</span></th>
+        <td class="wide-only wrap" data-role="agent">{{ entry.agent }}</td>
+        <td class="num"><strong data-role="requestsLast10s">{{ entry.requestsLast10s|int_grouped }}</strong><span class="narrow-only sub" data-role="requestsLast60s">{{ entry.requestsLast60s|int_grouped }}</span></td>
+        <td class="num wide-only" data-role="requestsLast60s">{{ entry.requestsLast60s|int_grouped }}</td>
+        <td class="num"><span data-role="requestsToday">{{ entry.requestsToday|int_grouped }}</span><span class="narrow-only sub" data-role="totalSinceStart">{{ entry.totalSinceStart|int_grouped }}</span></td>
+        <td class="num wide-only" data-role="totalSinceStart">{{ entry.totalSinceStart|int_grouped }}</td>
+    </tr>
+{% endmacro %}
+
+{% macro fact(name, value, long=false) %}
+    <div{% if long %} class="long"{% endif %}><dt>{{ name }}</dt><dd>{{ value }}</dd></div>
+{% endmacro %}
+
+{% set players = live_api_metrics.marketguardPlayers %}
+{% set process = monitoring.operational.process %}
+{% set host = monitoring.operational.host %}
+{% set storage = monitoring.operational.storage %}
+{% set addresses = monitoring.operational.endpoints %}
+
+{% block title %}Training Hub Metrics{% endblock %}
+{% block page_title %}Live metrics{% endblock %}
+{% block page_intro %}What the API and the server are doing right now.{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-    </section>
-{% endif %}
-
-<section
-    id="live-api-metrics"
-    class="section-shell workspace-section"
-    data-stream-url="/admin/analytics/metrics/stream"
-    data-initial-snapshot='{{ live_api_metrics|tojson }}'
->
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Live API load</p>
-            <h2>Push-updated request window</h2>
+<section class="card" id="live-api-metrics" aria-labelledby="requests-title" data-stream-url="/admin/analytics/metrics/stream" data-initial-snapshot='{{ live_api_metrics|tojson }}'>
+    <div class="card-head">
+        <h2 id="requests-title">Requests</h2>
+        <div class="chips" id="live-state" role="status">
+            <span class="chip chip-green" hidden><span class="dot"></span>Live</span>
+            <span class="chip chip-gold" hidden>{{ ui.icon("again") }}Reconnecting</span>
+            <span class="chip chip-red" data-api-down{% if live_api_metrics.apiAnswers %} hidden{% endif %}>{{ ui.icon("warn") }}MarketGuard API: no answer</span>
         </div>
+        <noscript class="muted">Live updates need JavaScript. Reload the page for new numbers.</noscript>
     </div>
-    <div class="summary-grid">
-        <article class="summary-panel">
-            <p class="summary-panel-label">Last 10s</p>
-            <strong id="live-total-10s" class="summary-metric">{{ live_api_metrics.totalLast10s|int_grouped }}</strong>
-            <p>Incoming API requests received in the last 10 seconds.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Last 60s</p>
-            <strong id="live-total-60s" class="summary-metric">{{ live_api_metrics.totalLast60s|int_grouped }}</strong>
-            <p>Rolling one-minute request volume for the current process.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">This day</p>
-            <strong id="live-total-today" class="summary-metric">{{ live_api_metrics.totalToday|int_grouped }}</strong>
-            <p>API requests received since 00:00 UTC today.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">All Time</p>
-            <strong id="live-total-all-time" class="summary-metric">{{ live_api_metrics.totalSinceStart|int_grouped }}</strong>
-            <p>Total tracked API requests across persisted history.</p>
-        </article>
-    </div>
+    <dl class="figures figures-even figures-rows">
+        {{ figure("live-total-10s", live_api_metrics.totalLast10s|int_grouped, "Last 10 seconds") }}
+        {{ figure("live-total-60s", live_api_metrics.totalLast60s|int_grouped, "Last 60 seconds") }}
+        {{ figure("live-total-today", live_api_metrics.totalToday|int_grouped, "Today") }}
+        {{ figure("live-total-all-time", live_api_metrics.totalSinceStart|int_grouped, "All time") }}
+    </dl>
+    <table class="list">
+        <thead>
+        <tr>
+            <th scope="col">Group</th>
+            <th scope="col" class="num nowrap">Last 10 s<span class="narrow-only sub">60 s</span></th>
+            <th scope="col" class="num nowrap wide-only">Per second</th>
+            <th scope="col" class="num nowrap wide-only">Last 60 s</th>
+            <th scope="col" class="num nowrap">Today<span class="narrow-only sub">All time</span></th>
+            <th scope="col" class="num nowrap wide-only">All time</th>
+        </tr>
+        </thead>
+        <tbody>
+        {{ group_row("Public API", "public", live_api_metrics.publicApi) }}
+        {{ group_row("Client uploads", "client", live_api_metrics.clientApi) }}
+        {{ group_row("Internal probes", "internal", live_api_metrics.internalApi) }}
+        </tbody>
+    </table>
+    <p class="list-end">Per second is the average of the last 10 seconds. A day starts at 00:00 UTC. Internal probes are health checks and monitoring.</p>
 </section>
 
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">MarketGuard players</p>
-            <h2>QUERY route efficiency</h2>
-        </div>
-    </div>
-    <div class="summary-grid">
-        <article class="summary-panel">
-            <p class="summary-panel-label">Cache hit rate (%)</p>
-            <strong id="players-cache-hit-rate" class="summary-metric">{{ "%.2f"|format(live_api_metrics.marketguardPlayers.cacheHitRate * 100) }}</strong>
-            <p>Share of resolved player queries served without another upstream fetch.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Average response (ms)</p>
-            <strong id="players-average-response-ms" class="summary-metric">{{ "%.2f"|format(live_api_metrics.marketguardPlayers.averageResponseMilliseconds) }}</strong>
-            <p>Average time spent answering allowed player queries in this process.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Active upstream loads</p>
-            <strong id="players-active-upstream-loads" class="summary-metric">{{ live_api_metrics.marketguardPlayers.activeUpstreamLoads|int_grouped }}</strong>
-            <p>Current bounded work against Mojang and Hypixel.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Coalesced requests</p>
-            <strong id="players-coalesced-waiters" class="summary-metric">{{ live_api_metrics.marketguardPlayers.coalescedWaiters|int_grouped }}</strong>
-            <p>Duplicate cache misses that reused an in-flight upstream request.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Upstream failures</p>
-            <strong id="players-upstream-failures" class="summary-metric">{{ live_api_metrics.marketguardPlayers.upstreamFailures|int_grouped }}</strong>
-            <p>Hypixel or Mojang failures seen while resolving player data.</p>
-        </article>
-    </div>
+<section class="card" aria-labelledby="players-title">
+    <h2 id="players-title">Player lookups</h2>
+    <p class="muted">How the MarketGuard API answers questions about players. It looks in its cache first and then asks upstream, which means Mojang and Hypixel. Counted since the API was last started.</p>
+    <dl class="figures figures-explained figures-rows">
+        {{ figure("players-cache-hit-rate", "%.2f"|format(players.cacheHitRate * 100), "Cache hit rate", "Answered from the cache", "%") }}
+        {{ figure("players-average-response-ms", "%.2f"|format(players.averageResponseMilliseconds), "Average response", "Time to answer one request", " ms") }}
+        {{ figure("players-active-upstream-loads", players.activeUpstreamLoads|int_grouped, "Active upstream loads", "Asking Mojang or Hypixel right now") }}
+        {{ figure("players-coalesced-waiters", players.coalescedWaiters|int_grouped, "Coalesced waiters", "Shared the answer of a lookup that was already running") }}
+        {{ figure("players-upstream-failures", players.upstreamFailures|int_grouped, "Upstream failures", "Mojang or Hypixel refused or did not answer") }}
+    </dl>
 </section>
 
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Breakdown</p>
-            <h2>Requests by API group</h2>
-        </div>
+<section class="card" aria-labelledby="endpoints-title">
+    <div class="card-head">
+        <h2 id="endpoints-title">Endpoints</h2>
+        <a href="#server">Skip to server</a>
     </div>
-    <div class="table-shell">
-        <table class="table align-middle mb-0">
-            <thead>
-            <tr>
-                <th>Group</th>
-                <th>This day</th>
-                <th>Last 10s</th>
-                <th>Req/s (10s)</th>
-                <th>Last 60s</th>
-                <th>All Time</th>
-            </tr>
-            </thead>
-            <tbody>
-            <tr>
-                <td>Public API</td>
-                <td id="live-public-today">{{ live_api_metrics.publicApi.requestsToday|int_grouped }}</td>
-                <td id="live-public-10s">{{ live_api_metrics.publicApi.requestsLast10s|int_grouped }}</td>
-                <td id="live-public-rps">{{ "%.2f"|format(live_api_metrics.publicApi.requestsPerSecond10s) }}</td>
-                <td id="live-public-60s">{{ live_api_metrics.publicApi.requestsLast60s|int_grouped }}</td>
-                <td id="live-public-total">{{ live_api_metrics.publicApi.totalSinceStart|int_grouped }}</td>
-            </tr>
-            <tr>
-                <td>Client uploads API</td>
-                <td id="live-client-today">{{ live_api_metrics.clientApi.requestsToday|int_grouped }}</td>
-                <td id="live-client-10s">{{ live_api_metrics.clientApi.requestsLast10s|int_grouped }}</td>
-                <td id="live-client-rps">{{ "%.2f"|format(live_api_metrics.clientApi.requestsPerSecond10s) }}</td>
-                <td id="live-client-60s">{{ live_api_metrics.clientApi.requestsLast60s|int_grouped }}</td>
-                <td id="live-client-total">{{ live_api_metrics.clientApi.totalSinceStart|int_grouped }}</td>
-            </tr>
-            <tr>
-                <td>Internal probes</td>
-                <td id="live-internal-today">{{ live_api_metrics.internalApi.requestsToday|int_grouped }}</td>
-                <td id="live-internal-10s">{{ live_api_metrics.internalApi.requestsLast10s|int_grouped }}</td>
-                <td id="live-internal-rps">{{ "%.2f"|format(live_api_metrics.internalApi.requestsPerSecond10s) }}</td>
-                <td id="live-internal-60s">{{ live_api_metrics.internalApi.requestsLast60s|int_grouped }}</td>
-                <td id="live-internal-total">{{ live_api_metrics.internalApi.totalSinceStart|int_grouped }}</td>
-            </tr>
-            </tbody>
-        </table>
-    </div>
+    <table class="list">
+        <thead>
+        <tr>
+            <th scope="col">Endpoint<span class="narrow-only sub">Agent</span></th>
+            <th scope="col" class="wide-only">Agent</th>
+            <th scope="col" class="num nowrap">Last 10 s<span class="narrow-only sub">60 s</span></th>
+            <th scope="col" class="num nowrap wide-only">Last 60 s</th>
+            <th scope="col" class="num nowrap">Today<span class="narrow-only sub">All time</span></th>
+            <th scope="col" class="num nowrap wide-only">All time</th>
+        </tr>
+        </thead>
+        <tbody id="live-endpoint-rows">
+        {% for entry in live_api_metrics.entries %}{{ endpoint_row(entry) }}{% endfor %}
+        </tbody>
+    </table>
+    <p class="empty" id="live-endpoint-empty"{% if live_api_metrics.entries %} hidden{% endif %}>No API traffic recorded yet.</p>
+    <p class="list-end">The busiest ones come first, up to 80 rows. An agent like 2.7.0 26.3 is the ScamScreener mod with its version and the Minecraft version.</p>
+    <template id="live-endpoint-row">{{ endpoint_row(dict(endpoint="", agent="", requestsLast10s=0, requestsLast60s=0, requestsToday=0, totalSinceStart=0)) }}</template>
 </section>
 
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Live endpoint activity</p>
-            <h2>Endpoints and agents</h2>
+<div class="columns same-height">
+    <section class="card" id="server" aria-labelledby="server-title">
+        <div class="card-head">
+            <h2 id="server-title">Server</h2>
         </div>
-    </div>
-    <div class="table-shell">
-        <table class="table align-middle mb-0">
-            <thead>
-            <tr>
-                <th>Endpoint</th>
-                <th>Last 10s</th>
-                <th>Last 60s</th>
-                <th>Today</th>
-                <th>All Time</th>
-                <th>Agent</th>
-            </tr>
-            </thead>
-            <tbody id="live-endpoint-rows">
-            {% if live_api_metrics.entries %}
-                {% for row in live_api_metrics.entries %}
-                    <tr>
-                        <td class="table-wrap">{{ row.endpoint }}</td>
-                        <td>{{ row.requestsLast10s|int_grouped }}</td>
-                        <td>{{ row.requestsLast60s|int_grouped }}</td>
-                        <td>{{ row.requestsToday|int_grouped }}</td>
-                        <td>{{ row.totalSinceStart|int_grouped }}</td>
-                        <td class="table-wrap">{{ row.agent }}</td>
-                    </tr>
-                {% endfor %}
+        <p class="muted">When you opened this page.</p>
+        <dl class="rail">
+            {{ fact("Running for", process.uptime_display) }}
+            {{ fact("Started", process.started_at|day_time ~ " UTC", long=true) }}
+            {{ fact("Process ID", process.pid) }}
+            {{ fact("Active threads", process.active_threads|int_grouped) }}
+            {{ fact("CPUs", host.cpu_count|int_grouped) }}
+            {% if host.load_available %}
+                {{ fact("Load, 1 min", "%.2f (%.0f%%)"|format(host.load_1m, host.load_1m_percent)) }}
+                {{ fact("Load, 5 min", "%.2f"|format(host.load_5m)) }}
+                {{ fact("Load, 15 min", "%.2f"|format(host.load_15m)) }}
             {% else %}
-                <tr>
-                    <td colspan="6" class="table-empty">No API traffic recorded yet.</td>
-                </tr>
+                {{ fact("Load", "Not available") }}
             {% endif %}
-            </tbody>
-        </table>
-    </div>
-</section>
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Runtime</p>
-            <h2>Current process and host load</h2>
+        </dl>
+        {% if host.load_available %}<p class="list-end">A load of 100% means that all CPUs are busy.</p>{% endif %}
+    </section>
+    <section class="card" aria-labelledby="checks-title">
+        <div class="card-head">
+            <h2 id="checks-title">Checks</h2>
+            {{ ui.chip("red", "warn", "Alert") if monitoring.alerts.failed_login_spike else ui.chip("green", "check", "No alerts") }}
         </div>
-    </div>
-    <div class="summary-grid">
-        <article class="summary-panel">
-            <p class="summary-panel-label">API uptime</p>
-            <strong class="summary-metric">{{ monitoring.operational.process.uptime_display }}</strong>
-            <p>Started {{ monitoring.operational.process.started_at|datetime_utc }} · PID {{ monitoring.operational.process.pid|int_grouped }}</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Active threads</p>
-            <strong class="summary-metric">{{ monitoring.operational.process.active_threads|int_grouped }}</strong>
-            <p>Current worker-thread count inside this process.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">CPU load (1m)</p>
-            <strong class="summary-metric">
-                {% if monitoring.operational.host.load_available %}
-                    {{ "%.2f"|format(monitoring.operational.host.load_1m) }}
-                {% else %}
-                    N/A
-                {% endif %}
-            </strong>
-            <p>
-                {% if monitoring.operational.host.load_available %}
-                    {{ "%.0f"|format(monitoring.operational.host.load_1m_percent) }}% of {{ monitoring.operational.host.cpu_count|int_grouped }} CPU{% if monitoring.operational.host.cpu_count != 1 %}s{% endif %} · 5m {{ "%.2f"|format(monitoring.operational.host.load_5m) }} · 15m {{ "%.2f"|format(monitoring.operational.host.load_15m) }}
-                {% else %}
-                    Host load average is not available on this platform.
-                {% endif %}
-            </p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Disk free</p>
-            <strong class="summary-metric">{{ monitoring.operational.storage.disk_free_display }}</strong>
-            <p>Total {{ monitoring.operational.storage.disk_total_display }} on {{ monitoring.operational.storage.storage_probe_path }}</p>
-        </article>
-    </div>
-</section>
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Health</p>
-            <h2>Internal health metrics</h2>
+        <p class="muted">Audit log, last {{ monitoring.window_minutes }} minutes.</p>
+        <dl class="rail">
+            {{ fact("Failed sign-ins", monitoring.events.login_failures_total|int_grouped) }}
+        </dl>
+        <p class="list-end">Monitoring tools can check the hub at <a href="{{ addresses.health_path }}">{{ addresses.health_path }}</a>, and Prometheus can read its numbers at <a href="{{ addresses.metrics_path }}">{{ addresses.metrics_path }}</a>. Both answer in the server's own network only.</p>
+    </section>
+    <section class="card" aria-labelledby="storage-title">
+        <div class="card-head">
+            <h2 id="storage-title">Storage</h2>
         </div>
-    </div>
-    <div class="summary-grid">
-        <article class="summary-panel">
-            <p class="summary-panel-label">Database target</p>
-            <strong class="summary-metric">{% if monitoring.operational.storage.database_exists %}{{ monitoring.operational.storage.database_size_display }}{% else %}Missing{% endif %}</strong>
-            <p>{{ monitoring.operational.storage.database_path }}</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Health endpoint</p>
-            <strong class="summary-metric"><a href="{{ monitoring.operational.endpoints.health_path }}">{{ monitoring.operational.endpoints.health_path }}</a></strong>
-            <p>Basic service heartbeat and storage summary.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Prometheus</p>
-            <strong class="summary-metric"><a href="{{ monitoring.operational.endpoints.metrics_path }}">{{ monitoring.operational.endpoints.metrics_path }}</a></strong>
-            <p>Machine-readable counters for external monitoring.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Auth alert state</p>
-            <strong class="summary-metric">
-                {% if monitoring.alerts.failed_login_spike == 1 or monitoring.alerts.mfa_failed_spike == 1 or monitoring.alerts.password_reset_spike == 1 %}
-                    Alerting
-                {% else %}
-                    Normal
-                {% endif %}
-            </strong>
-            <p>{{ monitoring.events.login_failures_total|int_grouped }} login failures · {{ monitoring.events.mfa_failed|int_grouped }} MFA failures · {{ monitoring.events.password_reset_requested|int_grouped }} reset requests</p>
-        </article>
-    </div>
-</section>
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Storage paths</p>
-            <h2>Managed directories</h2>
-        </div>
-    </div>
-    <div class="table-shell">
-        <table class="table align-middle mb-0">
-            <thead>
-            <tr>
-                <th>Area</th>
-                <th>Path</th>
-            </tr>
-            </thead>
-            <tbody>
-            <tr>
-                <td>Uploads</td>
-                <td class="table-wrap">{{ monitoring.operational.storage.uploads_dir }}</td>
-            </tr>
-            <tr>
-                <td>Bundles</td>
-                <td class="table-wrap">{{ monitoring.operational.storage.bundles_dir }}</td>
-            </tr>
-            <tr>
-                <td>Backups</td>
-                <td class="table-wrap">{{ monitoring.operational.storage.backups_dir }}</td>
-            </tr>
-            </tbody>
-        </table>
-    </div>
-</section>
+        <p class="muted">Where the hub keeps its files.</p>
+        <dl class="rail">
+            {{ fact("Free disk space", storage.disk_free_display ~ " of " ~ storage.disk_total_display, long=true) }}
+            {{ fact("Database", storage.database_size_display if storage.database_exists else "Missing") }}
+            {{ fact("Database location", path(storage.database_path), long=true) }}
+            {{ fact("Data folder", path(storage.storage_probe_path), long=true) }}
+            {{ fact("Uploads", path(storage.uploads_dir), long=true) }}
+            {{ fact("Bundles", path(storage.bundles_dir), long=true) }}
+            {{ fact("Backups", path(storage.backups_dir), long=true) }}
+        </dl>
+    </section>
+</div>
 {% endblock %}
 
 {% block page_scripts %}
-    <script src="/js/admin-live-metrics.js"></script>
+<script src="/js/admin-live-metrics.js?v={{ asset_version }}" defer></script>
 {% endblock %}

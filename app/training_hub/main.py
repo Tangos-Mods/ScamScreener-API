@@ -5,18 +5,22 @@ import contextlib
 import logging
 from dataclasses import replace
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from urllib.parse import urlsplit
 
 from fastapi.concurrency import run_in_threadpool
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import PlainTextResponse, RedirectResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from ..asset_version import asset_version
 from .http.live_api_metrics import LiveApiRequestMetrics
 from .http.persistent_api_metrics import PersistentApiMetricsRecorder
 from .http.rate_limit import _DatabaseRateLimiter, _rate_limit_identity, _rate_limit_rule
@@ -29,8 +33,10 @@ from .core.hub_core import (
     _process_next_data_export_request,
     _run_retention_cleanup,
 )
-from .core.common import _format_integer_grouped, _format_utc_timestamp
+from .core.common import _format_day_time, _format_device_name, _format_file_size, _format_integer_grouped
+from .core.data_exports import _fail_interrupted_data_export_requests
 from .core.mfa import _user_requires_admin_mfa_setup
+from .core.storage_fs import _clear_temp_dir
 from .routes import register_admin_routes, register_public_routes
 from .config.settings import CSRF_COOKIE_NAME, TrainingHubSettings
 
@@ -102,22 +108,37 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
 
     @contextlib.asynccontextmanager
     async def app_lifespan(app: FastAPI):
+        await run_in_threadpool(_clear_temp_dir, settings)
+        async with _background_workers(app):
+            yield
+
+    @contextlib.asynccontextmanager
+    async def _background_workers(app: FastAPI):
         app.state.retention_task = None
         app.state.data_export_task = None
         app.state.data_export_wake = asyncio.Event()
 
         async def _data_export_worker() -> None:
-            app.state.data_export_wake.set()
+            wake: asyncio.Event = app.state.data_export_wake
+            close_unfinished = True
             while True:
                 try:
-                    processed = await run_in_threadpool(_process_next_data_export_request, settings)
-                    if processed:
-                        await asyncio.sleep(0)
+                    if close_unfinished:
+                        interrupted = await run_in_threadpool(
+                            _fail_interrupted_data_export_requests, settings.database_path
+                        )
+                        close_unfinished = False
+                        if interrupted:
+                            logger.warning("Marked %s interrupted account data export requests as failed.", interrupted)
+                    if await run_in_threadpool(_process_next_data_export_request, settings):
                         continue
                 except Exception:
                     logger.exception("Account data export worker failed.")
-                await app.state.data_export_wake.wait()
-                app.state.data_export_wake.clear()
+                    close_unfinished = True
+                # Without the timeout, a request would wait for the next one after a database error.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(wake.wait(), timeout=60)
+                wake.clear()
 
         app.state.data_export_task = asyncio.create_task(_data_export_worker(), name="account-data-export-worker")
         app.state.persistent_api_metrics_task = asyncio.create_task(
@@ -175,13 +196,46 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=sorted(settings.allowed_hosts))
     app.state.settings = settings
     app.state.templates = Jinja2Templates(directory=str(base_dir / "sites"))
-    app.state.templates.env.filters["datetime_utc"] = _format_utc_timestamp
+    app.state.templates.env.filters["day_time"] = _format_day_time
+    app.state.templates.env.filters["device_name"] = _format_device_name
+    app.state.templates.env.filters["file_size"] = _format_file_size
     app.state.templates.env.filters["int_grouped"] = _format_integer_grouped
+    app.state.templates.env.globals["asset_version"] = asset_version(base_dir)
     app.state.rate_limiter = _DatabaseRateLimiter(settings.database_path)
     app.state.live_api_metrics = LiveApiRequestMetrics()
     app.state.persistent_api_metrics = PersistentApiMetricsRecorder(settings.database_path)
     app.mount("/css", StaticFiles(directory=str(base_dir / "css")), name="css")
     app.mount("/js", StaticFiles(directory=str(base_dir / "js")), name="js")
+
+    def _error_response(
+        request: Request, status_code: int, message: str, headers: Mapping[str, str] | None = None
+    ) -> Response:
+        """People get a page, the mod and other API clients keep their short answers."""
+        if request.url.path.startswith("/api/"):
+            return PlainTextResponse(message, status_code=status_code, headers=headers)
+        context = {"status_code": status_code, "message": message, "headers": headers or {}}
+        return app.state.templates.TemplateResponse(
+            request, "error.html", context, status_code=status_code, headers=headers
+        )
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exception: HTTPException) -> Response:
+        if request.url.path.startswith("/api/"):
+            return await http_exception_handler(request, exception)
+        return _error_response(request, exception.status_code, str(exception.detail), exception.headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exception: RequestValidationError) -> Response:
+        if request.url.path.startswith("/api/"):
+            return await request_validation_exception_handler(request, exception)
+        return _error_response(request, 422, "The request was incomplete or had an unexpected value.")
+
+    @app.exception_handler(Exception)
+    async def unexpected_error(request: Request, exception: Exception) -> Response:
+        # This answer does not pass the middleware below, so it gets its headers here.
+        response = _error_response(request, 500, "Internal Server Error")
+        _apply_no_store_headers(response, request)
+        return _apply_security_headers(response, settings.enforce_https, request.url.path)
 
     async def _persistent_api_metrics_worker() -> None:
         while True:
@@ -194,13 +248,10 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
     def _apply_no_store_headers(response, request: Request) -> None:
         path = request.url.path
         if (
-            path.startswith("/admin")
-            or path.startswith("/dashboard")
-            or path.startswith("/account")
-            or path.startswith("/auth/external")
-            or path.startswith("/api/v1/client/")
-            or path in {"/login"}
+            path.startswith(("/admin", "/dashboard", "/account", "/auth/external", "/api/v1/client/"))
             or "set-cookie" in response.headers
+            # Every page shows who is signed in and contains the CSRF token.
+            or response.headers.get("content-type", "").startswith("text/html")
         ):
             response.headers["Cache-Control"] = "no-store, max-age=0"
             response.headers["Pragma"] = "no-cache"
@@ -214,27 +265,31 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
             return _apply_security_headers(redirect, settings.enforce_https, request.url.path)
 
         if settings.enforce_origin_check and not _is_same_origin_post(request, settings):
-            rejected = PlainTextResponse("Invalid request origin.", status_code=403)
+            rejected = _error_response(request, 403, "Invalid request origin.")
             _apply_no_store_headers(rejected, request)
             return _apply_security_headers(rejected, settings.enforce_https, request.url.path)
 
-        request.state.user = await run_in_threadpool(_current_user_from_request, request, settings)
-        if request.state.user is not None and int(request.state.user.get("is_admin", 0)) == 1:
+        # These files are the same for everybody.
+        is_static_file = request.url.path.startswith(("/css/", "/js/"))
+        request.state.user = (
+            None if is_static_file else await run_in_threadpool(_current_user_from_request, request, settings)
+        )
+        if (
+            request.url.path.startswith("/admin")
+            and request.state.user is not None
+            and int(request.state.user.get("is_admin", 0)) == 1
+        ):
             requires_setup = await run_in_threadpool(
                 _user_requires_admin_mfa_setup,
                 settings,
                 int(request.state.user["id"]),
             )
-            path = request.url.path
-            if (
-                requires_setup
-                and path.startswith("/admin")
-            ):
+            if requires_setup:
                 redirect = RedirectResponse(url="/account/security?notice=Complete+account+authentication+setup", status_code=303)
                 _apply_no_store_headers(redirect, request)
                 return _apply_security_headers(redirect, settings.enforce_https, request.url.path)
 
-        should_manage_csrf_cookie = not request.url.path.startswith("/api/")
+        should_manage_csrf_cookie = not is_static_file and not request.url.path.startswith("/api/")
         csrf_token = str(request.cookies.get(CSRF_COOKIE_NAME, "")).strip() if should_manage_csrf_cookie else ""
         set_csrf_cookie = False
         if should_manage_csrf_cookie and len(csrf_token) < 24:
@@ -265,8 +320,9 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
                         window_seconds,
                     )
                     if not allowed:
-                        limited = PlainTextResponse("Too many requests.", status_code=429)
-                        limited.headers["Retry-After"] = str(retry_after)
+                        limited = _error_response(
+                            request, 429, "Too many requests.", {"Retry-After": str(retry_after)}
+                        )
                         if set_csrf_cookie:
                             limited.set_cookie(
                                 CSRF_COOKIE_NAME,

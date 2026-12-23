@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import FastAPI, Form, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 
 from ..core.hub_core import (
     _create_audit_log,
@@ -13,18 +13,32 @@ from ..core.hub_core import (
     _validate_csrf_token,
 )
 from ..config.settings import TrainingHubSettings
-from .admin_utils import request_meta as _request_meta
+from .public_utils import (
+    redirect_with_message as _redirect_with_message,
+    request_meta as _request_meta,
+    require_admin as _require_admin,
+)
+
+
+def _retention_notice(cleanup: dict[str, int]) -> str:
+    """Name what an admin knows from the pages. The audit log has every number."""
+    deleted = [
+        f"{cleanup[key]:,} {singular if cleanup[key] == 1 else plural}"
+        for key, singular, plural in (
+            ("uploads", "upload", "uploads"),
+            ("bundles", "bundle", "bundles"),
+            ("sessions", "session", "sessions"),
+            ("backups", "backup", "backups"),
+            ("audit_logs", "audit log entry", "audit log entries"),
+        )
+        if cleanup[key] > 0
+    ]
+    if not deleted:
+        return "No uploads, bundles, sessions, backups or audit log entries were old enough to delete."
+    return f"Old data deleted: {', '.join(deleted)}."
 
 
 def register_admin_overview_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
-    def _require_admin(request: Request):
-        user = request.state.user
-        if user is None:
-            return None, RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
-        return user, None
-
     @app.get("/admin", response_class=HTMLResponse)
     async def admin_dashboard(request: Request, notice: str = "", error: str = ""):
         user, redirect = _require_admin(request)
@@ -128,27 +142,11 @@ def register_admin_overview_routes(app: FastAPI, settings: TrainingHubSettings) 
         )
 
         if result_status == "failed":
-            return await run_in_threadpool(
-                _render_admin,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                error=str(result.get("message", "Pipeline failed.")),
-                page="overview",
-            )
-        return await run_in_threadpool(
-            _render_admin,
-            request=request,
-            templates=app.state.templates,
-            settings=settings,
-            user=user,
-            notice=str(result.get("message", "Pipeline completed.")),
-            page="overview",
-        )
+            return _redirect_with_message("/admin/runs", error=str(result.get("message", "Pipeline failed.")))
+        return _redirect_with_message("/admin/runs", notice=str(result.get("message", "Pipeline completed.")))
 
     @app.post("/admin/retention/run", response_class=HTMLResponse)
-    async def admin_run_retention(request: Request, csrf_token: str = Form(...)):
+    async def admin_run_retention(request: Request, return_to: str = Form(default=""), csrf_token: str = Form(...)):
         user, redirect = _require_admin(request)
         if redirect is not None:
             return redirect
@@ -177,15 +175,8 @@ def register_admin_overview_routes(app: FastAPI, settings: TrainingHubSettings) 
             source_ip=source_ip,
             user_agent=user_agent,
         )
-        return await run_in_threadpool(
-            _render_admin,
-            request=request,
-            templates=app.state.templates,
-            settings=settings,
-            user=user,
-            notice=summary,
-            page="overview",
-        )
+        page = "/admin/system" if return_to == "/admin/system" else "/admin"
+        return _redirect_with_message(page, notice=_retention_notice(cleanup))
 
     @app.post("/admin/cases/rejected/delete", response_class=HTMLResponse)
     async def admin_delete_rejected_cases(request: Request, csrf_token: str = Form(...)):
@@ -197,15 +188,7 @@ def register_admin_overview_routes(app: FastAPI, settings: TrainingHubSettings) 
         result = await run_in_threadpool(_delete_rejected_training_case_content, settings.database_path)
         deleted_cases = int(result.get("deleted_cases", 0))
         if deleted_cases == 0:
-            return await run_in_threadpool(
-                _render_admin,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                notice="No rejected cases required cleanup.",
-                page="overview",
-            )
+            return _redirect_with_message("/admin", notice="No rejected case has content left to delete.")
 
         summary = f"Deleted content for {deleted_cases} rejected cases and kept their case IDs blocked."
         source_ip, user_agent = _request_meta(request, settings)
@@ -220,14 +203,5 @@ def register_admin_overview_routes(app: FastAPI, settings: TrainingHubSettings) 
             source_ip=source_ip,
             user_agent=user_agent,
         )
-        return await run_in_threadpool(
-            _render_admin,
-            request=request,
-            templates=app.state.templates,
-            settings=settings,
-            user=user,
-            notice=summary,
-            page="overview",
-        )
-
-
+        cases = "rejected case" if deleted_cases == 1 else "rejected cases"
+        return _redirect_with_message("/admin", notice=f"Deleted the content of {deleted_cases:,} {cases}.")

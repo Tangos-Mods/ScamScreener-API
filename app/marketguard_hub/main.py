@@ -6,11 +6,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from pydantic import BaseModel, Field
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from app.asset_version import asset_version
+from app.marketguard_api.exceptions import invalid_request_response
+from app.marketguard_api.rate_limit import InMemoryRateLimiter, enforce_rate_limit
 
 from .config import MarketGuardHubSettings
 from .mojang import MojangProfileResolver
@@ -65,9 +70,12 @@ def create_marketguard_hub_app(
     if runtime_settings.allowed_hosts:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(runtime_settings.allowed_hosts))
 
+    app.add_exception_handler(RequestValidationError, invalid_request_response)
     app.state.settings = runtime_settings
     app.state.profile_resolver = runtime_profile_resolver
+    app.state.rate_limiter = InMemoryRateLimiter()
     app.state.templates = Jinja2Templates(directory=str(base_dir / "sites"))
+    app.state.templates.env.globals["asset_version"] = asset_version(base_dir)
     app.mount("/assets/css", StaticFiles(directory=str(base_dir / "css")), name="marketguard-hub-css")
     app.mount("/assets/js", StaticFiles(directory=str(base_dir / "js")), name="marketguard-hub-js")
     app.mount("/market/assets/css", StaticFiles(directory=str(base_dir / "css")), name="marketguard-hub-css-prefixed")
@@ -87,7 +95,10 @@ def create_marketguard_hub_app(
             "geolocation=(), microphone=(), camera=(), payment=(), usb=()"
         )
         response.headers["Content-Security-Policy"] = _content_security_policy()
-        if request.url.path != "/internal/health":
+        if "/assets/" in request.url.path:
+            # Kept by browsers, but checked against the ETag every time, so an update shows at once.
+            response.headers["Cache-Control"] = "public, no-cache"
+        elif request.url.path != "/internal/health":
             response.headers["Cache-Control"] = "no-store, max-age=0"
             response.headers["Pragma"] = "no-cache"
         if runtime_settings.enforce_https:
@@ -105,43 +116,42 @@ def create_marketguard_hub_app(
                 "refresh_interval_ms": runtime_settings.refresh_interval_seconds * 1000,
                 "page_title": "Bazaar" if active_view == "bazaar" else "Lowest BIN",
                 "page_description": (
-                    "Track Bazaar spreads, volumes, and current buy/sell prices."
+                    "What Bazaar items cost right now, and how far buy and sell prices are apart."
                     if active_view == "bazaar"
-                    else "Monitor current Lowest BIN pricing with 7d and 30d average context."
+                    else "The cheapest Buy It Now offers on Hypixel SkyBlock, compared with their 7-day average. "
+                    "One overpriced offer can distort it, so check past sales before you buy."
                 ),
                 "api_url": "/api/v1/bazaar" if active_view == "bazaar" else "/api/v2/lowestbin",
             },
         )
 
-    @app.get("/", include_in_schema=False)
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     async def market_home(request: Request):
         return _render_market_page(request, active_view="lowestbin")
 
     @app.get("/market", include_in_schema=False)
     async def market_home_prefixed_no_slash() -> RedirectResponse:
-        return RedirectResponse(url="/market/", status_code=307)
+        return RedirectResponse(url=f"{runtime_settings.base_path}/", status_code=307)
 
-    @app.get("/market/", include_in_schema=False)
+    @app.api_route("/market/", methods=["GET", "HEAD"], include_in_schema=False)
     async def market_home_prefixed(request: Request):
         return _render_market_page(request, active_view="lowestbin")
 
-    @app.get("/bazaar", include_in_schema=False)
+    @app.api_route("/bazaar", methods=["GET", "HEAD"], include_in_schema=False)
     async def market_bazaar(request: Request):
         return _render_market_page(request, active_view="bazaar")
 
-    @app.get("/bazaar/", include_in_schema=False)
-    async def market_bazaar_slash() -> RedirectResponse:
-        return RedirectResponse(url="/bazaar", status_code=307)
-
-    @app.get("/market/bazaar", include_in_schema=False)
+    @app.api_route("/market/bazaar", methods=["GET", "HEAD"], include_in_schema=False)
     async def market_bazaar_prefixed(request: Request):
         return _render_market_page(request, active_view="bazaar")
 
+    @app.get("/bazaar/", include_in_schema=False)
     @app.get("/market/bazaar/", include_in_schema=False)
-    async def market_bazaar_prefixed_slash() -> RedirectResponse:
-        return RedirectResponse(url="/market/bazaar", status_code=307)
+    async def market_bazaar_slash() -> RedirectResponse:
+        # Always the public path: behind Caddy, the prefix is gone by the time a request arrives here.
+        return RedirectResponse(url=f"{runtime_settings.base_path}/bazaar", status_code=307)
 
-    @app.get("/internal/health", include_in_schema=False)
+    @app.api_route("/internal/health", methods=["GET", "HEAD"], include_in_schema=False)
     async def internal_health() -> JSONResponse:
         return JSONResponse(
             {
@@ -153,10 +163,15 @@ def create_marketguard_hub_app(
 
     @app.post("/api/player-names", include_in_schema=False)
     @app.post("/market/api/player-names", include_in_schema=False)
-    async def player_names(payload: PlayerNameLookupRequest) -> JSONResponse:
-        resolver = app.state.profile_resolver
-        names = await resolver.resolve_many(payload.uuids)
-        return JSONResponse({"playerNames": names})
+    async def player_names(request: Request, payload: PlayerNameLookupRequest) -> JSONResponse:
+        await enforce_rate_limit(
+            request,
+            route_key="player-names",
+            max_requests=runtime_settings.player_names_rate_limit_per_minute,
+            trusted_proxies=runtime_settings.trusted_proxies,
+        )
+        lookup = await app.state.profile_resolver.resolve_many(payload.uuids)
+        return JSONResponse({"playerNames": lookup.names, "unavailable": lookup.unavailable})
 
     return app
 

@@ -19,6 +19,8 @@ class AuctionPage:
     total_pages: int
     last_updated: int
     auctions: list[dict[str, Any]]
+    # Hypixel's own count for the whole house, if it sent one.
+    announced_auctions: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,8 +98,8 @@ class LowestBinV2Product(BaseModel):
     auctioneerUuid: str = Field(..., examples=["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"])
     item_name: str = Field(..., examples=["Hyperion"])
     count: int = Field(1, description="Stack size of the listing that set the per-unit price.", examples=[64])
-    avg7d: int | None = Field(None, examples=[97500000])
-    avg30d: int | None = Field(None, examples=[96000000])
+    avg7d: int | None = Field(None, description="Left out while the item has no average.", examples=[97500000])
+    avg30d: int | None = Field(None, description="Left out while the item has no average.", examples=[96000000])
 
 
 class LowestBinV2Response(BaseModel):
@@ -127,7 +129,7 @@ class LowestBinV2Response(BaseModel):
 
 
 class LowestBinQueryRequest(BaseModel):
-    products: list[constr(strip_whitespace=True, min_length=1, max_length=64)] = Field(
+    products: list[constr(strip_whitespace=True, min_length=1, max_length=191)] = Field(
         ...,
         min_length=1,
         max_length=100,

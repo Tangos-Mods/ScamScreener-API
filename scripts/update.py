@@ -9,7 +9,6 @@ from pathlib import Path
 import compose_ops
 
 _BASE_HEALTHCHECKED_SERVICES = ("scamscreener-db", "scamscreener-hub", "scamscreener-api", "marketguard-hub")
-_RUNNING_ONLY_SERVICES = ("caddy",)
 _FORCE_RECREATE_SERVICES = ("caddy",)
 
 
@@ -134,6 +133,9 @@ def run_update(context: compose_ops.ComposeContext, args: argparse.Namespace) ->
             build_args.append("--pull")
         compose_ops.run_compose(context, build_args)
         compose_ops.run_compose(context, ["up", "-d", "--remove-orphans"])
+        # After an interrupted update, the first call only finishes the half replaced containers and leaves
+        # them stopped. Otherwise there is nothing left to do.
+        compose_ops.run_compose(context, ["up", "-d"])
         for service_name in healthchecked_services:
             compose_ops.wait_for_service_health(context, service_name, args.health_timeout)
         if _FORCE_RECREATE_SERVICES:
@@ -141,12 +143,22 @@ def run_update(context: compose_ops.ComposeContext, args: argparse.Namespace) ->
                 context,
                 ["up", "-d", "--force-recreate", *_FORCE_RECREATE_SERVICES],
             )
-        for service_name in _RUNNING_ONLY_SERVICES:
-            compose_ops.ensure_service_running(context, service_name)
+        for service_name in _FORCE_RECREATE_SERVICES:
+            compose_ops.wait_for_service_health(context, service_name, args.health_timeout)
+        if not compose_ops.marketguard_redis_enabled(context):
+            compose_ops.run_compose(
+                context,
+                [*compose_ops.ALL_PROFILES, "rm", "--stop", "--force", "scamscreener-redis"],
+            )
         _write_marker_best_effort(context)
         compose_ops.run_compose(context, ["ps"])
     except (RuntimeError, subprocess.CalledProcessError):
         compose_ops.show_compose_logs(context, tail_lines=args.log_tail_lines)
+        print(
+            "The update failed. To go back, check out the release that ran before and run this script again. "
+            "It rebuilds that release; the data volumes stay as they are.",
+            file=sys.stderr,
+        )
         raise
 
     _print_success_summary(context)

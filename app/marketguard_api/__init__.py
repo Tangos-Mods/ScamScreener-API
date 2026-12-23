@@ -31,9 +31,7 @@ def __getattr__(name: str):
     if name in {"app", "create_app", "create_marketguard_app"}:
         from .main import create_app, create_marketguard_app
 
-        return {
-            "app": create_marketguard_app(),
-            "create_app": create_app,
-            "create_marketguard_app": create_marketguard_app,
-        }[name]
+        if name == "app":
+            return create_marketguard_app()
+        return create_app if name == "create_app" else create_marketguard_app
     raise AttributeError(name)

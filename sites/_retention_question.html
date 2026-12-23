@@ -1,0 +1,16 @@
+<input type="hidden" name="return_to" value="{{ active_page }}">
+<p><strong>Delete everything that is older than this?</strong> It cannot be undone.</p>
+<dl class="rail">
+    {% for name, days in [
+        ("Uploaded files", settings.retention_uploads_days),
+        ("Training runs and bundles", settings.retention_bundles_days),
+        ("Audit log entries", settings.retention_audit_logs_days),
+        ("Leftover backup files", settings.retention_backups_days),
+        ("Ended sessions", settings.retention_sessions_days),
+        ("Codes and links for signing in", settings.retention_password_reset_days),
+        ("Counters for rate limits", settings.retention_rate_limit_days),
+    ] %}
+        <div><dt>{{ name }}</dt><dd>{{ days }} {{ "day" if days == 1 else "days" }}</dd></div>
+    {% endfor %}
+</dl>
+<p>Cases stay in the list, even if their uploaded file gets deleted. New training bundles leave them out then. Cases that the content filter held back go with their upload.</p>

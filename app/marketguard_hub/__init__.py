@@ -4,14 +4,14 @@ __all__ = ["app", "create_app", "create_marketguard_hub_app", "MarketGuardHubSet
 
 
 def __getattr__(name: str):
-    if name in {"app", "create_app", "create_marketguard_hub_app", "MarketGuardHubSettings"}:
+    if name == "MarketGuardHubSettings":
         from .config import MarketGuardHubSettings
+
+        return MarketGuardHubSettings
+    if name in {"app", "create_app", "create_marketguard_hub_app"}:
         from .main import create_app, create_marketguard_hub_app
 
-        return {
-            "app": create_marketguard_hub_app(),
-            "create_app": create_app,
-            "create_marketguard_hub_app": create_marketguard_hub_app,
-            "MarketGuardHubSettings": MarketGuardHubSettings,
-        }[name]
+        if name == "app":
+            return create_marketguard_hub_app()
+        return create_app if name == "create_app" else create_marketguard_hub_app
     raise AttributeError(name)

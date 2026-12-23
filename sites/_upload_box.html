@@ -1,0 +1,52 @@
+{% import "_ui.html" as ui %}
+
+{% macro upload_box(csrf_token, max_bytes) %}
+<section class="card upload" aria-label="Upload cases">
+    <form class="drop" method="post" action="/dashboard/upload" enctype="multipart/form-data" autocomplete="off" data-state="idle" data-max-bytes="{{ max_bytes }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <span class="tile">{{ ui.icon("up") }}</span>
+        <div class="drop-text" aria-live="polite">
+            <strong>Drop your training-cases-v2.jsonl here</strong>
+            <span>Or pick it from your computer. Up to {{ max_bytes|file_size }} per file.</span>
+            <div class="drop-progress" aria-hidden="true"></div>
+        </div>
+        <input id="training_file" class="visually-hidden" type="file" name="training_file" accept=".jsonl,.ndjson,text/plain,application/json" required>
+        <label class="btn btn-gold drop-pick" for="training_file">Choose file</label>
+        <button type="submit" class="btn btn-gold drop-send">Upload file</button>
+        <button type="button" class="btn drop-reset">Remove</button>
+    </form>
+</section>
+{% endmacro %}
+
+{% macro upload_result_box(result) %}
+{% set held = result.quarantined_case_count|default(0) %}
+{% if result.error %}
+    {% set state, icon_name, title = "error", "warn", "Nothing was uploaded" %}
+    {% set text %}{% if result.unreadable %}This is not a case file from the mod. Pick your training-cases-v2.jsonl.<small>{{ result.error }}</small>{% else %}{{ result.error }}{% endif %}{% endset %}
+{% elif result.status == "duplicate" %}
+    {% set state, icon_name, title, text = "same", "doc", "You already uploaded this file", "It is upload " ~ result.upload_id ~ " in your list." %}
+{% else %}
+    {% set kept = result.accepted_case_count - result.skipped_rejected_cases %}
+    {% set state = "done" if kept == result.case_count else "held" %}
+    {% set icon_name = "check" if state == "done" else "shield" %}
+    {% set title = kept|int_grouped ~ " of " ~ result.case_count|int_grouped ~ (" case" if result.case_count == 1 else " cases") ~ " accepted" %}
+    {% set text %}
+        Upload {{ result.upload_id }}: {{ result.inserted_cases|int_grouped }} new {{ "case" if result.inserted_cases == 1 else "cases" }}
+        {%- if result.updated_cases %}, {{ result.updated_cases|int_grouped }} updated{% endif %}
+        {%- if result.skipped_rejected_cases %}, {{ result.skipped_rejected_cases|int_grouped }} skipped because an admin rejected {{ "it" if result.skipped_rejected_cases == 1 else "them" }} before{% endif %}.
+        {% if held %}{{ held|int_grouped }} {{ "case was" if held == 1 else "cases were" }} held back by the content filter.{% elif kept %}Thank you!{% endif %}
+    {% endset %}
+{% endif %}
+<section class="card upload" aria-label="Upload cases">
+    <div class="drop" data-state="{{ state }}" role="{{ 'alert' if state == 'error' else 'status' }}">
+        <span class="tile">{{ ui.icon(icon_name) }}</span>
+        <div class="drop-text"><strong>{{ title }}</strong><span>{{ text }}</span></div>
+        <a class="btn" href="/dashboard/uploads">{{ "Choose another file" if state == "error" else "Upload another file" }}</a>
+    </div>
+</section>
+{% endmacro %}
+
+{# Phones show the day instead of the file name. A name that is not the usual one follows below. #}
+{% macro unusual_name(file_name) -%}
+    {% if file_name != "training-cases-v2.jsonl" %}<span class="sub">{{ file_name }}</span>{% endif %}
+{%- endmacro %}

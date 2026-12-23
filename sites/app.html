@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+
+{% macro nav_link(href, icon_name, label) -%}
+    <a href="{{ href }}"{% if href == active_page %} aria-current="page"{% endif %}>{{ ui.icon(icon_name) }}{{ label }}</a>
+{%- endmacro %}
+
+{% block body %}
+<div class="app">
+    <div class="shell{% block clouds %} clouds{% endblock %}">
+        <aside class="side" aria-label="Workspace navigation">
+            <div class="side-top">
+                <a class="side-brand" href="/dashboard">
+                    <img src="/css/img/mark-training.svg" alt="" width="40" height="40">
+                    <span>ScamScreener<small>Training Hub</small></span>
+                </a>
+                <button type="button" class="btn btn-soft side-toggle" aria-expanded="false" aria-controls="side-menu">{{ ui.icon("menu") }}<span>Menu</span></button>
+            </div>
+            <div class="side-menu" id="side-menu">
+                <nav class="hub-switch" aria-label="Hubs">
+                    <a href="/dashboard" aria-current="true"><img src="/css/img/mark-training.svg" alt="" width="34" height="34">Training</a>
+                    <a href="/market/"><img src="/css/img/mark-market.svg" alt="" width="34" height="34">MarketGuard</a>
+                </nav>
+                <nav class="side-nav" aria-label="Primary">
+                    <p>Workspace</p>
+                    {{ nav_link("/dashboard", "home", "Overview") }}
+                    {{ nav_link("/dashboard/uploads", "up", "Uploads") }}
+                    <p>Account</p>
+                    {{ nav_link("/account/security", "lock", "Security") }}
+                    {{ nav_link("/account/sessions", "screen", "Sessions") }}
+                    {{ nav_link("/account/clients", "key", "Clients") }}
+                    {{ nav_link("/account/privacy", "eye", "Privacy") }}
+                    {% if current_user.is_admin == 1 %}
+                        <p>Admin</p>
+                        {% if admin_navigation_locked|default(false) %}
+                            {{ nav_link("/account/security?notice=Complete+MFA+setup#admin-mfa-setup", "shield", "Finish MFA setup") }}
+                            <small>Unlock admin pages after completing the required account authentication setup.</small>
+                        {% else %}
+                            {{ nav_link("/admin", "grid", "Admin overview") }}
+                            {{ nav_link("/admin/users", "people", "Users") }}
+                            {{ nav_link("/admin/cases", "chat", "Cases") }}
+                            {{ nav_link("/admin/scrub-rules", "brush", "Content filter") }}
+                            {{ nav_link("/admin/runs", "play", "Runs") }}
+                            {{ nav_link("/admin/system", "gear", "System") }}
+                            <p>Analytics</p>
+                            {{ nav_link("/admin/analytics/statistics", "bars", "Statistics") }}
+                            {{ nav_link("/admin/analytics/metrics", "pulse", "Metrics") }}
+                        {% endif %}
+                    {% endif %}
+                </nav>
+                <form method="post" action="/logout" class="side-user">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <span class="avatar" aria-hidden="true">{{ current_user.username[:1]|upper }}</span>
+                    <span class="side-user-name">
+                        <strong title="{{ current_user.username }}">{{ current_user.username }}</strong>
+                        <button type="submit">Sign out</button>
+                    </span>
+                </form>
+            </div>
+        </aside>
+        <main id="main-content" class="page">
+            {% block page_head %}
+            <header class="page-head">
+                <div>
+                    <h1>{% block page_title %}{% endblock %}</h1>
+                    <p>{% block page_intro %}{% endblock %}</p>
+                </div>
+                {% block page_actions %}{% endblock %}
+            </header>
+            {% endblock %}
+            {% if notice %}{{ ui.notice(notice) }}{% endif %}
+            {% if error %}{{ ui.notice(error, "error") }}{% endif %}
+            {% block content %}{% endblock %}
+        </main>
+    </div>
+    <footer class="foot foot-strip">{{ ui.foot() }}</footer>
+</div>
+{% endblock %}

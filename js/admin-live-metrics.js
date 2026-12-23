@@ -7,37 +7,46 @@
     const streamUrl = root.dataset.streamUrl || "";
     const initialSnapshotRaw = root.dataset.initialSnapshot || "{}";
     const endpointRows = document.getElementById("live-endpoint-rows");
+    const endpointRow = document.getElementById("live-endpoint-row");
+    const noTraffic = document.getElementById("live-endpoint-empty");
+    const connectionState = document.getElementById("live-state");
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const animationHandles = new WeakMap();
     const rowCache = new Map();
     const fields = {
-        totalToday: document.getElementById("live-total-today"),
-        total10s: document.getElementById("live-total-10s"),
-        total60s: document.getElementById("live-total-60s"),
-        totalAllTime: document.getElementById("live-total-all-time"),
-        publicToday: document.getElementById("live-public-today"),
-        public10s: document.getElementById("live-public-10s"),
-        publicRps: document.getElementById("live-public-rps"),
-        public60s: document.getElementById("live-public-60s"),
-        publicTotal: document.getElementById("live-public-total"),
-        clientToday: document.getElementById("live-client-today"),
-        client10s: document.getElementById("live-client-10s"),
-        clientRps: document.getElementById("live-client-rps"),
-        client60s: document.getElementById("live-client-60s"),
-        clientTotal: document.getElementById("live-client-total"),
-        internalToday: document.getElementById("live-internal-today"),
-        internal10s: document.getElementById("live-internal-10s"),
-        internalRps: document.getElementById("live-internal-rps"),
-        internal60s: document.getElementById("live-internal-60s"),
-        internalTotal: document.getElementById("live-internal-total"),
-        playersCacheHitRate: document.getElementById("players-cache-hit-rate"),
-        playersAverageResponseMs: document.getElementById("players-average-response-ms"),
-        playersActiveUpstreamLoads: document.getElementById("players-active-upstream-loads"),
-        playersCoalescedWaiters: document.getElementById("players-coalesced-waiters"),
-        playersUpstreamFailures: document.getElementById("players-upstream-failures"),
+        totalToday: field("live-total-today"),
+        total10s: field("live-total-10s"),
+        total60s: field("live-total-60s"),
+        totalAllTime: field("live-total-all-time"),
+        publicToday: field("live-public-today"),
+        public10s: field("live-public-10s"),
+        publicRps: field("live-public-rps"),
+        public60s: field("live-public-60s"),
+        publicTotal: field("live-public-total"),
+        clientToday: field("live-client-today"),
+        client10s: field("live-client-10s"),
+        clientRps: field("live-client-rps"),
+        client60s: field("live-client-60s"),
+        clientTotal: field("live-client-total"),
+        internalToday: field("live-internal-today"),
+        internal10s: field("live-internal-10s"),
+        internalRps: field("live-internal-rps"),
+        internal60s: field("live-internal-60s"),
+        internalTotal: field("live-internal-total"),
+        playersCacheHitRate: field("players-cache-hit-rate"),
+        playersAverageResponseMs: field("players-average-response-ms"),
+        playersActiveUpstreamLoads: field("players-active-upstream-loads"),
+        playersCoalescedWaiters: field("players-coalesced-waiters"),
+        playersUpstreamFailures: field("players-upstream-failures"),
     };
 
+    // Rows on phones repeat some numbers in a small second line, those copies name the id they follow
+    function field(id) {
+        return document.querySelectorAll(`#${id}, [data-copy="${id}"]`);
+    }
+
     function groupThousands(value) {
-        return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+        return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
     }
 
     function formatInteger(value) {
@@ -77,17 +86,12 @@
         wrapper.className = "metric-odometer";
         wrapper.setAttribute("aria-hidden", "true");
 
-        const previousPadded = String(previousFormatted || "").padStart(nextFormatted.length, " ");
-        const nextPadded = String(nextFormatted || "").padStart(nextFormatted.length, " ");
+        const previousPadded = previousFormatted.padStart(nextFormatted.length, " ").slice(-nextFormatted.length);
         const animations = [];
 
-        for (let index = 0; index < nextPadded.length; index += 1) {
+        for (let index = 0; index < nextFormatted.length; index += 1) {
             const previousCharacter = previousPadded[index];
-            const nextCharacter = nextPadded[index];
-            if (nextCharacter === " ") {
-                continue;
-            }
-
+            const nextCharacter = nextFormatted[index];
             if (!isDigitCharacter(previousCharacter) || !isDigitCharacter(nextCharacter) || previousCharacter === nextCharacter) {
                 const staticNode = document.createElement("span");
                 staticNode.className = "metric-odometer-static";
@@ -97,27 +101,18 @@
             }
 
             const slotNode = document.createElement("span");
-            slotNode.className = "metric-odometer-slot";
+            slotNode.className = `metric-odometer-slot ${animateIncrease ? "is-increase" : "is-decrease"}`;
             const trackNode = document.createElement("span");
             trackNode.className = "metric-odometer-track";
+            const nextNode = document.createElement("span");
+            nextNode.className = "metric-odometer-value";
+            nextNode.textContent = nextCharacter;
+            const previousNode = document.createElement("span");
+            previousNode.className = "metric-odometer-value is-leaving";
+            previousNode.textContent = previousCharacter;
 
-            const firstNode = document.createElement("span");
-            firstNode.className = "metric-odometer-value";
-            const secondNode = document.createElement("span");
-            secondNode.className = "metric-odometer-value";
-
-            if (animateIncrease) {
-                firstNode.textContent = nextCharacter;
-                secondNode.textContent = previousCharacter;
-                trackNode.style.transform = "translateY(-50%)";
-            } else {
-                firstNode.textContent = previousCharacter;
-                secondNode.textContent = nextCharacter;
-                trackNode.style.transform = "translateY(0)";
-            }
-
-            trackNode.appendChild(firstNode);
-            trackNode.appendChild(secondNode);
+            // A higher number rolls down from above, a lower one up from below
+            trackNode.append(...(animateIncrease ? [nextNode, previousNode] : [previousNode, nextNode]));
             slotNode.appendChild(trackNode);
             wrapper.appendChild(slotNode);
             animations.push({ slotNode: slotNode, trackNode: trackNode });
@@ -126,53 +121,38 @@
         return { wrapper: wrapper, animations: animations };
     }
 
-    function setAnimatedNumber(element, value, animate, decimals, groupThousandsEnabled) {
-        if (!element) {
-            return;
-        }
-        const target = Number(value);
-        if (!Number.isFinite(target)) {
-            element.textContent = decimals > 0 ? `0.${"0".repeat(decimals)}` : "0";
-            element.dataset.rawValue = "0";
-            return;
-        }
-        const precision = Math.max(0, Number(decimals) || 0);
-        const scaledFactor = Math.pow(10, precision);
+    function setAnimatedNumber(element, value, animate, decimals) {
+        const target = Number(value) || 0;
+        const scaledFactor = Math.pow(10, decimals);
         const nextValue = Math.round(target * scaledFactor);
         const previousValue = Number(element.dataset.rawValue || nextValue);
         element.dataset.rawValue = String(nextValue);
-        const formatted = precision > 0 ? formatRate(target) : formatInteger(target);
-        if (!animate || previousValue === nextValue) {
-            clearAnimationHandle(element);
-            element.textContent = formatted;
-            element.setAttribute("aria-label", formatted);
-            return;
-        }
-
+        const format = decimals > 0 ? formatRate : formatInteger;
+        const unit = element.dataset.unit || "";
+        const formatted = format(target) + unit;
         clearAnimationHandle(element);
 
         const animateIncrease = nextValue > previousValue;
-        const previousFormatted = precision > 0
-            ? formatRate(previousValue / scaledFactor)
-            : formatInteger(previousValue / scaledFactor);
-        const odometer = buildDigitOdometer(previousFormatted, formatted, animateIncrease);
-        element.replaceChildren(odometer.wrapper);
-        element.setAttribute("aria-label", formatted);
-        if (!odometer.animations.length) {
+        const odometer = buildDigitOdometer(format(previousValue / scaledFactor) + unit, formatted, animateIncrease);
+        if (!animate || reducedMotion.matches || !odometer.animations.length) {
+            if (element.textContent !== formatted) {
+                element.textContent = formatted;
+            }
             return;
         }
 
-        odometer.wrapper.getBoundingClientRect();
+        // Screen readers skip the rolling digits and read this instead
+        const spoken = document.createElement("span");
+        spoken.className = "visually-hidden";
+        spoken.textContent = formatted;
+        element.replaceChildren(odometer.wrapper, spoken);
+
         const handle = { frames: [], timeout: 0 };
         const firstFrame = window.requestAnimationFrame(function () {
             const secondFrame = window.requestAnimationFrame(function () {
                 odometer.animations.forEach(function (animation, index) {
+                    animation.trackNode.style.transitionDelay = `${Math.min(index * 28, 140)}ms`;
                     animation.slotNode.classList.add("is-animating");
-                    animation.slotNode.classList.toggle("is-increase", animateIncrease);
-                    animation.slotNode.classList.toggle("is-decrease", !animateIncrease);
-                    const trackNode = animation.trackNode;
-                    trackNode.style.transitionDelay = `${Math.min(index * 28, 140)}ms`;
-                    trackNode.style.transform = animateIncrease ? "translateY(0)" : "translateY(-50%)";
                 });
             });
             handle.frames.push(secondFrame);
@@ -180,18 +160,21 @@
         handle.frames.push(firstFrame);
         handle.timeout = window.setTimeout(function () {
             element.textContent = formatted;
-            element.setAttribute("aria-label", formatted);
             animationHandles.delete(element);
         }, 620);
         animationHandles.set(element, handle);
     }
 
-    function setAnimatedInteger(element, value, animate) {
-        setAnimatedNumber(element, value, animate, 0, true);
+    function setAnimatedInteger(elements, value, animate) {
+        elements.forEach(function (element) {
+            setAnimatedNumber(element, value, animate, 0);
+        });
     }
 
-    function setRateField(element, value, animate) {
-        setAnimatedNumber(element, value, animate, 2, false);
+    function setRateField(elements, value, animate) {
+        elements.forEach(function (element) {
+            setAnimatedNumber(element, value, animate, 2);
+        });
     }
 
     function ensureEndpointRow(entry) {
@@ -200,66 +183,45 @@
         if (row) {
             return row;
         }
-        row = document.createElement("tr");
-        row.dataset.key = key;
+        row = endpointRow.content.firstElementChild.cloneNode(true);
+        row.querySelectorAll('[data-role="agent"]').forEach(function (element) {
+            element.textContent = String(entry.agent || "");
+        });
 
-        const endpointCell = document.createElement("td");
-        endpointCell.className = "table-wrap";
-        endpointCell.textContent = String(entry.endpoint || "");
-        row.appendChild(endpointCell);
-
-        const last10sCell = document.createElement("td");
-        last10sCell.dataset.role = "requestsLast10s";
-        row.appendChild(last10sCell);
-
-        const last60sCell = document.createElement("td");
-        last60sCell.dataset.role = "requestsLast60s";
-        row.appendChild(last60sCell);
-
-        const todayCell = document.createElement("td");
-        todayCell.dataset.role = "requestsToday";
-        row.appendChild(todayCell);
-
-        const totalCell = document.createElement("td");
-        totalCell.dataset.role = "totalSinceStart";
-        row.appendChild(totalCell);
-
-        const agentCell = document.createElement("td");
-        agentCell.className = "table-wrap";
-        agentCell.textContent = String(entry.agent || "");
-        row.appendChild(agentCell);
+        // Long addresses may break after a slash
+        const address = row.querySelector('[data-role="endpoint"]');
+        String(entry.endpoint || "").split("/").forEach(function (part, index) {
+            if (index > 0) {
+                address.append("/", document.createElement("wbr"));
+            }
+            address.append(part);
+        });
 
         rowCache.set(key, row);
         return row;
     }
 
     function applyEndpointRows(entries, animate) {
-        if (!endpointRows) {
-            return;
-        }
-        if (entries.length === 0) {
-            rowCache.clear();
-            endpointRows.innerHTML = '<tr><td colspan="6" class="table-empty">No API traffic recorded yet.</td></tr>';
-            return;
-        }
-
-        endpointRows.innerHTML = "";
-        const activeKeys = new Set();
-        entries.forEach(function (entry) {
+        noTraffic.hidden = entries.length > 0;
+        const rows = entries.map(function (entry) {
             const row = ensureEndpointRow(entry);
-            const key = row.dataset.key || "";
-            activeKeys.add(key);
-            row.children[0].textContent = String(entry.endpoint || "");
-            row.children[5].textContent = String(entry.agent || "");
-            setAnimatedInteger(row.querySelector('[data-role="requestsLast10s"]'), entry.requestsLast10s, animate);
-            setAnimatedInteger(row.querySelector('[data-role="requestsLast60s"]'), entry.requestsLast60s, animate);
-            setAnimatedInteger(row.querySelector('[data-role="requestsToday"]'), entry.requestsToday, animate);
-            setAnimatedInteger(row.querySelector('[data-role="totalSinceStart"]'), entry.totalSinceStart, animate);
-            endpointRows.appendChild(row);
+            ["requestsLast10s", "requestsLast60s", "requestsToday", "totalSinceStart"].forEach(function (role) {
+                setAnimatedInteger(row.querySelectorAll(`[data-role="${role}"]`), entry[role], animate);
+            });
+            return row;
         });
 
-        Array.from(rowCache.keys()).forEach(function (key) {
-            if (!activeKeys.has(key)) {
+        // Rows that did not move stay untouched, otherwise a text selection would be lost every second
+        rows.forEach(function (row, index) {
+            if (endpointRows.children[index] !== row) {
+                endpointRows.insertBefore(row, endpointRows.children[index] || null);
+            }
+        });
+        while (endpointRows.children.length > rows.length) {
+            endpointRows.lastElementChild.remove();
+        }
+        rowCache.forEach(function (row, key) {
+            if (!row.isConnected) {
                 rowCache.delete(key);
             }
         });
@@ -302,6 +264,7 @@
         setAnimatedInteger(fields.playersUpstreamFailures, marketguardPlayers.upstreamFailures, animate);
 
         applyEndpointRows(entries, animate);
+        connectionState.querySelector("[data-api-down]").hidden = snapshot.apiAnswers;
     }
 
     try {
@@ -314,6 +277,11 @@
 
     let eventSource = null;
     let reconnectTimer = 0;
+
+    function showConnected(connected) {
+        connectionState.querySelector(".chip-green").hidden = !connected;
+        connectionState.querySelector(".chip-gold").hidden = connected;
+    }
 
     function clearReconnectTimer() {
         if (reconnectTimer) {
@@ -339,6 +307,10 @@
         }
         eventSource = new EventSource(streamUrl, { withCredentials: true });
 
+        eventSource.addEventListener("open", function () {
+            showConnected(true);
+        });
+
         eventSource.addEventListener("snapshot", function (event) {
             try {
                 applySnapshot(JSON.parse(event.data || "{}"), true);
@@ -349,6 +321,7 @@
             if (!eventSource || eventSource.readyState === window.EventSource.OPEN) {
                 return;
             }
+            showConnected(false);
             eventSource.close();
             scheduleReconnect();
         });

@@ -1,0 +1,66 @@
+{% macro icon(name) -%}
+    <svg class="icon" aria-hidden="true"><use href="#i-{{ name }}"></use></svg>
+{%- endmacro %}
+
+{% macro amount(number, word) -%}
+    {{ "{:,}".format(number) }} {{ word }}{{ "s" if number != 1 }}
+{%- endmacro %}
+
+{% macro chip(tone, icon_name, text) -%}
+    <span class="chip chip-{{ tone }}">{{ icon(icon_name) }}{{ text }}</span>
+{%- endmacro %}
+
+{% macro status_chip(status) -%}
+    {% set look = {"submitted": ("blue", "clock"), "approved": ("green", "check"), "rejected": ("grey", "cross")}.get(status|lower, ("grey", "clock")) %}
+    {{- chip(look[0], look[1], status|capitalize) }}
+{%- endmacro %}
+
+{% macro label_chip(label) -%}
+    {% if label|lower == "risk" %}{{ chip("orange", "warn", "Risk") }}
+    {%- elif label|lower == "safe" %}{{ chip("green", "shield", "Safe") }}
+    {%- else %}<span class="muted">No label</span>{% endif %}
+{%- endmacro %}
+
+{% macro notice(text, tone="ok") -%}
+    <div class="notice notice-{{ tone }}" role="{{ 'alert' if tone == 'error' else 'status' }}">
+        {{ icon("check" if tone == "ok" else "warn") }}
+        <span>{{ text }}</span>
+        <button type="button" class="icon-btn" aria-label="Close message" data-close-notice>{{ icon("cross") }}</button>
+    </div>
+{%- endmacro %}
+
+{# Asks before something gets deleted. A <details> element, so it also works without JavaScript. #}
+{% macro ask(label, action, csrf_token, button="Delete", icon_name="trash") -%}
+    <details class="ask" name="ask">
+        <summary class="icon-btn icon-btn-red" aria-label="{{ label }}" title="{{ label }}">{{ icon(icon_name) }}</summary>
+        <form method="post" action="{{ action }}" class="ask-box" aria-label="{{ label }}?">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <strong class="ask-question">{{ label }}?</strong>
+            <button type="submit" class="btn btn-red">{{ button }}</button>
+            <button type="button" class="btn btn-soft" data-keep>Keep</button>
+        </form>
+    </details>
+{%- endmacro %}
+
+{# The same question inside the page: a button that opens a small form with its own text and fields. #}
+{% macro ask_first(label, action, csrf_token, button="Delete", keep="Keep", tone="red", open=false, error="", enctype="") -%}
+    <details class="ask ask-inline"{% if open %} open{% endif %}>
+        <summary class="btn btn-{{ tone }}">{{ label }}</summary>
+        <form method="post" action="{{ action }}"{% if enctype %} enctype="{{ enctype }}"{% endif %} class="form" aria-label="{{ label|striptags }}?">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            {{ caller() }}
+            {% if error %}<p id="question-error" class="field-error" role="alert">{{ error }}</p>{% endif %}
+            <div class="form-actions">
+                <button type="submit" class="btn btn-{{ 'red' if tone == 'red' else 'gold' }}">{{ button }}</button>
+                <button type="button" class="btn btn-soft" data-keep>{{ keep }}</button>
+            </div>
+        </form>
+    </details>
+{%- endmacro %}
+
+{% macro foot() -%}
+    <div class="foot-text">
+        <p>ScamScreener © 2026 Pankraz01. Not affiliated with Minecraft, Microsoft or Mojang.</p>
+        <nav aria-label="Legal"><a href="/legal-notice">Legal notice</a><a href="/privacy">Privacy</a></nav>
+    </div>
+{%- endmacro %}

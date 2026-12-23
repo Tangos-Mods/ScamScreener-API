@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import tempfile
+import time
 import zipfile
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -13,12 +16,16 @@ from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
 from ..services.mailer import send_account_data_export_email
 from .admin_ops import _create_audit_log
-from .common import _now_utc_iso
+from .common import _is_path_within, _now_utc_iso, _parse_utc_iso
+from .storage_fs import _temp_dir
+from .stored_files import _payload_file_path
 from .training_data import _safe_file_name
 
 logger = logging.getLogger(__name__)
 
 EXPORT_SCHEMA_VERSION = 1
+_CASE_PAGE_SIZE = 200
+_COMPLETION_RETRY_DELAYS_SECONDS = (0.0, 1.0, 5.0)
 
 
 def _user_data_export_requests(database_path: Path | str, user_id: int, limit: int = 10) -> list[dict[str, Any]]:
@@ -65,10 +72,10 @@ def _queue_user_data_export_request(
     now_iso = now.isoformat().replace("+00:00", "Z")
     cooldown_cutoff = now - timedelta(minutes=int(settings.data_export_cooldown_minutes))
 
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.row_factory = sqlite3.Row
+    def _queue(connection) -> dict[str, Any]:
+        # The lock on the account makes simultaneous requests wait for each other.
         user_row = connection.execute(
-            "SELECT id, email FROM users WHERE id = ?",
+            "SELECT id, email FROM users WHERE id = ? FOR UPDATE",
             (int(user_id),),
         ).fetchone()
         if user_row is None:
@@ -100,17 +107,15 @@ def _queue_user_data_export_request(
             """,
             (int(user_id),),
         ).fetchone()
-        if latest_row is not None:
-            latest_created_at = _parse_utc_iso(str(latest_row["created_at"]))
-            if latest_created_at >= cooldown_cutoff:
-                return {
-                    "ok": False,
-                    "error": (
-                        "Please wait before requesting another account data export email. "
-                        f"Cooldown: {int(settings.data_export_cooldown_minutes)} minutes."
-                    ),
-                    "status_code": 429,
-                }
+        if latest_row is not None and _parse_utc_iso(str(latest_row["created_at"])) >= cooldown_cutoff:
+            return {
+                "ok": False,
+                "error": (
+                    "Please wait before requesting another account data export email. "
+                    f"Cooldown: {int(settings.data_export_cooldown_minutes)} minutes."
+                ),
+                "status_code": 429,
+            }
 
         cursor = connection.execute(
             """
@@ -137,14 +142,14 @@ def _queue_user_data_export_request(
                 (user_agent or "").strip()[:300],
             ),
         )
-        connection.commit()
+        return {
+            "ok": True,
+            "request_id": int(cursor.lastrowid),
+            "created_at": now_iso,
+            "recipient_email": str(user_row["email"]),
+        }
 
-    return {
-        "ok": True,
-        "request_id": int(cursor.lastrowid),
-        "created_at": now_iso,
-        "recipient_email": str(user_row["email"]),
-    }
+    return sqlite3.run_in_transaction(settings.database_path, _queue)
 
 
 def _process_next_data_export_request(settings: TrainingHubSettings) -> bool:
@@ -198,23 +203,12 @@ def _process_next_data_export_request(settings: TrainingHubSettings) -> bool:
         )
         return True
 
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.execute(
-            """
-            UPDATE data_export_requests
-            SET status = 'sent', completed_at = ?, failed_at = NULL, delivery_error = ?, archive_sha256 = ?, size_bytes = ?
-            WHERE id = ?
-            """,
-            (
-                _now_utc_iso(),
-                "",
-                str(export_payload["archive_sha256"]),
-                int(export_payload["size_bytes"]),
-                int(request_id),
-            ),
-        )
-        connection.commit()
-
+    _mark_data_export_request_sent(
+        settings.database_path,
+        request_id,
+        archive_sha256=str(export_payload["archive_sha256"]),
+        size_bytes=int(export_payload["size_bytes"]),
+    )
     _create_audit_log(
         settings.database_path,
         actor_user_id=actor_user_id,
@@ -226,6 +220,51 @@ def _process_next_data_export_request(settings: TrainingHubSettings) -> bool:
         user_agent=user_agent,
     )
     return True
+
+
+def _mark_data_export_request_sent(
+    database_path: Path | str, request_id: int, *, archive_sha256: str, size_bytes: int
+) -> None:
+    """Close a request whose email is out. A short database outage must not leave it open."""
+
+    def _mark(connection) -> None:
+        connection.execute(
+            """
+            UPDATE data_export_requests
+            SET status = 'sent', completed_at = ?, failed_at = NULL, delivery_error = '', archive_sha256 = ?, size_bytes = ?
+            WHERE id = ?
+            """,
+            (_now_utc_iso(), archive_sha256, size_bytes, int(request_id)),
+        )
+
+    for attempt, delay in enumerate(_COMPLETION_RETRY_DELAYS_SECONDS, start=1):
+        time.sleep(delay)
+        try:
+            sqlite3.run_in_transaction(database_path, _mark)
+            return
+        except Exception:
+            if attempt == len(_COMPLETION_RETRY_DELAYS_SECONDS):
+                raise
+            logger.warning("Account data export request_id=%s could not be closed yet, trying again.", request_id)
+
+
+def _fail_interrupted_data_export_requests(database_path: Path | str) -> int:
+    """Close requests that nobody works on any more. Only call it while the worker is idle.
+
+    They are not repeated automatically. The user can ask for the export again.
+    """
+    def _fail(connection) -> int:
+        cursor = connection.execute(
+            """
+            UPDATE data_export_requests
+            SET status = 'failed', failed_at = ?, delivery_error = ?
+            WHERE status = 'processing'
+            """,
+            (_now_utc_iso(), "Interrupted before it was finished. Please request the export again."),
+        )
+        return int(cursor.rowcount or 0)
+
+    return sqlite3.run_in_transaction(database_path, _fail)
 
 
 def _claim_next_data_export_request(database_path: Path | str) -> dict[str, Any] | None:
@@ -336,7 +375,29 @@ def _build_user_data_export_archive(
             """,
             (int(user_id), int(user_id)),
         ).fetchall()
-        upload_ids = [int(row["id"]) for row in upload_rows]
+        quarantine_rows = connection.execute(
+            """
+            SELECT q.upload_id, q.payload_sha256
+            FROM upload_quarantine_files q
+            JOIN uploads up ON up.id = q.upload_id
+            WHERE
+                up.user_id = ?
+                OR up.client_identity_id IN (
+                    SELECT id FROM client_identities WHERE linked_user_id = ?
+                )
+            ORDER BY q.upload_id ASC, q.created_at ASC
+            """,
+            (int(user_id), int(user_id)),
+        ).fetchall()
+        identity_rows = connection.execute(
+            """
+            SELECT created_at, updated_at, provider, issuer, subject, email, username, last_login_at
+            FROM external_identities
+            WHERE user_id = ?
+            ORDER BY created_at ASC, id ASC
+            """,
+            (int(user_id),),
+        ).fetchall()
         client_identity_rows = connection.execute(
             """
             SELECT id, created_at, normalized_client_id, linked_at, last_seen_at
@@ -446,30 +507,6 @@ def _build_user_data_export_archive(
             """,
             (int(user_id), int(user_id)),
         ).fetchall()
-        created_case_rows = connection.execute(
-            """
-            SELECT id, case_id, created_at, updated_at, status, label, outcome, tag_ids_json, payload_json, source_upload_id
-            FROM training_cases
-            WHERE
-                created_by_user_id = ?
-                OR created_by_client_identity_id IN (
-                    SELECT id FROM client_identities WHERE linked_user_id = ?
-                )
-            ORDER BY updated_at DESC, id DESC
-            """,
-            (int(user_id), int(user_id)),
-        ).fetchall()
-        sourced_case_rows = []
-        if upload_ids:
-            sourced_case_rows = connection.execute(
-                """
-                SELECT id, case_id, created_at, updated_at, status, label, outcome, tag_ids_json, payload_json, source_upload_id
-                FROM training_cases
-                """
-                + f" WHERE source_upload_id IN ({_placeholders(len(upload_ids))})"
-                + " ORDER BY updated_at DESC, id DESC",
-                tuple(upload_ids),
-            ).fetchall()
 
     warnings: list[str] = []
     payload = {
@@ -548,6 +585,19 @@ def _build_user_data_export_archive(
                 ],
             },
         },
+        "externalIdentities": [
+            {
+                "createdAt": str(row["created_at"]),
+                "updatedAt": str(row["updated_at"]),
+                "provider": str(row["provider"]),
+                "issuer": str(row["issuer"]),
+                "subject": str(row["subject"]),
+                "email": str(row["email"] or ""),
+                "username": str(row["username"] or ""),
+                "lastLoginAt": str(row["last_login_at"] or ""),
+            }
+            for row in identity_rows
+        ],
         "sessions": [
             {
                 "id": int(row["id"]),
@@ -569,17 +619,6 @@ def _build_user_data_export_archive(
                 "userAgent": str(row["user_agent"] or ""),
             }
             for row in reset_rows
-        ],
-        "adminMfaChallenges": [
-            {
-                "createdAt": str(row["created_at"]),
-                "expiresAt": str(row["expires_at"]),
-                "consumedAt": str(row["consumed_at"] or ""),
-                "failedAttempts": int(row["failed_attempts"] or 0),
-                "sourceIp": str(row["source_ip"] or ""),
-                "userAgent": str(row["user_agent"] or ""),
-            }
-            for row in mfa_rows
         ],
         "uploads": [
             {
@@ -607,8 +646,6 @@ def _build_user_data_export_archive(
             }
             for row in client_identity_rows
         ],
-        "trainingCasesCreatedByAccount": [_serialize_case_row(row) for row in created_case_rows],
-        "trainingCasesCurrentlySourcedFromAccountUploads": [_serialize_case_row(row) for row in sourced_case_rows],
         "trainingRuns": [
             {
                 "id": int(row["id"]),
@@ -664,51 +701,74 @@ def _build_user_data_export_archive(
         "counts": {
             "uploads": len(upload_rows),
             "linkedClientIdentities": len(client_identity_rows),
+            "externalIdentities": len(identity_rows),
             "sessions": len(sessions),
             "authFlows": len(auth_flow_rows),
             "totpFactors": len(totp_factor_rows),
             "passkeys": len(passkey_rows),
             "backupCodes": len(backup_code_rows),
-            "createdCases": len(created_case_rows),
-            "sourcedCases": len(sourced_case_rows),
             "auditLogsAsActor": len(audit_actor_rows),
             "auditLogsTargetingAccount": len(audit_target_rows),
         },
     }
 
-    upload_archive_entries: list[tuple[Path, str]] = []
-    for row in upload_rows:
-        upload_file_path = Path(str(row["stored_path"] or ""))
-        if not _path_is_safe(settings.uploads_dir, upload_file_path):
-            warnings.append(f"Upload #{int(row['id'])} raw file path was outside allowed storage and was skipped.")
-            continue
-        if not upload_file_path.exists():
-            warnings.append(f"Upload #{int(row['id'])} raw file is missing from disk.")
-            continue
-        upload_archive_entries.append(
-            (
-                upload_file_path,
-                f"uploads/upload-{int(row['id'])}-{_safe_file_name(str(row['original_file_name']))}",
-            )
+    upload_files: list[tuple[Path, str]] = []
+    quarantined_paths: dict[int, list[Path]] = {}
+    for row in quarantine_rows:
+        quarantined_paths.setdefault(int(row["upload_id"]), []).append(
+            _payload_file_path(settings.quarantine_dir, str(row["payload_sha256"]))
         )
+    for row in upload_rows:
+        upload_id = int(row["id"])
+        file_name = _safe_file_name(str(row["original_file_name"]))
+        stored_path = Path(str(row["stored_path"] or ""))
+        entries = [(stored_path, f"uploads/upload-{upload_id}-{file_name}")]
+        entries += [
+            (path, f"quarantine/upload-{upload_id}-part-{number}-{file_name}")
+            for number, path in enumerate(quarantined_paths.get(upload_id, []), start=1)
+            if path != stored_path
+        ]
+        for path, entry_name in entries:
+            if not any(_is_path_within(folder, path) for folder in (settings.uploads_dir, settings.quarantine_dir)):
+                warnings.append(f"Upload #{upload_id} raw file path was outside allowed storage and was skipped.")
+            elif not path.is_file():
+                warnings.append(f"Upload #{upload_id} raw file is missing from disk.")
+            else:
+                upload_files.append((path, entry_name))
 
-    archive_base = f"account-data-export-{int(user_row['id'])}-{_archive_timestamp()}"
-    archive_name = f"{archive_base}.zip"
-    with tempfile.TemporaryDirectory() as temp_dir_name:
-        temp_dir = Path(temp_dir_name)
-        archive_path = temp_dir / archive_name
+    linked_clients = "SELECT id FROM client_identities WHERE linked_user_id = ?"
+    case_lists = {
+        "trainingCasesCreatedByAccount": f"created_by_user_id = ? OR created_by_client_identity_id IN ({linked_clients})",
+        "trainingCasesCurrentlySourcedFromAccountUploads": (
+            f"source_upload_id IN (SELECT id FROM uploads WHERE user_id = ? OR client_identity_id IN ({linked_clients}))"
+        ),
+    }
+    size_limit = int(settings.data_export_max_archive_bytes)
+    archive_name = f"account-data-export-{int(user_row['id'])}-{_archive_timestamp()}.zip"
+    with tempfile.TemporaryDirectory(dir=_temp_dir(settings)) as temp_dir_name:
+        archive_path = Path(temp_dir_name) / archive_name
         with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr(
-                "account-data-export.json",
-                json.dumps(payload, ensure_ascii=True, indent=2).encode("utf-8"),
-            )
-            for upload_file_path, archive_name_entry in upload_archive_entries:
-                archive.write(upload_file_path, arcname=archive_name_entry)
 
-        size_bytes = archive_path.stat().st_size
-        if size_bytes > int(settings.data_export_max_archive_bytes):
-            raise _DataExportFailure("Account data export exceeds the configured email attachment limit.")
+            def _check_size() -> None:
+                # Stop as soon as the archive is too large to send.
+                if archive_path.stat().st_size > size_limit:
+                    raise _DataExportFailure("Account data export exceeds the configured email attachment limit.")
 
+            with archive.open("account-data-export.json", mode="w", force_zip64=True) as entry:
+                with io.TextIOWrapper(entry, encoding="utf-8", newline="") as stream:
+                    _write_export_document(
+                        stream.write,
+                        payload,
+                        {
+                            name: _case_pages(settings.database_path, condition, (int(user_id), int(user_id)))
+                            for name, condition in case_lists.items()
+                        },
+                        _check_size,
+                    )
+            for path, entry_name in upload_files:
+                archive.write(path, arcname=entry_name)
+                _check_size()
+        _check_size()
         archive_bytes = archive_path.read_bytes()
 
     return {
@@ -717,6 +777,60 @@ def _build_user_data_export_archive(
         "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
         "size_bytes": len(archive_bytes),
     }
+
+
+def _case_pages(database_path: Path | str, condition: str, params: tuple[int, ...]) -> Iterator[list[dict[str, Any]]]:
+    """Read cases in pages, newest first."""
+    with sqlite3.connect(database_path) as connection:
+        # Only the IDs: a page query with this condition would find and sort all cases of the user every time.
+        case_ids = [
+            int(row[0])
+            for row in connection.execute(f"SELECT id FROM training_cases WHERE {condition} ORDER BY id DESC", params).fetchall()
+        ]
+    for start in range(0, len(case_ids), _CASE_PAGE_SIZE):
+        page_ids = case_ids[start : start + _CASE_PAGE_SIZE]
+        with sqlite3.connect(database_path) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                f"""
+                SELECT id, case_id, created_at, updated_at, status, label, outcome, tag_ids_json, payload_json, source_upload_id
+                FROM training_cases
+                WHERE id IN ({", ".join("?" for _ in page_ids)})
+                ORDER BY id DESC
+                """,
+                tuple(page_ids),
+            ).fetchall()
+        yield [_serialize_case_row(row) for row in rows]
+
+
+def _write_export_document(
+    write: Callable[[str], Any],
+    payload: dict[str, Any],
+    case_lists: dict[str, Iterator[list[dict[str, Any]]]],
+    after_page: Callable[[], None],
+) -> None:
+    """Write one JSON object: the case lists first, then ``payload``, whose counts include the cases."""
+    totals = {}
+    write("{")
+    for name, pages in case_lists.items():
+        totals[name] = 0
+        write(f"\n  {json.dumps(name)}: [")
+        for page in pages:
+            for case in page:
+                write(",\n    " if totals[name] else "\n    ")
+                write(json.dumps(case, ensure_ascii=True))
+                totals[name] += 1
+            after_page()
+        write("\n  ],")
+    payload = {
+        **payload,
+        "counts": {
+            **payload["counts"],
+            "createdCases": totals["trainingCasesCreatedByAccount"],
+            "sourcedCases": totals["trainingCasesCurrentlySourcedFromAccountUploads"],
+        },
+    }
+    write(json.dumps(payload, ensure_ascii=True, indent=2)[1:])
 
 
 def _serialize_case_row(row: Any) -> dict[str, Any]:
@@ -738,16 +852,6 @@ def _email_delivery_available(settings: TrainingHubSettings) -> bool:
     return bool(settings.smtp_host.strip() and settings.smtp_from_email.strip())
 
 
-def _parse_utc_iso(value: str) -> datetime:
-    normalized = (value or "").strip()
-    if normalized.endswith("Z"):
-        normalized = normalized[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(normalized)
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
 def _json_load_list(value: str) -> list[Any]:
     try:
         decoded = json.loads(value)
@@ -766,20 +870,6 @@ def _json_load_object(value: str) -> dict[str, Any]:
 
 def _archive_timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-
-
-def _placeholders(count: int) -> str:
-    return ", ".join("?" for _ in range(max(1, int(count))))
-
-
-def _path_is_safe(base_dir: Path, candidate: Path) -> bool:
-    base_resolved = base_dir.resolve(strict=False)
-    candidate_resolved = candidate.resolve(strict=False)
-    try:
-        candidate_resolved.relative_to(base_resolved)
-        return True
-    except ValueError:
-        return False
 
 
 class _DataExportFailure(RuntimeError):

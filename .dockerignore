@@ -7,14 +7,11 @@
 venv
 env
 ENV
-__pycache__
-*.pyc
-*.pyo
-*.pyd
+**/__pycache__
+**/*.py[cod]
 .env
 .env.*
 !.env.example
 data
 tests
 README.md
-run.ps1

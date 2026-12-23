@@ -11,7 +11,7 @@ This repository contains two separate applications in one repo:
 - External web sign-in via approved GitHub OAuth and/or Authelia OIDC identities
 - Local app session management after external provider sign-in
 - Branded HTML emails with plain-text fallback for operational mail where enabled
-- Admin backup create/restore for DB + uploads + bundles
+- Admin backup create/restore for DB + uploads + quarantine + bundles
 - Player dashboard with own contribution stats
 - Upload form for `training-cases-v2.jsonl` files
 - Per-account upload history with download links
@@ -24,7 +24,7 @@ This repository contains two separate applications in one repo:
 - Public Bazaar endpoint at `/api/v1/bazaar`
 - Public player/profile QUERY endpoint at `/api/v1/players`
 - Admin button to:
-  - build one merged training bundle from all accepted uploads
+  - build one training bundle from the approved cases, each in its current version
 - Audit log also records upload and bundle downloads
 
 Data/state:
@@ -35,8 +35,10 @@ Data/state:
 
 Frontend files:
 
-- HTML templates: `sites/`
-- CSS: `css/`
+- HTML templates of both hubs and the emails: `sites/`
+- CSS: `css/hub.css` for the look both hubs share, `css/training-hub.css` and `css/marketguard-hub.css` for their own pages
+- fonts and pictures: `css/fonts/` (with their licenses) and `css/img/`
+- JavaScript: `js/`; the Training Hub pages also work without it
 
 Application packages:
 
@@ -49,7 +51,7 @@ Application packages:
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 Copy-Item .env.example .env
 ```
 
@@ -98,14 +100,15 @@ The repository now ships a single Compose stack behind bundled Caddy. It runs fi
 - `scamscreener-api` for the public Lowest BIN and Bazaar API
 - `marketguard-hub` for the public market website under `/market/`
 - `scamscreener-db` for the internal MariaDB database
-- `caddy` for public HTTPS termination and reverse proxy
+- `caddy` for routing requests to the services; HTTPS is terminated by an edge proxy in front of the stack, see [DEPLOY.md](DEPLOY.md)
 
 The stack keeps persistent state under `/app/data`, auto-generates a strong app secret on first boot when you do not provide one, auto-generates persistent MariaDB credentials for the managed internal database, and preserves the same public URLs as before.
 
 One-time setup:
 
 ```powershell
-Copy-Item .env.production.example .env.production
+Copy-Item .env.example .env.production
+docker network create scamscreener-edge
 # edit .env.production
 ```
 
@@ -117,18 +120,18 @@ python scripts/update.py
 
 What this path expects:
 
+- an edge proxy that terminates HTTPS and forwards to `scamscreener-caddy:80` on the Docker network `scamscreener-edge`
 - a real public domain in `CADDY_SITE_ADDRESS` such as `scamscreener.creepans.net`
 - `TRAINING_HUB_PUBLIC_BASE_URL` is set to the real public `https://...` URL
 - GitHub OAuth and/or Authelia OIDC are configured with explicit allowlists
 - `TRAINING_HUB_ADMIN_USERNAMES` and/or `TRAINING_HUB_ADMIN_EMAILS` are set for deterministic admin bootstrap
-- SMTP is configured only if you explicitly enable password reset or admin MFA mail flows
+- SMTP is configured only if users should get their account exports by email
 - `TRAINING_HUB_SITE_*` values are reviewed for `/impressum` and `/datenschutz`
 - persistent storage is kept on the Docker volumes
 
 What this path provides automatically:
 
-- one internal hub container, one internal API container, one internal market website container, one internal MariaDB container, one public Caddy container, and an optional internal Redis container
-- automatic HTTPS via Caddy
+- one internal hub container, one internal API container, one internal market website container, one internal MariaDB container, one Caddy container that routes between them, and an optional internal Redis container
 - `/api/v1/health` healthchecks for the hub and a dedicated internal health route for the API
 - public blocking of `/api/v1/health`, `/api/v1/metrics`, and internal-only health paths
 - generated persistent secret key when `TRAINING_HUB_SECRET_KEY` is omitted
@@ -146,15 +149,14 @@ The production topology is Compose-first. Running a single `docker run` containe
 
 ## 4) Environment variables
 
-- `CADDY_SITE_ADDRESS` default `http://localhost` (set a real domain for public Caddy TLS)
-- `CADDY_HTTP_PORT` default `80`
-- `CADDY_HTTPS_PORT` default `443`
+- `CADDY_SITE_ADDRESS` public domain; `scripts/preflight.sh` checks it against `TRAINING_HUB_PUBLIC_BASE_URL`
+- `CADDY_EXTRA_TRUSTED_PROXIES` optional, space-separated IPs or CIDR ranges of public proxies in front of the server; private addresses and Cloudflare are always accepted
 - `PORT` optional runtime port override used by the app image
 - `WEB_CONCURRENCY` optional worker count for the app image (default `1`; keep this value for the player QUERY route until its per-IP rate limiter is centralized)
 - `TRAINING_HUB_HOST` default `0.0.0.0`
 - `TRAINING_HUB_PORT` default `8080`
 - `TRAINING_HUB_ENV` default `development` (`production` enforces strict startup checks)
-- `TRAINING_HUB_PUBLIC_BASE_URL` optional absolute public base URL; recommended for production and used for reset links plus allowed-host fallback
+- `TRAINING_HUB_PUBLIC_BASE_URL` optional absolute public base URL; required for external sign-in, also used for links in emails and as allowed-host fallback
 - `TRAINING_HUB_ALLOWED_HOSTS` optional allowlist for `Host` header validation
 - `SCAMSCREENER_DB_MANAGED` default `false`; set `true` for the bundled internal MariaDB service
 - `SCAMSCREENER_DB_NAME` default `scamscreener_hub`
@@ -247,9 +249,9 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `MARKETGUARD_HYPIXEL_API_KEY` required for `/api/v1/players`; keep it only in the deployment secret environment
 - `MARKETGUARD_PLAYERS_RATE_LIMIT_PER_MINUTE` default `3` per source IP; set `0` only for controlled internal testing
 - `MARKETGUARD_PLAYERS_MAX_UPSTREAM_CONCURRENCY` default `4` per API worker; raise it only after checking the Player QUERY efficiency metrics and Hypixel quota
-- `MARKETGUARD_LOCAL_CACHE_ENABLED` toggles the small per-process response cache
+- `MARKETGUARD_LOCAL_CACHE_ENABLED` toggles the small per-process response cache for player and player-finance requests; Lowest BIN and Bazaar are always served from memory
 - `MARKETGUARD_LOCAL_CACHE_TTL_SECONDS` and `MARKETGUARD_LOCAL_CACHE_MAX_ENTRIES` bound local API RAM usage
-- `MARKETGUARD_REDIS_ENABLED` toggles the shared Redis response cache
+- `MARKETGUARD_REDIS_ENABLED` toggles the shared Redis response cache for the same requests; the API also works while Redis is down
 - `MARKETGUARD_REDIS_URL` optional direct Redis URL override
 - `MARKETGUARD_REDIS_HOST` / `MARKETGUARD_REDIS_PORT` / `MARKETGUARD_REDIS_DB` / `MARKETGUARD_REDIS_PASSWORD` configure Redis when `MARKETGUARD_REDIS_URL` is unset
 - `MARKETGUARD_REDIS_REQUIRE_TLS` enables `rediss://` for external Redis
@@ -270,25 +272,26 @@ Production-mode startup checks (`TRAINING_HUB_ENV=production`) enforce:
 - MariaDB TLS enabled for external MariaDB connections unless the managed internal compose database is used
 - at least one external sign-in provider must be configured
 
-Admin trigger creates a merged bundle and records the run as `prepared`.
+Admin trigger creates a training bundle and records the run as `prepared`.
 
 Security headers include CSP, COOP/CORP, `X-Frame-Options`, and `Permissions-Policy`.
-Failed/locked login attempts for known accounts are written to the audit log.
-Admin can run retention cleanup from `/admin` to prune stale sessions, reset tokens, legacy MFA challenges, generic auth flows, logs, uploads, bundles, backups, and rate-limit rows.
+Sign-ins and refused confirmations are written to the audit log.
+Admin can run retention cleanup from `/admin` or `/admin/system` to prune stale sessions, reset tokens, legacy MFA challenges, generic auth flows, logs, uploads, bundles, backups, and rate-limit rows.
 Automatic retention cleanup runs in the background when `TRAINING_HUB_RETENTION_AUTO_ENABLED=true`.
-Admin can create and restore backups from `/admin` (archive includes DB export + uploads + bundles; restore requires valid signed manifest).
+Admin can create and restore backups from `/admin/system`. The archive has a DB export plus the files of uploads, quarantine, and bundles, but no sessions, sign-in tokens, or data export requests. A restore needs a valid signed manifest and signs out everyone except the admin who runs it.
 Prometheus-compatible monitoring is available at the internal-only `/api/v1/metrics` endpoint.
 
 Container hardening defaults:
 - runs as non-root user
 - read-only root filesystem in `docker-compose.yml`
-- dropped Linux capabilities (`cap_drop: ALL`)
+- dropped Linux capabilities (`cap_drop: ALL`; Redis and Caddy get the few they need)
+- each container only receives the secrets it uses
 - `no-new-privileges` enabled
 - internal MariaDB transport stays on the private Compose network; use external MariaDB plus TLS settings if you need DB-layer encryption
 
 Supply-chain checks:
-- GitHub Actions workflow `.github/workflows/server-security.yml` runs `pip-audit` and `trivy`
-- Dependabot config `.github/dependabot.yml` enables weekly dependency updates
+- GitHub Actions workflow `.github/workflows/server-security.yml` runs the tests on SQLite and MariaDB, `pip-audit` and `trivy`, builds the image, and validates the Compose file and the Caddyfile
+- Dependabot config `.github/dependabot.yml` enables weekly updates for Python packages, GitHub Actions, and Docker images; MariaDB stays on `11.4`
 
 ## 5) API endpoints
 
@@ -305,7 +308,7 @@ Supply-chain checks:
 - `POST /api/v1/client/auth/logout`
 
 `/api/v1/health` is an internal-only observability endpoint that returns status, UTC time, user/upload counts, and storage metadata.
-`/api/v2/lowestbin` returns an object with top-level `lastUpdated` plus a `products` object whose keys are item identifiers and whose values contain the current Lowest BIN `price`, seller `auctioneerUuid`, Hypixel auction `item_name`, and snapshot-based `avg7d` / `avg30d` averages over deduplicated Hypixel snapshots.
+`/api/v2/lowestbin` returns an object with top-level `lastUpdated` plus a `products` object whose keys are item identifiers and whose values contain the current Lowest BIN `price`, seller `auctioneerUuid`, Hypixel auction `item_name`, and snapshot-based `avg7d` / `avg30d` averages over deduplicated Hypixel snapshots. An average is left out, never `null`, while the item has no history in its window.
 `QUERY /api/v2/lowestbin` accepts a JSON body with a non-empty `products` array and returns the same response shape containing only the requested identifiers. Unknown identifiers are omitted. The QUERY method is additive and does not replace the GET endpoint; because the HTTP QUERY method is currently an IETF Internet-Draft, clients should retain GET as a compatibility fallback.
 
 `QUERY /api/v1/players` accepts up to ten Minecraft usernames or UUIDs. Each entry may include a SkyBlock profile UUID; if `profileId` is omitted, the API automatically uses the player's selected SkyBlock profile. It returns each player in request order with the canonical UUID, first join timestamp, resolved profile, bank/purse coins, decoded armor and equipment item lists, and SkyBlock skill level plus XP. The endpoint is public but rate-limited and uses `MARKETGUARD_HYPIXEL_API_KEY` only on the server. Profile privacy settings or upstream failures can make individual fields unavailable; the response reports that through `status` and `unavailableFields` without exposing raw upstream data. If that key is missing or rejected by Hypixel, the route returns HTTP 419 with a generic error detail. The top-level response status is `ok` or `stale` when served from the shared cache; clients can also inspect `X-Data-Stale`. Cache misses for the same normalized request share one in-flight upstream lookup, the upstream work is bounded per worker, and skill definitions are cached for one hour.

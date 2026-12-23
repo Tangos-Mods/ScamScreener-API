@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import html
+import re
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 
@@ -139,6 +142,18 @@ def _set_confirm_flow_cookie(
     return str(flow["token"])
 
 
+def _next_page(response) -> str:
+    """Return where the page sends the browser. The hub uses it instead of a redirect after leaving the site."""
+    match = re.search(r'http-equiv="refresh" content="0;url=([^"]*)"', response.text)
+    assert match is not None
+    return html.unescape(match.group(1))
+
+
+def _confirm_link(response) -> str:
+    (link,) = re.findall(r'href="(/account/confirm/external/[^"]*)"', response.text)
+    return link
+
+
 def _csrf_token(client: TestClient) -> str:
     token = client.cookies.get(CSRF_COOKIE_NAME)
     if token:
@@ -163,10 +178,9 @@ def test_login_page_lists_external_providers(tmp_path: Path) -> None:
 def test_external_auth_start_redirects_to_provider(tmp_path: Path, monkeypatch) -> None:
     client = TestClient(create_training_hub_app(_settings(tmp_path)))
 
-    def _fake_start(_settings, *, provider: str, next_path: str, reauth: bool, source_ip: str = "", user_agent: str = ""):
+    def _fake_start(_settings, *, provider: str, next_path: str, source_ip: str = "", user_agent: str = ""):
         assert provider == "github"
         assert next_path == "/dashboard"
-        assert reauth is False
         return {"ok": True, "redirect_url": "https://github.com/login/oauth/authorize?client_id=test"}
 
     monkeypatch.setattr("app.training_hub.routes.public_auth_external.create_external_auth_redirect", _fake_start)
@@ -201,8 +215,8 @@ def test_external_auth_callback_sets_session_cookie_and_redirects(tmp_path: Path
 
     callback = client.get("/auth/external/github/callback?state=state-123&code=code-123", follow_redirects=False)
 
-    assert callback.status_code == 303
-    assert callback.headers["location"] == "/dashboard"
+    assert callback.status_code == 200
+    assert _next_page(callback) == "/dashboard"
 
     dashboard = client.get("/dashboard")
     assert dashboard.status_code == 200
@@ -235,8 +249,9 @@ def test_account_security_page_only_shows_external_provider_status(tmp_path: Pat
     response = client.get("/account/security")
 
     assert response.status_code == 200
-    assert "Provider-managed authentication" in response.text
-    assert "Local passwords, password reset, authenticator apps, passkeys, and backup codes" in response.text
+    assert "There is no extra password." in response.text
+    assert "You change these in your GitHub account. There is nothing to set up here." in response.text
+    assert 'type="password"' not in response.text
     assert "Update password" not in response.text
     assert "Registered passkeys" not in response.text
     assert "Backup codes" not in response.text
@@ -290,22 +305,48 @@ def test_account_confirm_single_provider_starts_external_reauth(tmp_path: Path, 
     _login_client(client, settings, user_id=user_id)
     confirm_token = _set_confirm_flow_cookie(client, settings, user_id=user_id, page="privacy", action="data-purge")
 
-    def _fake_start(_settings, *, provider: str, next_path: str, reauth: bool, source_ip: str = "", user_agent: str = ""):
+    def _fake_start(_settings, *, provider: str, next_path: str, source_ip: str = "", user_agent: str = ""):
         assert provider == "github"
-        assert reauth is True
         assert confirm_token in next_path
-        return {"ok": True, "redirect_url": "https://github.com/login/oauth/authorize?stepup=1"}
+        return {"ok": True, "redirect_url": "https://github.com/login/oauth/authorize?stepup=1&state=x"}
 
     monkeypatch.setattr("app.training_hub.routes.public_dashboard_account.create_external_auth_redirect", _fake_start)
 
     response = client.get("/account/confirm", follow_redirects=False)
 
-    assert response.status_code == 303
-    assert response.headers["location"] == "/account/confirm/external/github"
+    assert response.status_code == 200
+    launch = client.get(_confirm_link(response), follow_redirects=False)
+    assert launch.status_code == 200
+    assert _next_page(launch) == "https://github.com/login/oauth/authorize?stepup=1&state=x"
 
-    launch = client.get("/account/confirm/external/github", follow_redirects=False)
-    assert launch.status_code == 303
-    assert launch.headers["location"] == "https://github.com/login/oauth/authorize?stepup=1"
+
+def test_account_confirm_with_authelia_starts_like_a_sign_in(tmp_path: Path, monkeypatch) -> None:
+    settings = _settings(tmp_path)
+    user_id = _create_user(settings, username="owner", email="owner@example.com")
+    _link_identity(
+        settings,
+        user_id=user_id,
+        provider="authelia",
+        issuer="https://auth.example.com",
+        subject="authelia-owner",
+        username="owner",
+        email="owner@example.com",
+    )
+    client = TestClient(create_training_hub_app(settings))
+    _login_client(client, settings, user_id=user_id)
+    _set_confirm_flow_cookie(client, settings, user_id=user_id, page="privacy", action="data-purge")
+    monkeypatch.setattr(
+        "app.training_hub.core.external_auth._oidc_discovery_document",
+        lambda _issuer: {"authorization_endpoint": "https://auth.example.com/authorize"},
+    )
+
+    launch = client.get(_confirm_link(client.get("/account/confirm")), follow_redirects=False)
+
+    assert launch.status_code == 200
+    address = urlsplit(_next_page(launch))
+    assert address.netloc == "auth.example.com"
+    # Told to ask for the password again, Authelia 4.39 asks without end and 4.38 sends people back with an error.
+    assert not {"prompt", "max_age"} & parse_qs(address.query).keys()
 
 
 def test_external_step_up_callback_executes_confirmed_action_for_same_user(tmp_path: Path, monkeypatch) -> None:
@@ -344,8 +385,8 @@ def test_external_step_up_callback_executes_confirmed_action_for_same_user(tmp_p
     monkeypatch.setattr("app.training_hub.routes.public_auth_external.complete_external_auth_exchange", _fake_exchange)
 
     callback = client.get("/auth/external/github/callback?state=state-123&code=code-123", follow_redirects=False)
-    assert callback.status_code == 303
-    assert callback.headers["location"] == "/account/confirm/complete"
+    assert callback.status_code == 200
+    assert _next_page(callback) == "/account/confirm/complete"
 
     completed = client.get("/account/confirm/complete")
     assert completed.status_code == 200
@@ -397,8 +438,8 @@ def test_external_step_up_callback_rejects_mismatched_user(tmp_path: Path, monke
 
     callback = client.get("/auth/external/github/callback?state=state-123&code=code-123", follow_redirects=False)
 
-    assert callback.status_code == 303
-    assert callback.headers["location"] == "/account/privacy?error=External+confirmation+did+not+match+this+account"
+    assert callback.status_code == 200
+    assert _next_page(callback) == "/account/privacy?error=You+confirmed+with+a+different+GitHub+account.+Nothing+was+changed."
 
     with sqlite3.connect(settings.database_path) as connection:
         blocked = connection.execute(

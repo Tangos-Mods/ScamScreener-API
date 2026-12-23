@@ -10,7 +10,11 @@ from urllib.parse import urlsplit
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from ..config.settings import TrainingHubSettings
-from ..core.common import _format_utc_timestamp
+from ..core.common import _format_day_time
+
+
+class EmailDeliveryError(RuntimeError):
+    """An email could not be sent. The text is safe to log, it never contains the address of the recipient."""
 
 
 @lru_cache(maxsize=1)
@@ -63,6 +67,17 @@ def _build_email_message(
 
 
 def _send_message(settings: TrainingHubSettings, message: EmailMessage) -> None:
+    try:
+        _deliver_message(settings, message)
+    except (smtplib.SMTPException, OSError) as exception:
+        # The original error of a refused recipient contains the address.
+        codes = [code for code, _ in getattr(exception, "recipients", {}).values()]
+        code = getattr(exception, "smtp_code", codes[0] if codes else None)
+        reason = type(exception).__name__ if code is None else f"{type(exception).__name__}, SMTP code {code}"
+        raise EmailDeliveryError(f"Email delivery failed ({reason}).") from None
+
+
+def _deliver_message(settings: TrainingHubSettings, message: EmailMessage) -> None:
     timeout_seconds = 15
     if settings.smtp_use_tls:
         context = ssl.create_default_context()
@@ -95,17 +110,18 @@ def send_account_data_export_email(
     archive_bytes: bytes,
     size_bytes: int,
 ) -> None:
-    subject = "ScamScreener Account Data Export"
-    formatted_requested_at = _format_utc_timestamp(requested_at)
+    subject = "ScamScreener account data export"
+    formatted_requested_at = f"{_format_day_time(requested_at)} UTC"
     message = _build_email_message(
         settings,
         recipient_email=recipient_email,
         subject=subject,
         plain_text=(
-            "Your ScamScreener account data export is attached to this email.\n\n"
-            f"Requested at (UTC): {formatted_requested_at}\n"
-            f"Attachment: {archive_name} ({int(size_bytes)} bytes)\n\n"
-            "For security reasons, secret hashes, internal storage paths, and full audit-log detail text are not included."
+            "You asked for an export of your ScamScreener account data. It is attached to this email.\n\n"
+            f"Requested at: {formatted_requested_at}\n"
+            f"Attachment: {archive_name} ({int(size_bytes):,} bytes)\n\n"
+            "For security reasons, the export leaves out secret hashes, internal server paths, the contents of training "
+            "bundles and the full detail text of the audit log."
         ),
         html_template_name="account_data_export_email.html",
         html_context={
@@ -114,7 +130,7 @@ def send_account_data_export_email(
             "site_url": settings.public_base_url,
             "requested_at": formatted_requested_at,
             "archive_name": archive_name,
-            "size_bytes": str(int(size_bytes)),
+            "size_bytes": f"{int(size_bytes):,}",
             "support_email": settings.smtp_from_email,
         },
         attachments=[
@@ -136,17 +152,17 @@ def send_account_deletion_email(
     username: str,
     deleted_at: str,
 ) -> None:
-    subject = "ScamScreener Account Deleted"
-    formatted_deleted_at = _format_utc_timestamp(deleted_at)
+    subject = "ScamScreener account deleted"
+    formatted_deleted_at = f"{_format_day_time(deleted_at)} UTC"
     message = _build_email_message(
         settings,
         recipient_email=recipient_email,
         subject=subject,
         plain_text=(
-            "Your ScamScreener account was deleted by an administrator.\n\n"
+            "An administrator deleted your ScamScreener account.\n\n"
             f"Username: {username}\n"
-            f"Deleted at (UTC): {formatted_deleted_at}\n\n"
-            "If you believe this was a mistake, contact support."
+            f"Deleted at: {formatted_deleted_at}\n\n"
+            f"If you believe this was a mistake, contact support at {settings.smtp_from_email}."
         ),
         html_template_name="account_deletion_email.html",
         html_context={

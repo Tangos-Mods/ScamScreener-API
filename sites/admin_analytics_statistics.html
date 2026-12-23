@@ -1,36 +1,68 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
+{% import "_ui.html" as ui %}
+{% set active_page = "/admin/analytics/statistics" %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Training Hub Admin Analytics Statistics{% endblock %}
-{% block page_eyebrow %}Analytics{% endblock %}
+{% macro percent(number) -%}
+    {% set share = number * 100 / total %}{{ "under 1" if 0 < share < 1 else "over 99" if 99 < share < 100 else share|round|int }}%
+{%- endmacro %}
+
+{% macro figure(value, name, meaning) %}
+    <div><dt>{{ name }}<span class="sub">{{ meaning }}</span></dt><dd>{{ value }}</dd></div>
+{% endmacro %}
+
+{% set totals = monitoring.totals %}
+{% set recent = monitoring.case_statistics %}
+{% set total = totals.training_cases %}
+{% set parts = [
+    ("waiting", "submitted", "Waiting", total - totals.training_cases_approved - totals.training_cases_rejected),
+    ("approved", "approved", "Approved", totals.training_cases_approved),
+    ("rejected", "rejected", "Rejected", totals.training_cases_rejected),
+] %}
+
+{% block title %}Training Hub Statistics{% endblock %}
 {% block page_title %}Statistics{% endblock %}
-{% block page_intro %}This area is reserved for historical dashboards and deeper analytical views. The page is intentionally kept minimal until those reports are defined.{% endblock %}
-{% block page_actions %}
-    <a class="btn btn-outline-secondary" href="/admin">Back to Overview</a>
-{% endblock %}
+{% block page_intro %}How far the review is, and how many cases come in.{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-    </section>
-{% endif %}
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Analytics</p>
-            <h2>Statistics</h2>
-        </div>
+<section class="card" aria-labelledby="review-title">
+    <div class="card-head">
+        <h2 id="review-title">Review progress</h2>
+        {% if total %}<span class="muted">{{ total|int_grouped }} {{ "case" if total == 1 else "cases" }}</span>{% endif %}
     </div>
-    <article class="summary-panel">
-        <p class="summary-panel-label">Reserved</p>
-        <p>Future trend dashboards, cohort views, and longer-running case statistics will live here.</p>
-    </article>
+    {% if total %}
+        <div class="split-bar" aria-hidden="true">
+            {% for key, _, name, number in parts if number %}
+                <svg class="part-{{ key }}" width="{{ "%.1f"|format(number * 100 / total) }}%"><title>{{ name }}: {{ number|int_grouped }}</title></svg>
+            {% endfor %}
+        </div>
+        <ul class="facts">
+            {% for key, status, name, number in parts %}
+                <li><a href="/admin/cases?status={{ status }}"><span class="swatch part-{{ key }}"></span>{{ name }}<span class="muted">{{ percent(number) }}</span><strong>{{ number|int_grouped }}</strong>{{ ui.icon("next") }}</a></li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <div class="empty empty-start">
+            <img src="/css/img/island-training.svg" alt="" width="640" height="520">
+            <p><strong>No cases yet</strong>With the first upload you see here how many are waiting, approved and rejected.</p>
+        </div>
+    {% endif %}
+</section>
+
+<section class="card" aria-labelledby="new-title">
+    <h2 id="new-title">New cases</h2>
+    <dl class="figures figures-explained figures-rows">
+        {{ figure(recent.today|int_grouped, "Today", "Since 00:00 UTC") }}
+        {{ figure(recent.last_7_days|int_grouped, "Last 7 days", "Today and the six days before") }}
+        {{ figure("%.2f"|format(recent.daily_average), "Average per day", "Over " ~ recent.recording_days|int_grouped ~ " days, since the first case" if recent.recording_days > 1 else "Since the first case") }}
+    </dl>
+</section>
+
+<section class="card" aria-labelledby="hub-title">
+    <h2 id="hub-title">In the hub</h2>
+    <dl class="figures figures-explained figures-rows">
+        {{ figure(totals.uploads|int_grouped, "Uploads", "Files that players sent in") }}
+        {{ figure(totals.users|int_grouped, "Users", "Accounts, admins included") }}
+        {{ figure(totals.training_runs|int_grouped, "Training runs", "Each run packs one bundle") }}
+    </dl>
 </section>
 {% endblock %}

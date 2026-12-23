@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import threading
 import time
 from pathlib import Path
 
@@ -10,137 +12,75 @@ from ..config.settings import TrainingHubSettings
 from .security import _client_ip
 
 
+logger = logging.getLogger(__name__)
+
+# No rule counts over a window that is longer than this.
+_KEEP_SECONDS = 2 * 60 * 60
+_CLEANUP_INTERVAL_SECONDS = 60
+_CLEANUP_BATCH_SIZE = 1000
+
+
 class _DatabaseRateLimiter:
+    """Counts requests per key in fixed time windows. The counters are shared by all processes of the hub."""
+
     def __init__(self, database_path: Path | str) -> None:
         self.database_path = database_path
+        self._cleanup_lock = threading.Lock()
+        self._next_cleanup = 0.0
 
     def allow(self, key: str, max_requests: int, window_seconds: int) -> tuple[bool, int]:
+        """Count one request. Returns whether it is allowed, and otherwise after how many seconds to try again."""
         now = int(time.time())
-        safe_window = max(1, int(window_seconds))
-        bucket_start = now - (now % safe_window)
-        retry_after = max(1, (bucket_start + safe_window) - now)
-        stale_before = bucket_start - (safe_window * 12)
+        window = max(1, int(window_seconds))
+        bucket_start = now - (now % window)
+        self._delete_old_counters(now)
 
+        # One statement on the primary key: reading first makes new clients that arrive together block
+        # each other on MariaDB. The counter stops above the limit, so blocked requests cannot overflow it.
         if sqlite3.is_mariadb_target(self.database_path):
-            return self._allow_mariadb(key, max_requests, bucket_start, retry_after, stale_before, now)
-        return self._allow_sqlite(key, max_requests, bucket_start, retry_after, stale_before, now)
-
-    def _allow_sqlite(
-        self,
-        key: str,
-        max_requests: int,
-        bucket_start: int,
-        retry_after: int,
-        stale_before: int,
-        now: int,
-    ) -> tuple[bool, int]:
-        with sqlite3.connect(self.database_path) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute("DELETE FROM rate_limit_hits WHERE bucket_start < ?", (stale_before,))
-            row = connection.execute(
-                """
-                SELECT count
-                FROM rate_limit_hits
-                WHERE bucket_key = ? AND bucket_start = ?
-                """,
-                (key, bucket_start),
-            ).fetchone()
-
-            if row is None:
-                connection.execute(
-                    """
-                    INSERT INTO rate_limit_hits (bucket_key, bucket_start, count, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (key, bucket_start, 1, str(now)),
-                )
-                connection.commit()
-                return True, 0
-
-            current_count = int(row[0])
-            if current_count >= max_requests:
-                connection.commit()
-                return False, retry_after
-
-            connection.execute(
-                """
-                UPDATE rate_limit_hits
-                SET count = ?, updated_at = ?
-                WHERE bucket_key = ? AND bucket_start = ?
-                """,
-                (current_count + 1, str(now), key, bucket_start),
+            on_conflict = "ON DUPLICATE KEY UPDATE count = LEAST(count + 1, ?), updated_at = VALUES(updated_at)"
+        else:
+            on_conflict = (
+                "ON CONFLICT(bucket_key, bucket_start) "
+                "DO UPDATE SET count = MIN(count + 1, ?), updated_at = excluded.updated_at"
             )
-            connection.commit()
+
+        def _count(connection) -> int:
+            connection.execute(
+                f"INSERT INTO rate_limit_hits (bucket_key, bucket_start, count, updated_at) VALUES (?, ?, 1, ?) {on_conflict}",
+                (key, bucket_start, str(now), int(max_requests) + 1),
+            )
+            row = connection.execute(
+                "SELECT count FROM rate_limit_hits WHERE bucket_key = ? AND bucket_start = ?", (key, bucket_start)
+            ).fetchone()
+            return int(row[0])
+
+        if sqlite3.run_in_transaction(self.database_path, _count) <= int(max_requests):
             return True, 0
+        return False, max(1, bucket_start + window - now)
 
-    def _allow_mariadb(
-        self,
-        key: str,
-        max_requests: int,
-        bucket_start: int,
-        retry_after: int,
-        stale_before: int,
-        now: int,
-    ) -> tuple[bool, int]:
-        for _attempt in range(3):
+    def _delete_old_counters(self, now: int) -> None:
+        with self._cleanup_lock:
+            if time.monotonic() < self._next_cleanup:
+                return
+            self._next_cleanup = time.monotonic() + _CLEANUP_INTERVAL_SECONDS
+        try:
+            # Deleting a range would also lock the counters of requests that are running right now.
             with sqlite3.connect(self.database_path) as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                connection.execute("DELETE FROM rate_limit_hits WHERE bucket_start < ?", (stale_before,))
-
-                updated = connection.execute(
-                    """
-                    UPDATE rate_limit_hits
-                    SET count = count + 1, updated_at = ?
-                    WHERE bucket_key = ? AND bucket_start = ? AND count < ?
-                    """,
-                    (str(now), key, bucket_start, max_requests),
+                old_keys = connection.execute(
+                    "SELECT bucket_key, bucket_start FROM rate_limit_hits WHERE bucket_start < ? LIMIT ?",
+                    (now - _KEEP_SECONDS, _CLEANUP_BATCH_SIZE),
+                ).fetchall()
+            if old_keys:
+                sqlite3.run_in_transaction(
+                    self.database_path,
+                    lambda connection: connection.executemany(
+                        "DELETE FROM rate_limit_hits WHERE bucket_key = ? AND bucket_start = ?", old_keys
+                    ),
                 )
-                if updated.rowcount == 1:
-                    connection.commit()
-                    return True, 0
-
-                row = connection.execute(
-                    """
-                    SELECT count
-                    FROM rate_limit_hits
-                    WHERE bucket_key = ? AND bucket_start = ?
-                    """,
-                    (key, bucket_start),
-                ).fetchone()
-                if row is not None:
-                    current_count = int(row[0])
-                    connection.commit()
-                    if current_count >= max_requests:
-                        return False, retry_after
-                    continue
-
-                try:
-                    connection.execute(
-                        """
-                        INSERT INTO rate_limit_hits (bucket_key, bucket_start, count, updated_at)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (key, bucket_start, 1, str(now)),
-                    )
-                    connection.commit()
-                    return True, 0
-                except Exception as exc:
-                    connection.rollback()
-                    if not self._is_duplicate_key_error(exc):
-                        raise
-
-        return False, retry_after
-
-    @staticmethod
-    def _is_duplicate_key_error(exc: Exception) -> bool:
-        message = str(exc).lower()
-        error_name = exc.__class__.__name__.lower()
-        return (
-            "duplicate" in message
-            or "unique" in message
-            or "integrity" in error_name
-            or "1062" in message
-        )
+        except Exception:
+            # Old rows do no harm. The request must not fail because of them.
+            logger.warning("Old rate limit counters could not be deleted.", exc_info=True)
 
 
 def _rate_limit_rule(
@@ -151,8 +91,6 @@ def _rate_limit_rule(
     normalized_method = method.upper()
 
     if normalized_method == "POST":
-        if path == "/login":
-            return "auth.login", 12, 300
         if path == "/dashboard/upload":
             return "upload.submit", 12, 600
         if path == "/api/v1/client/uploads":

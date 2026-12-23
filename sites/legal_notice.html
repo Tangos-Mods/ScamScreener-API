@@ -1,101 +1,54 @@
-{% extends "base.html" %}
+{% extends "public.html" %}
 
-{% block shell_mode %}{% if current_user %}app{% else %}public{% endif %}{% endblock %}
-{% block html_lang %}en{% endblock %}
 {% block title %}Legal Notice - ScamScreener{% endblock %}
-{% block page_eyebrow %}{% if current_user %}Reference{% endif %}{% endblock %}
-{% block page_title %}{% if current_user %}Legal Notice{% endif %}{% endblock %}
-{% block page_intro %}{% if current_user %}Provider identification and operator contact details for this deployment.{% endif %}{% endblock %}
 
 {% block content %}
-<section class="{% if current_user %}section-shell workspace-section{% else %}document-shell{% endif %}">
-    {% if not current_user %}
-        <div class="public-page-header">
-            <p class="section-kicker">ScamScreener</p>
+<main id="main-content" class="legal">
+    <header class="welcome">
+        <div>
             <h1>Legal Notice</h1>
-            <p class="document-lead">Provider identification for this deployed ScamScreener community project instance.</p>
-            <div class="overview-strip compact">
-                <article class="overview-stat">
-                    <span>Project classification</span>
-                    <strong>{{ site_project_classification }}</strong>
-                </article>
-                <article class="overview-stat">
-                    <span>Operator details</span>
-                    <strong>
-                        {% if site_operator_identity_complete %}
-                            Configured
-                        {% else %}
-                            Incomplete
-                        {% endif %}
-                    </strong>
-                </article>
-            </div>
+            {% if current_user %}
+                <p>Provider identification and operator contact details for this deployment.</p>
+            {% else %}
+                <p>Provider identification for this deployed ScamScreener community project instance.</p>
+            {% endif %}
         </div>
-    {% else %}
-        <div class="section-header">
-            <div>
-                <p class="section-kicker">Provider</p>
-                <h2>Operator identity and deployment context</h2>
-            </div>
-        </div>
-        <div class="overview-strip compact">
-            <article class="overview-stat">
-                <span>Project classification</span>
-                <strong>{{ site_project_classification }}</strong>
-            </article>
-            <article class="overview-stat">
-                <span>Operator details</span>
-                <strong>
-                    {% if site_operator_identity_complete %}
-                        Configured
-                    {% else %}
-                        Incomplete
-                    {% endif %}
-                </strong>
-            </article>
-        </div>
-    {% endif %}
+        <img class="float" src="/css/img/island-training.svg" width="640" height="520" alt="">
+    </header>
 
-    {% include "_legal_warning.html" %}
-
-    <div class="public-section-grid">
-        <section class="public-section-panel">
-            <p class="section-kicker">Provider</p>
-            <h2>Operator identity</h2>
-            <dl class="public-kv-list">
-                <div>
-                    <dt>Name</dt>
-                    <dd>{{ site_operator_name }}</dd>
-                </div>
-                <div>
-                    <dt>Postal address</dt>
-                    <dd class="legal-block">{{ site_postal_address }}</dd>
-                </div>
-                <div>
-                    <dt>Contact</dt>
-                    <dd class="legal-block">{{ site_contact_channel }}</dd>
-                </div>
-            </dl>
-        </section>
-
-        <section class="public-section-panel">
-            <p class="section-kicker">Project status</p>
-            <h2>Deployment context</h2>
-            <p>
-                This deployment is labeled as a {{ site_project_classification|lower }}. A lack of commercial intent
-                does not automatically remove provider-identification or privacy obligations.
-            </p>
-            <p>
-                If the service publishes editorial content or is made available to the public, additional disclosures
-                may be required.
-            </p>
-            <dl class="public-kv-list">
-                <div>
-                    <dt>Public base URL</dt>
-                    <dd class="legal-block">{{ public_base_url }}</dd>
+    <div class="stack">
+        <section class="card">
+            {% if current_user %}<h2>Operator identity and deployment context</h2>{% endif %}
+            <dl class="rail">
+                <div class="long"><dt>Project classification</dt><dd>{{ site_project_classification }}</dd></div>
+                <div class="long">
+                    <dt>Operator details</dt>
+                    <dd>{{ ui.chip("green", "check", "Configured") if site_operator_identity_complete else ui.chip("orange", "warn", "Incomplete") }}</dd>
                 </div>
             </dl>
         </section>
     </div>
-</section>
+
+    <div class="stack">
+        {% include "_legal_warning.html" %}
+        <article class="card legal-text">
+            <section>
+                <h2>Operator identity</h2>
+                <dl class="rail">
+                    <div><dt>Name</dt><dd>{{ site_operator_name }}</dd></div>
+                    <div><dt>Postal address</dt><dd><address>{{ site_postal_address }}</address></dd></div>
+                    <div><dt>Contact</dt><dd><address>{{ site_contact_channel }}</address></dd></div>
+                </dl>
+            </section>
+            <section>
+                <h2>Deployment context</h2>
+                <p>This deployment is labeled as a {{ site_project_classification|lower }}. A lack of commercial intent does not automatically remove provider-identification or privacy obligations.</p>
+                <p>If the service publishes editorial content or is made available to the public, additional disclosures may be required.</p>
+                <dl class="rail">
+                    <div><dt>Public base URL</dt><dd>{{ public_base_url }}</dd></div>
+                </dl>
+            </section>
+        </article>
+    </div>
+</main>
 {% endblock %}

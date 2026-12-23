@@ -1,87 +1,72 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
+{% set active_page = "/account/security" %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Account Security{% endblock %}
-{% block page_eyebrow %}Account{% endblock %}
+{% block title %}Training Hub Security{% endblock %}
 {% block page_title %}Security{% endblock %}
-{% block page_intro %}Sign-in and sensitive action confirmation are managed through approved external identity providers.{% endblock %}
+{% block page_intro %}You sign in with an account you already have. There is no extra password.{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-    </section>
+{% set linked = linked_external_identities|map(attribute="provider_label")|unique|list %}
+{% set offered = external_auth_providers|map(attribute="label")|map("replace", "Continue with ", "")|list %}
+{% set others = offered|reject("in", linked)|join(" or ") %}
+
+{% if admin_navigation_locked %}
+<section id="admin-mfa-setup" class="card" aria-labelledby="locked-title">
+    <div class="action-row">
+        <span class="tile">{{ ui.icon("lock") }}</span>
+        <div>
+            <h2 id="locked-title">The admin pages are locked</h2>
+            <p class="about">This hub asks admins for two-factor sign-in. That comes with GitHub or Authelia, and neither is set up on this server. Add one of them to the server settings and restart the hub, DEPLOY.md shows how.</p>
+        </div>
+    </div>
+</section>
 {% endif %}
 
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">External Access</p>
-            <h2>Provider-managed authentication</h2>
-            <p class="section-copy">Local passwords, password reset, authenticator apps, passkeys, and backup codes are no longer active product features in this deployment.</p>
-        </div>
-    </div>
-    <div class="summary-grid">
-        <article class="summary-panel">
-            <p class="summary-panel-label">Configured providers</p>
-            <strong class="summary-metric">{{ external_auth_providers|length }}</strong>
-            <p>
-                {% for provider in external_auth_providers %}
-                    {{ provider.label }}{% if not loop.last %}, {% endif %}
-                {% endfor %}
-            </p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Linked identities</p>
-            <strong class="summary-metric">{{ linked_external_identities|length }}</strong>
-            <p>Your account can reauthenticate only through providers already linked to this local user.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Sessions</p>
-            <strong class="summary-metric">Local</strong>
-            <p>After provider sign-in, the app keeps using its own secure session cookie for the workspace session.</p>
-        </article>
-    </div>
-</section>
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Linked Providers</p>
-            <h2>External identity status</h2>
-            <p class="section-copy">These identities are eligible for external reauthentication on sensitive account actions.</p>
-        </div>
-    </div>
-    <div class="table-shell">
-        <table class="table align-middle mb-0">
-            <thead>
-            <tr>
-                <th>Provider</th>
-                <th>Account</th>
-                <th>Email</th>
-                <th>Last sign-in</th>
-            </tr>
-            </thead>
-            <tbody>
-            {% if linked_external_identities %}
-                {% for row in linked_external_identities %}
-                    <tr>
-                        <td>{{ row.provider_label }}</td>
-                        <td>{% if row.username %}{{ row.username }}{% else %}<span class="muted">{{ row.subject }}</span>{% endif %}</td>
-                        <td>{% if row.email %}{{ row.email }}{% else %}<span class="muted">not shared</span>{% endif %}</td>
-                        <td>{% if row.last_login_at %}{{ row.last_login_at|datetime_utc }}{% else %}<span class="muted">unknown</span>{% endif %}</td>
-                    </tr>
-                {% endfor %}
+<div class="columns">
+    <div class="main-column stack">
+        <section class="card" aria-labelledby="sign-in-title">
+            <h2 id="sign-in-title">How you sign in</h2>
+            <p class="about">Your account on this hub is {{ current_user.username }}, {{ current_user.email }}.</p>
+            {% if linked %}
+                <ul class="sign-ins">
+                    {% for row in linked_external_identities %}
+                        <li>
+                            <span class="tile">{{ ui.icon("shield") }}</span>
+                            <div>
+                                <h3>{{ row.provider_label }}</h3>
+                                <p>{{ row.username or row.subject }}, {{ row.email or "email not shared" }}</p>
+                            </div>
+                            <p><span class="sub">Last sign-in (UTC)</span>{{ row.last_login_at|day_time or "Unknown" }}</p>
+                        </li>
+                    {% endfor %}
+                </ul>
             {% else %}
-                <tr><td colspan="4" class="table-empty">No linked external identities found for this account.</td></tr>
+                <p class="about">No sign-in is linked to this account.</p>
             {% endif %}
-            </tbody>
-        </table>
+            {% if offered %}
+                <p class="about">This hub offers {{ offered|join(" and ") }}.{% if others %} To link {{ others }}{% if linked %} too{% endif %}, sign out and sign in with it once. That account has to be approved here and use the same email address.{% endif %}</p>
+            {% endif %}
+        </section>
+        <div class="columns same-height">
+            <section class="card" aria-labelledby="stay-title">
+                <h2 id="stay-title">Staying signed in</h2>
+                <p class="about">After you sign in, a cookie from this hub keeps this device signed in. <a href="/account/sessions">Sessions</a> lists all your devices, and you can sign them out there.</p>
+            </section>
+            <section class="card" aria-labelledby="again-title">
+                <h2 id="again-title">Extra check</h2>
+                <p class="about">Before you link or unlink a client, export your data or delete it, we send you to {{ linked|join(" or ") or "your provider" }} once more. Only the sign-ins linked above count.</p>
+            </section>
+        </div>
     </div>
-</section>
+    <section class="card" aria-labelledby="provider-title">
+        <h2 id="provider-title">At your provider</h2>
+        <ul class="kept">
+            <li>{{ ui.icon("lock") }}Your password</li>
+            <li>{{ ui.icon("shield") }}Two-factor sign-in</li>
+            <li>{{ ui.icon("key") }}Passkeys</li>
+            <li>{{ ui.icon("again") }}Account recovery</li>
+        </ul>
+        <p class="about">You change these in your {{ linked|join(" or ") or "provider" }} account. There is nothing to set up here.</p>
+    </section>
+</div>
 {% endblock %}

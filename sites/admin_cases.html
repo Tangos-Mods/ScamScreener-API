@@ -1,167 +1,107 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
+{% import "_ui.html" as ui %}
+{% set active_page = "/admin/cases" %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Training Hub Admin Cases{% endblock %}
-{% block page_eyebrow %}Admin Cases{% endblock %}
-{% block page_title %}Case Review Queue{% endblock %}
-{% block page_intro %}Browse case records and jump into the full review document when you need to inspect message flow or pipeline trace details.{% endblock %}
-{% block page_actions %}
-    <a class="btn btn-outline-secondary" href="/admin">Back to Overview</a>
-{% endblock %}
+{% macro list_href(status=case_filter.status, label=case_filter.label, sort_by=case_sort_by, sort_dir=case_sort_dir) -%}
+    /admin/cases?{{ {"status": status, "label": label, "filter": case_filter.text, "sort_by": sort_by, "sort_dir": sort_dir}|urlencode }}
+{%- endmacro %}
+
+{% macro pill(text, href, active) %}
+    <a href="{{ href }}"{% if active %} aria-current="true"{% endif %}>{{ text }}</a>
+{% endmacro %}
+
+{% macro sort_head(key, text, class="") %}
+    {% set active = case_sort_by == key %}
+    {% set first = "desc" if key in ["id", "updated"] else "asc" %}
+    {% set next = "asc" if active and case_sort_dir == "desc" else "desc" if active else first %}
+    <th scope="col" class="{{ class }}"{% if active %} aria-sort="{{ 'ascending' if case_sort_dir == 'asc' else 'descending' }}"{% endif %}>
+        <a class="sort" href="{{ list_href(sort_by=key, sort_dir=next) }}">{{ text }}{{ ui.icon("sort") }}</a>
+    </th>
+{% endmacro %}
+
+{% macro case_href(id, action="") -%}
+    /admin/cases/{{ id }}{{ action }}{{ "?" ~ list_query if list_query }}
+{%- endmacro %}
+
+{% set admin_filtered = case_filter.status or case_filter.label or case_filter.text %}
+
+{% block title %}Training Hub Cases{% endblock %}
+{% block page_title %}Case review{% endblock %}
+{% block page_intro %}New cases wait here until an admin approves or rejects them.{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-    </section>
-{% endif %}
-
-<section class="section-shell workspace-section">
-    <div class="section-header admin-cases-header">
-        <div>
-            <p class="section-kicker">Training data</p>
-            <h2>Cases</h2>
-        </div>
-        <form
-            method="get"
-            action="/admin/cases"
-            class="admin-case-filter-form"
-            data-case-filter
-            data-valid-statuses="submitted approved rejected"
-            data-valid-labels="safe risk"
-        >
-            <label class="visually-hidden" for="admin-case-filter-input">Filter cases</label>
-            <div class="admin-case-filter-row">
-                <div class="admin-case-filter-tokenbox">
-                    <div class="admin-case-filter-badges" data-case-filter-badges></div>
-                    <input
-                        id="admin-case-filter-input"
-                        class="form-control admin-case-filter-input"
-                        type="search"
-                        inputmode="search"
-                        value=""
-                        placeholder="status:submitted, label:safe, or message text"
-                        role="combobox"
-                        aria-autocomplete="list"
-                        aria-expanded="false"
-                        aria-controls="admin-case-filter-suggestions"
-                        data-case-filter-input
-                        autocomplete="off"
-                        spellcheck="false"
-                    >
-                    <div
-                        id="admin-case-filter-suggestions"
-                        class="admin-case-filter-suggestions"
-                        role="listbox"
-                        hidden
-                        data-case-filter-suggestions
-                    ></div>
-                </div>
-                <input type="hidden" name="filter" value="{{ case_filter_query }}" data-case-filter-hidden>
-                <input type="hidden" name="sort_by" value="{{ case_sort_by }}">
-                <input type="hidden" name="sort_dir" value="{{ case_sort_dir }}">
-                <button type="submit" class="btn btn-outline-primary btn-sm">Filter</button>
-                {% if case_filter_query %}
-                    <a class="btn btn-outline-secondary btn-sm" href="{{ clear_case_filter_href }}">Clear</a>
-                {% endif %}
-            </div>
+<section class="card" aria-label="Cases">
+    <div class="filters">
+        <form method="get" action="/admin/cases" class="search" role="search">
+            {{ ui.icon("find") }}
+            <input type="search" name="filter" value="{{ case_filter.text }}" placeholder="Search in cases" aria-label="Search in cases">
+            <input type="hidden" name="status" value="{{ case_filter.status }}">
+            <input type="hidden" name="label" value="{{ case_filter.label }}">
+            <input type="hidden" name="sort_by" value="{{ case_sort_by }}">
+            <input type="hidden" name="sort_dir" value="{{ case_sort_dir }}">
+            <button type="submit" class="btn btn-soft">Search</button>
         </form>
+        <nav class="pills" aria-label="Status">
+            {{ pill("All", list_href(status=""), not case_filter.status) }}
+            {% for status in ["submitted", "approved", "rejected"] %}
+                {{ pill(status|capitalize, list_href(status=status), case_filter.status == status) }}
+            {% endfor %}
+        </nav>
+        <nav class="pills" aria-label="Label">
+            {{ pill("Any label", list_href(label=""), not case_filter.label) }}
+            {% for label in ["risk", "safe"] %}
+                {{ pill(label|capitalize, list_href(label=label), case_filter.label == label) }}
+            {% endfor %}
+        </nav>
+        <div class="narrow-only">
+            <nav class="pills" aria-label="Order">
+                {% for dir, text in [("desc", "Newest"), ("asc", "Oldest")] %}
+                    {{ pill(text, list_href(sort_by="updated", sort_dir=dir), (case_sort_by, case_sort_dir) == ("updated", dir)) }}
+                {% endfor %}
+            </nav>
+        </div>
     </div>
-    <div class="table-shell">
-        <table class="table align-middle mb-0">
+    {% if cases %}
+        <table class="list">
             <thead>
             <tr>
-                <th aria-sort="{{ case_sort_links.id.aria_sort }}">
-                    <a class="table-sort-link{% if case_sort_links.id.is_active %} is-active{% endif %}" href="{{ case_sort_links.id.href }}">
-                        <span>ID</span>
-                        <span class="table-sort-indicator" aria-hidden="true">{{ case_sort_links.id.indicator }}</span>
-                    </a>
-                </th>
-                <th aria-sort="{{ case_sort_links.case_id.aria_sort }}">
-                    <a class="table-sort-link{% if case_sort_links.case_id.is_active %} is-active{% endif %}" href="{{ case_sort_links.case_id.href }}">
-                        <span>Case ID</span>
-                        <span class="table-sort-indicator" aria-hidden="true">{{ case_sort_links.case_id.indicator }}</span>
-                    </a>
-                </th>
-                <th aria-sort="{{ case_sort_links.status.aria_sort }}">
-                    <a class="table-sort-link{% if case_sort_links.status.is_active %} is-active{% endif %}" href="{{ case_sort_links.status.href }}">
-                        <span>Status</span>
-                        <span class="table-sort-indicator" aria-hidden="true">{{ case_sort_links.status.indicator }}</span>
-                    </a>
-                </th>
-                <th aria-sort="{{ case_sort_links.label.aria_sort }}">
-                    <a class="table-sort-link{% if case_sort_links.label.is_active %} is-active{% endif %}" href="{{ case_sort_links.label.href }}">
-                        <span>Label</span>
-                        <span class="table-sort-indicator" aria-hidden="true">{{ case_sort_links.label.indicator }}</span>
-                    </a>
-                </th>
-                <th aria-sort="{{ case_sort_links.outcome.aria_sort }}">
-                    <a class="table-sort-link{% if case_sort_links.outcome.is_active %} is-active{% endif %}" href="{{ case_sort_links.outcome.href }}">
-                        <span>Outcome</span>
-                        <span class="table-sort-indicator" aria-hidden="true">{{ case_sort_links.outcome.indicator }}</span>
-                    </a>
-                </th>
-                <th aria-sort="{{ case_sort_links.updated.aria_sort }}">
-                    <a class="table-sort-link{% if case_sort_links.updated.is_active %} is-active{% endif %}" href="{{ case_sort_links.updated.href }}">
-                        <span>Updated</span>
-                        <span class="table-sort-indicator" aria-hidden="true">{{ case_sort_links.updated.indicator }}</span>
-                    </a>
-                </th>
-                <th aria-sort="{{ case_sort_links.mod_version.aria_sort }}">
-                    <a class="table-sort-link{% if case_sort_links.mod_version.is_active %} is-active{% endif %}" href="{{ case_sort_links.mod_version.href }}">
-                        <span>Mod Version</span>
-                        <span class="table-sort-indicator" aria-hidden="true">{{ case_sort_links.mod_version.indicator }}</span>
-                    </a>
-                </th>
-                <th>Delete</th>
+                {{ sort_head("id", "ID", "wide-only") }}
+                {{ sort_head("case_id", "Case") }}
+                {{ sort_head("status", "Status") }}
+                {{ sort_head("label", "Label", "wide-only") }}
+                {{ sort_head("outcome", "Outcome", "wide-only roomy-only") }}
+                {{ sort_head("updated", "Updated (UTC)", "wide-only") }}
+                {{ sort_head("mod_version", "Mod version", "wide-only roomy-only") }}
+                <th scope="col" class="num wide-only">Delete</th>
             </tr>
             </thead>
             <tbody>
-            {% if cases %}
-                {% for row in cases %}
-                    <tr>
-                        <td>{{ row.id }}</td>
-                        <td><a href="/admin/cases/{{ row.id }}">{{ row.display_case_id }}</a></td>
-                        <td>
-                            <span class="chip chip-table {% if row.status|lower == 'submitted' %}chip-status-submitted{% elif row.status|lower == 'approved' %}chip-status-approved{% elif row.status|lower == 'rejected' %}chip-status-rejected{% endif %}">
-                                {{ row.status }}
-                            </span>
-                        </td>
-                        <td>
-                            {% set normalized_label = row.label|lower %}
-                            <span class="chip chip-table {% if normalized_label == 'safe' %}chip-label-safe{% elif normalized_label == 'risk' %}chip-label-risk{% endif %}">
-                                {{ row.label or "-" }}
-                            </span>
-                        </td>
-                        <td>
-                            <span class="chip chip-table {% if row.outcome|lower == 'safe' %}chip-outcome-safe{% elif row.outcome|lower == 'review' %}chip-outcome-review{% endif %}">
-                                {{ row.outcome or "-" }}
-                            </span>
-                        </td>
-                        <td>{{ row.updated_at|datetime_utc }}</td>
-                        <td>{{ row.mod_version }}</td>
-                        <td>
-                            <form method="post" action="/admin/cases/{{ row.id }}/delete" class="inline-form">
-                                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                                <button type="submit" class="btn btn-outline-danger btn-sm" aria-label="Delete case {{ row.display_case_id }}" title="Delete case">Delete</button>
-                            </form>
-                        </td>
-                    </tr>
-                {% endfor %}
-            {% else %}
-                <tr><td colspan="8" class="table-empty">No cases available.</td></tr>
-            {% endif %}
+            {% for row in cases %}
+                <tr>
+                    <td class="wide-only muted">{{ row.id }}</td>
+                    <th scope="row" class="nowrap"><a href="{{ case_href(row.id) }}">{{ row.display_case_id }}</a><span class="narrow-only sub">{{ row.updated_at|day_time }}</span></th>
+                    <td>{{ ui.status_chip(row.status) }}<span class="narrow-only">{{ ui.label_chip(row.label) }}</span></td>
+                    <td class="wide-only">{{ ui.label_chip(row.label) }}</td>
+                    <td class="wide-only roomy-only wrap">{{ row.outcome|capitalize or "-" }}</td>
+                    <td class="wide-only nowrap">{{ row.updated_at|day_time }}</td>
+                    <td class="wide-only roomy-only wrap muted">{{ row.mod_version }}</td>
+                    <td class="wide-only ask-cell">{{ ui.ask("Delete case " ~ row.display_case_id|truncate(24, true, "…", 0), case_href(row.id, "/delete"), csrf_token) }}</td>
+                </tr>
+            {% endfor %}
             </tbody>
         </table>
-    </div>
+    {% else %}
+        <div class="empty">
+            <p>
+                {{ "No case matches these filters." if admin_filtered else "No cases yet." }}
+                {% if case_filter.status == "rejected" %}Once the content of a rejected case is deleted, only its ID is kept.{% endif %}
+            </p>
+            {% if admin_filtered %}<a class="btn btn-gold" href="/admin/cases">Show all cases</a>{% endif %}
+        </div>
+    {% endif %}
+    <p class="list-end" role="status">
+        {%- if case_total > cases|length %}The first {{ cases|length }} of {{ case_total|int_grouped }} cases are listed. Sort, search or filter to see others.
+        {%- else %}{{ case_total }} {{ "case" if case_total == 1 else "cases" }}{% endif -%}
+    </p>
 </section>
-{% endblock %}
-
-{% block page_scripts %}
-<script src="/js/admin-case-filter.js"></script>
 {% endblock %}

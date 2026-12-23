@@ -1,41 +1,32 @@
-{% extends "base.html" %}
+{% extends "public.html" %}
 
-{% block shell_mode %}public{% endblock %}
-{% block title %}Training Hub - Login{% endblock %}
+{% block title %}Training Hub Sign in{% endblock %}
+
+{% block bar %}
+<div class="bar-end"><a class="bar-link" href="/">{{ ui.icon("back") }}Back</a></div>
+{% endblock %}
 
 {% block content %}
-<section class="auth-layout">
-    <div class="auth-context">
-        <p class="section-kicker">Secure Access</p>
-        <h1>Login</h1>
-        <p class="auth-copy">
-            Access to this workspace is handled by approved external identity providers.
-        </p>
-        <div class="auth-meta">
-            <strong>Security note</strong>
-            <span>Local passwords, passkeys, registration, and password reset are disabled for this deployment.</span>
-        </div>
-    </div>
-
-    <div class="auth-surface">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-        <div class="message warning auth-warning" role="alert">Do NOT enter your Minecraft credentials anywhere on this page.</div>
-
-        {% if providers %}
-            <div class="surface-form surface-form-compact">
-                {% for provider in providers %}
-                    <a class="btn btn-primary w-100" href="/auth/external/{{ provider.name }}">{{ provider.label }}</a>
-                    <p class="muted" style="margin: 0.5rem 0 1rem 0;">{{ provider.description }}</p>
-                {% endfor %}
-            </div>
+<main id="main-content" class="login">
+    <img class="float" src="/css/img/island-training.svg" width="640" height="520" alt="A floating island with a tree and a hut, guarded by a golden shield and an eye">
+    <section class="card login-card">
+        <h1>Good to see you</h1>
+        <p>Sign in with an account that has been approved for the Training Hub.</p>
+        {% if notice %}<div class="notice" role="status">{{ ui.icon("check") }}<span>{{ notice }}</span></div>{% endif %}
+        {% if error %}<div class="notice notice-error" role="alert">{{ ui.icon("warn") }}<span>{{ error }}</span></div>{% endif %}
+        {% for provider in providers %}
+            <a class="provider" href="/auth/external/{{ provider.name }}">
+                {{ ui.icon("shield") }}
+                <span><strong>{{ provider.label }}</strong>{{ provider.description }}</span>
+            </a>
         {% else %}
-            <p class="surface-copy">No external identity provider is configured yet. Configure GitHub OAuth or Authelia OIDC to sign in.</p>
-        {% endif %}
-    </div>
-</section>
+            <p>No sign-in provider is configured yet. Configure GitHub OAuth or Authelia OIDC to sign in.</p>
+        {% endfor %}
+        <div class="notice notice-warn" role="note">
+            {{ ui.icon("warn") }}
+            <span><strong>Never enter your Minecraft login here.</strong> We do not need it and will never ask for it.</span>
+        </div>
+        <p>No approved account? You can still share cases straight from the mod, without signing in.</p>
+    </section>
+</main>
 {% endblock %}

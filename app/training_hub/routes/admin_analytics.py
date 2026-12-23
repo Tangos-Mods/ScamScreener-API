@@ -2,17 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 
 from ..config.settings import TrainingHubSettings
-from ..core.rendering import _admin_context
+from ..core.rendering import _render_admin
+from ..core.session_auth import _current_user_from_request
 from ..http.live_api_metrics import live_api_metrics_snapshot, merge_live_api_metrics_snapshots
 from ..http.persistent_api_metrics import combine_live_and_persistent_api_metrics
+from .public_utils import require_admin as _require_admin
+
+_STREAM_ACCESS_CHECK_SECONDS = 15
 
 
 async def _combined_live_api_metrics_snapshot(app: FastAPI, settings: TrainingHubSettings) -> dict[str, Any]:
@@ -54,66 +59,45 @@ async def _combined_live_api_metrics_snapshot(app: FastAPI, settings: TrainingHu
         except Exception:
             persistent_snapshot = None
 
-    return combine_live_and_persistent_api_metrics(merged_live_snapshot, persistent_snapshot)
+    snapshot = combine_live_and_persistent_api_metrics(merged_live_snapshot, persistent_snapshot)
+    snapshot["apiAnswers"] = remote_snapshot is not None or not internal_api_metrics_url
+    return snapshot
 
 
 def register_admin_analytics_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
-    def _require_admin(request: Request):
-        user = request.state.user
-        if user is None:
-            return None, RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
-        return user, None
-
     @app.get("/admin/analytics", response_class=HTMLResponse)
-    async def admin_analytics_statistics_alias(request: Request, notice: str = "", error: str = ""):
-        user, redirect = _require_admin(request)
-        if redirect is not None:
-            return redirect
-        context = await run_in_threadpool(
-            _admin_context,
-            request=request,
-            settings=settings,
-            user=user,
-            notice=notice,
-            error=error,
-        )
-        context["admin_page"] = "analytics_statistics"
-        return app.state.templates.TemplateResponse(request, "admin_analytics_statistics.html", context)
-
     @app.get("/admin/analytics/statistics", response_class=HTMLResponse)
     async def admin_analytics_statistics(request: Request, notice: str = "", error: str = ""):
         user, redirect = _require_admin(request)
         if redirect is not None:
             return redirect
-        context = await run_in_threadpool(
-            _admin_context,
+        return await run_in_threadpool(
+            _render_admin,
             request=request,
+            templates=app.state.templates,
             settings=settings,
             user=user,
             notice=notice,
             error=error,
+            page="analytics_statistics",
         )
-        context["admin_page"] = "analytics_statistics"
-        return app.state.templates.TemplateResponse(request, "admin_analytics_statistics.html", context)
 
     @app.get("/admin/analytics/metrics", response_class=HTMLResponse)
     async def admin_analytics_metrics(request: Request, notice: str = "", error: str = ""):
         user, redirect = _require_admin(request)
         if redirect is not None:
             return redirect
-        context = await run_in_threadpool(
-            _admin_context,
+        return await run_in_threadpool(
+            _render_admin,
             request=request,
+            templates=app.state.templates,
             settings=settings,
             user=user,
             notice=notice,
             error=error,
+            page="analytics_metrics",
+            extra_context={"live_api_metrics": await _combined_live_api_metrics_snapshot(request.app, settings)},
         )
-        context["admin_page"] = "analytics_metrics"
-        context["live_api_metrics"] = await _combined_live_api_metrics_snapshot(request.app, settings)
-        return app.state.templates.TemplateResponse(request, "admin_analytics_metrics.html", context)
 
     @app.get("/admin/analytics/metrics/stream")
     async def admin_analytics_metrics_stream(request: Request):
@@ -122,6 +106,7 @@ def register_admin_analytics_routes(app: FastAPI, settings: TrainingHubSettings)
             return redirect
 
         async def event_stream():
+            next_check = time.monotonic() + _STREAM_ACCESS_CHECK_SECONDS
             while True:
                 payload = json.dumps(
                     await _combined_live_api_metrics_snapshot(request.app, settings),
@@ -131,6 +116,12 @@ def register_admin_analytics_routes(app: FastAPI, settings: TrainingHubSettings)
                 await asyncio.sleep(1)
                 if await request.is_disconnected():
                     break
+                if time.monotonic() >= next_check:
+                    # The page stays open for hours. End it when the session or the admin role is gone.
+                    current_user = await run_in_threadpool(_current_user_from_request, request, settings)
+                    if current_user is None or int(current_user["is_admin"]) != 1:
+                        break
+                    next_check = time.monotonic() + _STREAM_ACCESS_CHECK_SECONDS
 
         return StreamingResponse(
             event_stream(),

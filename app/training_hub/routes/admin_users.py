@@ -3,9 +3,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import FastAPI, Form, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 
 from ..core.hub_core import (
     ACCESS_POLICY_DISABLE_LOGIN_NON_ADMIN,
@@ -20,32 +20,35 @@ from ..core.account_ops import _delete_user_account
 from ..core.common import _now_utc_iso
 from ..infra import db as sqlite3
 from ..config.settings import TrainingHubSettings
-from ..services.mailer import send_account_deletion_email
-from .admin_utils import request_meta as _request_meta
+from ..services.mailer import EmailDeliveryError, send_account_deletion_email
+from .public_utils import (
+    RowId,
+    redirect_with_message as _redirect_with_message,
+    request_meta as _request_meta,
+    require_admin as _require_admin,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
-    def _policy_label(policy_key: str) -> str:
+    def _policy_message(policy_key: str, enabled: bool) -> str:
         if policy_key == ACCESS_POLICY_DISABLE_LOGIN_NON_ADMIN:
-            return "Disable Login"
+            return "Members can no longer sign in." if enabled else "Members can sign in again."
         if policy_key == ACCESS_POLICY_DISABLE_SIGNUP:
-            return "Disable Signup"
+            return "New accounts can no longer be created." if enabled else "New accounts can be created again."
         raise ValueError(f"Unsupported policy key: {policy_key}")
 
     @app.post("/admin/users/{target_user_id}/admin", response_class=HTMLResponse)
     async def admin_manage_user(
         request: Request,
-        target_user_id: int,
+        target_user_id: RowId,
         action: str = Form(...),
         csrf_token: str = Form(...),
     ):
-        user = request.state.user
-        if user is None:
-            return RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
         _validate_csrf_token(request, csrf_token)
 
         normalized_action = (action or "").strip().lower()
@@ -72,7 +75,7 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                 ).fetchone()
                 if target is None:
                     return {
-                        "error": "Target user not found.",
+                        "error": "This account does not exist any more.",
                         "status_code": 404,
                     }
 
@@ -82,18 +85,18 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
 
                 if target_id == actor_user_id:
                     return {
-                        "error": "Manage your own admin role is disabled to prevent lockout.",
+                        "error": "Only another admin can change your role.",
                         "status_code": 400,
                     }
 
                 if normalized_action == "grant":
                     if target_is_admin:
-                        return {"notice": f"User {target_name} is already admin."}
+                        return {"notice": "This person is an admin already."}
 
                     connection.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (target_id,))
                     connection.commit()
                     return {
-                        "notice": f"Granted admin to {target_name}.",
+                        "notice": "The admin role was given. This person has to sign in again.",
                         "audit_action": "user.admin.grant",
                         "target_id": target_id,
                         "audit_details": f"Granted admin to {target_name}.",
@@ -101,7 +104,7 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                     }
 
                 if not target_is_admin:
-                    return {"notice": f"User {target_name} is already non-admin."}
+                    return {"notice": "This person is not an admin."}
 
                 admin_count = int(connection.execute("SELECT COUNT(*) FROM users WHERE is_admin = 1").fetchone()[0])
                 if admin_count <= 1:
@@ -113,7 +116,7 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                 connection.execute("UPDATE users SET is_admin = 0 WHERE id = ?", (target_id,))
                 connection.commit()
                 return {
-                    "notice": f"Revoked admin from {target_name}.",
+                    "notice": "The admin role was taken away. This person has to sign in again.",
                     "audit_action": "user.admin.revoke",
                     "target_id": target_id,
                     "audit_details": f"Revoked admin from {target_name}.",
@@ -154,16 +157,7 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                 page="users",
             )
 
-        return await run_in_threadpool(
-            _render_admin,
-            request=request,
-            templates=app.state.templates,
-            settings=settings,
-            user=user,
-            notice=str(result.get("notice", "")),
-            status_code=int(result.get("status_code", 200)),
-            page="users",
-        )
+        return _redirect_with_message("/admin/users", notice=str(result["notice"]))
 
     @app.post("/admin/users/access-policy", response_class=HTMLResponse)
     async def admin_update_access_policy(
@@ -172,11 +166,9 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
         enabled: str = Form(...),
         csrf_token: str = Form(...),
     ):
-        user = request.state.user
-        if user is None:
-            return RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
         _validate_csrf_token(request, csrf_token)
 
         normalized_enabled = str(enabled or "").strip().lower() in {"1", "true", "yes", "on"}
@@ -201,8 +193,8 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
             )
 
         source_ip, user_agent = _request_meta(request, settings)
-        policy_name = _policy_label(str(result["policy_key"]))
         enabled_now = bool(result["enabled"])
+        policy_message = _policy_message(str(result["policy_key"]), enabled_now)
         audit_action = (
             "access.login.disable"
             if str(result["policy_key"]) == ACCESS_POLICY_DISABLE_LOGIN_NON_ADMIN and enabled_now
@@ -219,33 +211,23 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
             action=audit_action,
             target_type="system",
             target_id=None,
-            details=f"{policy_name} set to {'enabled' if enabled_now else 'disabled'}.",
+            details=policy_message,
             source_ip=source_ip,
             user_agent=user_agent,
         )
-        return await run_in_threadpool(
-            _render_admin,
-            request=request,
-            templates=app.state.templates,
-            settings=settings,
-            user=user,
-            notice=f"{policy_name} {'enabled' if enabled_now else 'disabled'}.",
-            page="users",
-        )
+        return _redirect_with_message("/admin/users", notice=policy_message)
 
     @app.post("/admin/users/{target_user_id}/delete", response_class=HTMLResponse)
     async def admin_delete_user(
         request: Request,
-        target_user_id: int,
+        target_user_id: RowId,
         confirm_delete: str = Form(default=""),
         notify_user_email: str = Form(default=""),
         csrf_token: str = Form(...),
     ):
-        user = request.state.user
-        if user is None:
-            return RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
         _validate_csrf_token(request, csrf_token)
 
         if str(confirm_delete or "").strip().lower() not in {"yes", "on", "true", "1"}:
@@ -255,7 +237,7 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                 templates=app.state.templates,
                 settings=settings,
                 user=user,
-                error="Confirm the deletion before removing the user account.",
+                error="Nothing was deleted. Tick the box to confirm it.",
                 status_code=400,
                 page="users",
             )
@@ -272,7 +254,7 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                 ).fetchone()
                 if target is None:
                     return {
-                        "error": "Target user not found.",
+                        "error": "This account does not exist any more.",
                         "status_code": 404,
                     }
 
@@ -281,13 +263,13 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
 
                 if target_id == actor_user_id:
                     return {
-                        "error": "Deleting your own account from the admin user list is disabled.",
+                        "error": "You can delete your own account under Privacy.",
                         "status_code": 400,
                     }
 
                 if notify_target_user and not settings.outbound_email_enabled:
                     return {
-                        "error": "Account deletion email delivery is unavailable until SMTP is configured.",
+                        "error": "Nothing was deleted, because email is not set up on this server.",
                         "status_code": 409,
                     }
 
@@ -299,7 +281,6 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                     }
 
                 return {
-                    "notice": f"Deleted user {target_name}.",
                     "audit_action": "user.delete",
                     "target_id": target_id,
                     "audit_details": (
@@ -314,24 +295,32 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                 }
 
         result = await run_in_threadpool(_delete_target_user)
-        source_ip, user_agent = _request_meta(request, settings)
-        if "audit_action" in result:
-            await run_in_threadpool(
-                _create_audit_log,
-                settings.database_path,
-                actor_user_id=actor_user_id,
-                action=str(result["audit_action"]),
-                target_type="user",
-                target_id=int(result["target_id"]),
-                details=str(result["audit_details"]),
-                source_ip=source_ip,
-                user_agent=user_agent,
+        if "error" in result:
+            return await run_in_threadpool(
+                _render_admin,
+                request=request,
+                templates=app.state.templates,
+                settings=settings,
+                user=user,
+                error=str(result["error"]),
+                status_code=int(result["status_code"]),
+                page="users",
             )
 
-        notice = str(result.get("notice", ""))
-        error = str(result.get("error", ""))
-        status_code = int(result.get("status_code", 200 if notice else 400))
+        source_ip, user_agent = _request_meta(request, settings)
+        await run_in_threadpool(
+            _create_audit_log,
+            settings.database_path,
+            actor_user_id=actor_user_id,
+            action=str(result["audit_action"]),
+            target_type="user",
+            target_id=int(result["target_id"]),
+            details=str(result["audit_details"]),
+            source_ip=source_ip,
+            user_agent=user_agent,
+        )
 
+        message = {"notice": "The account was deleted."}
         if bool(result.get("notify_target_user")):
             deleted_email = str(result.get("deleted_user_email", "") or "")
             deleted_name = str(result.get("deleted_user_name", "") or "")
@@ -355,12 +344,12 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                     source_ip=source_ip,
                     user_agent=user_agent,
                 )
-                notice = f"{notice} Notification email sent to {deleted_email}."
+                message = {"notice": "The account was deleted, and an email about it is on its way."}
             except Exception as exc:
+                reason = str(exc) if isinstance(exc, EmailDeliveryError) else f"Error type: {type(exc).__name__}."
                 logger.exception(
-                    "Account deletion notification email failed for deleted user_id=%s recipient=%s.",
+                    "Account deletion notification email failed for deleted user_id=%s.",
                     int(result["target_id"]),
-                    deleted_email,
                 )
                 await run_in_threadpool(
                     _create_audit_log,
@@ -371,25 +360,13 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                     target_id=int(result["target_id"]),
                     details=(
                         f"Failed to send account deletion notification email for deleted user {deleted_name}. "
-                        f"Error type: {type(exc).__name__}."
+                        f"{reason}"
                     ),
                     source_ip=source_ip,
                     user_agent=user_agent,
                 )
-                error = (
-                    "The account was deleted, but the notification email could not be sent."
-                )
+                message = {"error": "The account was deleted, but the notification email could not be sent."}
 
-        return await run_in_threadpool(
-            _render_admin,
-            request=request,
-            templates=app.state.templates,
-            settings=settings,
-            user=user,
-            notice=notice,
-            error=error,
-            status_code=status_code,
-            page="users",
-        )
+        return _redirect_with_message("/admin/users", **message)
 
 

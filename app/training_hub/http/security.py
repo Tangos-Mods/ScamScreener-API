@@ -64,14 +64,11 @@ def _is_same_origin_post(request: Request, settings: TrainingHubSettings) -> boo
 
 
 def _is_client_api_post(request: Request) -> bool:
-    path = str(request.url.path or "").strip()
-    if not path.startswith("/api/v1/client/"):
-        return False
-
-    content_type = str(request.headers.get("content-type", "")).split(";", 1)[0].strip().lower()
-    if path in {"/api/v1/client/auth/logout", "/api/v1/client/uploads", "/api/v1/client/uploads/anonymous"}:
-        return True
-    return False
+    return request.url.path in {
+        "/api/v1/client/auth/logout",
+        "/api/v1/client/uploads",
+        "/api/v1/client/uploads/anonymous",
+    }
 
 
 def _content_security_policy_for_path(path: str) -> str:

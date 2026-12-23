@@ -8,19 +8,24 @@ from fastapi import HTTPException
 
 from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
-from .admin_ops import _create_audit_log
+from .admin_ops import _insert_audit_log
 from .common import _now_utc_iso
-from .content_scrubbing import _apply_content_scrub_rules_to_cases
+from .content_scrubbing import _apply_content_scrub_rules_to_cases, _count_content_scrub_rule_matches
 from .training_data import (
-    _ensure_client_identity,
     _ingest_cases_from_upload,
+    _is_upload_current,
     _json_dumps,
+    _lock_client_identity,
     _normalize_client_id,
     _parse_training_cases,
     _safe_file_name,
     _upload_quota_violation,
-    _write_payload,
 )
+from .stored_files import _payload_file_path, _write_payload
+
+
+class _UploadQuotaExceeded(Exception):
+    """Rolls the upload transaction back and carries the message for the client."""
 
 
 def _parse_training_upload_payload(payload: bytes) -> list[dict[str, Any]]:
@@ -64,110 +69,112 @@ def _accept_training_upload(
     quarantine_payload = _serialize_training_upload_payload(quarantined_cases) if quarantined_cases else b""
     quarantine_payload_sha = hashlib.sha256(quarantine_payload).hexdigest() if quarantine_payload else ""
     normalized_name = _safe_file_name(original_name)
+    normalized_client_id = _normalize_client_id(client_id) if client_id is not None and client_id.strip() else ""
 
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.row_factory = sqlite3.Row
+    quarantine_path = _payload_file_path(settings.quarantine_dir, quarantine_payload_sha)
+    if accepted_cases:
+        audit_action = "upload.accepted"
+        upload_status = "accepted"
+        stored_path = _payload_file_path(settings.uploads_dir, stored_payload_sha)
+        upload_payload, upload_payload_sha, upload_case_count = stored_payload, stored_payload_sha, accepted_case_count
+    else:
+        audit_action = "upload.quarantined"
+        upload_status = "quarantined"
+        stored_path = quarantine_path
+        upload_payload, upload_payload_sha, upload_case_count = (
+            quarantine_payload,
+            quarantine_payload_sha,
+            quarantined_case_count,
+        )
+
+    def _store_upload(connection) -> dict[str, Any]:
         client_identity_id: int | None = None
         linked_user_id: int | None = None
-        if client_id is not None and client_id.strip():
-            client_identity = _ensure_client_identity(connection, _normalize_client_id(client_id))
+        if normalized_client_id:
+            client_identity = _lock_client_identity(connection, normalized_client_id)
             client_identity_id = int(client_identity["id"])
             if client_identity["linked_user_id"] is not None:
                 linked_user_id = int(client_identity["linked_user_id"])
+        if user_id is not None:
+            account = connection.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (int(user_id),)).fetchone()
+            if account is None:
+                raise HTTPException(status_code=401, detail="Your account no longer exists.")
+
+        owner_column, owner_id = ("user_id", user_id) if user_id is not None else ("client_identity_id", client_identity_id)
+        own_existing = connection.execute(
+            f"SELECT id FROM uploads WHERE {owner_column} = ? AND payload_sha256 = ?",
+            (owner_id, upload_payload_sha),
+        ).fetchone()
+        now = _now_utc_iso()
+
+        def _link_quarantined_cases(owning_upload_id: int) -> None:
+            # An upload whose cases were all quarantined already points to the quarantine file itself.
+            if not accepted_cases or not quarantine_payload:
+                return
+            linked = connection.execute(
+                "SELECT upload_id FROM upload_quarantine_files WHERE upload_id = ? AND payload_sha256 = ?",
+                (owning_upload_id, quarantine_payload_sha),
+            ).fetchone()
+            if linked is None:
+                _write_payload(quarantine_path, quarantine_payload)
+                _count_content_scrub_rule_matches(connection, scrub_summary["rule_matches"])
+                connection.execute(
+                    """
+                    INSERT INTO upload_quarantine_files (
+                        upload_id, payload_sha256, created_at, case_count, size_bytes, source_ip
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        owning_upload_id,
+                        quarantine_payload_sha,
+                        now,
+                        quarantined_case_count,
+                        len(quarantine_payload),
+                        (source_ip or "").strip()[:80],
+                    ),
+                )
+
+        if own_existing is not None:
+            _link_quarantined_cases(int(own_existing["id"]))
+            uploader = {
+                "user_id": int(user_id) if user_id is not None else None,
+                "client_identity_id": client_identity_id,
+                "linked_user_id": linked_user_id,
+            }
+            if accepted_cases and not _is_upload_current(connection, int(own_existing["id"]), **uploader):
+                # Somebody took a change back, so the file equals an older one. Apply it again.
+                _ingest_cases_from_upload(
+                    connection, **uploader, upload_id=int(own_existing["id"]), parsed_cases=accepted_cases
+                )
+            return {
+                "status": "duplicate",
+                "upload_id": int(own_existing["id"]),
+                "case_count": submitted_case_count,
+                "accepted_case_count": accepted_case_count,
+                "quarantined_case_count": quarantined_case_count,
+                "payload_sha256": upload_payload_sha,
+            }
 
         quota_error = _upload_quota_violation(
-            settings.database_path,
+            connection,
             settings,
             int(user_id) if user_id is not None else None,
-            int(client_identity_id) if client_identity_id is not None else None,
+            client_identity_id,
             source_ip,
             len(payload),
             submitted_case_count,
         )
         if quota_error:
-            return {
-                "status": "quota-exceeded",
-                "error": quota_error,
-                "case_count": submitted_case_count,
-                "accepted_case_count": accepted_case_count,
-                "quarantined_case_count": quarantined_case_count,
-                "payload_sha256": stored_payload_sha,
-            }
+            raise _UploadQuotaExceeded(quota_error)
 
-        quarantine_path = None
-        if quarantine_payload:
-            quarantine_path = settings.quarantine_dir / f"{quarantine_payload_sha}.jsonl"
-            _write_payload(quarantine_path, quarantine_payload)
-
-        if accepted_case_count > 0 and stored_payload_sha:
-            if user_id is not None:
-                own_existing = connection.execute(
-                    "SELECT id FROM uploads WHERE user_id = ? AND payload_sha256 = ?",
-                    (int(user_id), stored_payload_sha),
-                ).fetchone()
-            else:
-                own_existing = connection.execute(
-                    "SELECT id FROM uploads WHERE client_identity_id = ? AND payload_sha256 = ?",
-                    (int(client_identity_id or 0), stored_payload_sha),
-                ).fetchone()
-            if own_existing is not None:
-                return {
-                    "status": "duplicate",
-                    "upload_id": int(own_existing["id"]),
-                    "case_count": submitted_case_count,
-                    "accepted_case_count": accepted_case_count,
-                    "quarantined_case_count": quarantined_case_count,
-                    "payload_sha256": stored_payload_sha,
-                }
-        elif quarantine_payload_sha:
-            if user_id is not None:
-                own_existing = connection.execute(
-                    "SELECT id FROM uploads WHERE user_id = ? AND payload_sha256 = ?",
-                    (int(user_id), quarantine_payload_sha),
-                ).fetchone()
-            else:
-                own_existing = connection.execute(
-                    "SELECT id FROM uploads WHERE client_identity_id = ? AND payload_sha256 = ?",
-                    (int(client_identity_id or 0), quarantine_payload_sha),
-                ).fetchone()
-            if own_existing is not None:
-                return {
-                    "status": "duplicate",
-                    "upload_id": int(own_existing["id"]),
-                    "case_count": submitted_case_count,
-                    "accepted_case_count": accepted_case_count,
-                    "quarantined_case_count": quarantined_case_count,
-                    "payload_sha256": quarantine_payload_sha,
-                }
-
-        payload_sha_for_upload = stored_payload_sha
-        duplicate_row = None
-        stored_path = None
-        upload_status = "accepted"
-        stored_size_bytes = len(stored_payload)
-        stored_case_count = accepted_case_count
-
-        if accepted_case_count > 0 and stored_payload_sha:
-            duplicate_row = connection.execute(
-                "SELECT id FROM uploads WHERE payload_sha256 = ? ORDER BY id ASC LIMIT 1",
-                (stored_payload_sha,),
-            ).fetchone()
-            stored_path = settings.uploads_dir / f"{stored_payload_sha}.jsonl"
-            _write_payload(stored_path, stored_payload)
-        else:
-            if quarantine_path is None:
-                raise HTTPException(status_code=400, detail="Upload does not contain any accepted or quarantined cases.")
-            payload_sha_for_upload = quarantine_payload_sha
-            duplicate_row = connection.execute(
-                "SELECT id FROM uploads WHERE payload_sha256 = ? ORDER BY id ASC LIMIT 1",
-                (quarantine_payload_sha,),
-            ).fetchone()
-            stored_path = quarantine_path
-            upload_status = "quarantined"
-            stored_size_bytes = len(quarantine_payload)
-            stored_case_count = quarantined_case_count
-
-        cursor = connection.execute(
+        # Written before the commit so that a committed upload never points to a missing file. Names are
+        # content hashes, which makes this safe to repeat when the transaction is retried.
+        _write_payload(stored_path, upload_payload)
+        duplicate_row = connection.execute(
+            "SELECT id FROM uploads WHERE payload_sha256 = ? ORDER BY id ASC LIMIT 1",
+            (upload_payload_sha,),
+        ).fetchone()
+        upload_id = connection.execute(
             """
             INSERT INTO uploads (
                 created_at,
@@ -185,75 +192,94 @@ def _accept_training_upload(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                _now_utc_iso(),
+                now,
                 int(user_id) if user_id is not None else None,
-                int(client_identity_id) if client_identity_id is not None else None,
+                client_identity_id,
                 normalized_name,
                 str(stored_path),
-                payload_sha_for_upload,
-                stored_case_count,
-                stored_size_bytes,
+                upload_payload_sha,
+                upload_case_count,
+                len(upload_payload),
                 upload_status,
                 int(duplicate_row["id"]) if duplicate_row is not None else None,
                 source_ip,
                 (user_agent or "").strip()[:300],
             ),
-        )
-        connection.commit()
-        upload_id = int(cursor.lastrowid)
+        ).lastrowid
+        _link_quarantined_cases(upload_id)
+        if not accepted_cases:
+            _count_content_scrub_rule_matches(connection, scrub_summary["rule_matches"])
 
-    inserted_cases = 0
-    updated_cases = 0
-    skipped_rejected_cases = 0
-    if accepted_cases:
         inserted_cases, updated_cases, skipped_rejected_cases = _ingest_cases_from_upload(
-            settings.database_path,
-            int(user_id) if user_id is not None else None,
-            int(client_identity_id) if client_identity_id is not None else None,
-            upload_id,
-            accepted_cases,
+            connection,
+            user_id=int(user_id) if user_id is not None else None,
+            client_identity_id=client_identity_id,
+            linked_user_id=linked_user_id,
+            upload_id=upload_id,
+            parsed_cases=accepted_cases,
         )
-    details_suffix = audit_details_suffix
-    if client_identity_id is not None and user_id is None:
-        details_suffix = f" for client {_normalize_client_id(client_id or '')}{audit_details_suffix}"
-    skipped_suffix = ""
-    if skipped_rejected_cases:
-        skipped_suffix = f" Skipped {int(skipped_rejected_cases)} tombstoned rejected cases."
-    scrub_suffix = ""
-    if quarantined_case_count > 0:
-        scrub_suffix = (
-            f" Quarantined {quarantined_case_count} cases after "
-            f"{int(scrub_summary['replacements_removed'])} rule matches across "
-            f"{int(scrub_summary['fields_scrubbed'])} fields using {int(scrub_summary['rule_count'])} rules."
+
+        details_suffix = audit_details_suffix
+        if client_identity_id is not None and user_id is None:
+            details_suffix = f" for client {normalized_client_id}{audit_details_suffix}"
+        skipped_suffix = ""
+        if skipped_rejected_cases:
+            skipped_suffix = f" Skipped {skipped_rejected_cases} tombstoned rejected cases."
+        scrub_suffix = ""
+        if quarantined_case_count > 0:
+            scrub_suffix = (
+                f" Quarantined {quarantined_case_count} cases after "
+                f"{int(scrub_summary['replacements_removed'])} rule matches across "
+                f"{int(scrub_summary['fields_scrubbed'])} fields using {int(scrub_summary['rule_count'])} rules."
+            )
+        _insert_audit_log(
+            connection,
+            actor_user_id=int(user_id) if user_id is not None else linked_user_id,
+            action=audit_action,
+            target_type="upload",
+            target_id=upload_id,
+            details=(
+                f"{upload_status.capitalize()} upload {upload_id} "
+                f"(submitted={submitted_case_count}, accepted={accepted_case_count}, quarantined={quarantined_case_count})"
+                f"{details_suffix}.{scrub_suffix}{skipped_suffix}"
+            ),
+            source_ip=source_ip,
+            user_agent=user_agent,
         )
-    audit_action = "upload.accepted" if accepted_case_count > 0 else "upload.quarantined"
-    _create_audit_log(
-        settings.database_path,
-        actor_user_id=int(user_id) if user_id is not None else linked_user_id,
-        action=audit_action,
-        target_type="upload",
-        target_id=upload_id,
-        details=(
-            f"{'Accepted' if accepted_case_count > 0 else 'Quarantined'} upload {upload_id} "
-            f"(submitted={submitted_case_count}, accepted={accepted_case_count}, quarantined={quarantined_case_count})"
-            f"{details_suffix}.{scrub_suffix}{skipped_suffix}"
-        ),
-        source_ip=source_ip,
-        user_agent=user_agent,
-    )
-    return {
-        "status": "accepted" if accepted_case_count > 0 else "quarantined",
-        "upload_id": upload_id,
-        "case_count": submitted_case_count,
-        "accepted_case_count": accepted_case_count,
-        "quarantined_case_count": quarantined_case_count,
-        "inserted_cases": inserted_cases,
-        "updated_cases": updated_cases,
-        "skipped_rejected_cases": skipped_rejected_cases,
-        "payload_sha256": payload_sha_for_upload,
-        "scrubbed_fields": int(scrub_summary.get("fields_scrubbed", 0)),
-        "scrubbed_replacements": int(scrub_summary.get("replacements_removed", 0)),
-    }
+        return {
+            "status": upload_status,
+            "upload_id": upload_id,
+            "case_count": submitted_case_count,
+            "accepted_case_count": accepted_case_count,
+            "quarantined_case_count": quarantined_case_count,
+            "inserted_cases": inserted_cases,
+            "updated_cases": updated_cases,
+            "skipped_rejected_cases": skipped_rejected_cases,
+            "payload_sha256": upload_payload_sha,
+            "scrubbed_fields": int(scrub_summary.get("fields_scrubbed", 0)),
+            "scrubbed_replacements": int(scrub_summary.get("replacements_removed", 0)),
+        }
+
+    try:
+        # Two clients can submit the same new caseId or the same new client ID at the same moment. The
+        # loser of that race sees the winner's rows on the second attempt. So does an upload whose first
+        # copy was just being deleted.
+        result = sqlite3.run_in_transaction(settings.database_path, _store_upload, retry_lost_races=True)
+    except _UploadQuotaExceeded as exception:
+        return {
+            "status": "quota-exceeded",
+            "error": str(exception),
+            "case_count": submitted_case_count,
+            "accepted_case_count": accepted_case_count,
+            "quarantined_case_count": quarantined_case_count,
+            "payload_sha256": stored_payload_sha,
+        }
+
+    # Deleting another upload with the same content may have removed the shared file in the meantime.
+    _write_payload(stored_path, upload_payload)
+    if quarantine_payload:
+        _write_payload(quarantine_path, quarantine_payload)
+    return result
 
 
 def _require_sha256_hex(value: str, *, header_name: str) -> str:

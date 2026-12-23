@@ -1,93 +1,61 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
+{% from "_upload_box.html" import unusual_name, upload_box, upload_result_box %}
+{% set active_page = "/dashboard/uploads" %}
 
-{% block shell_mode %}app{% endblock %}
 {% block title %}Training Hub Uploads{% endblock %}
-{% block page_eyebrow %}Uploads{% endblock %}
-{% block page_title %}Upload Workspace{% endblock %}
-{% block page_intro %}Upload structured training data and manage the files already attached to your account from one focused work surface.{% endblock %}
-{% block page_actions %}
-    <a class="btn btn-outline-secondary" href="/dashboard">Back to Overview</a>
-{% endblock %}
+{% block page_title %}Uploads{% endblock %}
+{% block page_intro %}Send in new cases and manage the files you already shared.{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-    </section>
-{% endif %}
+{% if upload_result %}{{ upload_result_box(upload_result) }}{% else %}{{ upload_box(csrf_token, max_upload_bytes) }}{% endif %}
 
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Primary task</p>
-            <h2>Upload training cases</h2>
-            <p class="section-copy">Submit your <code>training-cases-v2.jsonl</code> file. Maximum size: {{ max_mb }} MB.</p>
-        </div>
+<section class="card" aria-labelledby="mine-title">
+    <div class="card-head">
+        <h2 id="mine-title">My uploads</h2>
+        {% if uploads %}<span class="muted">{{ upload_count|int_grouped }} {{ "file" if upload_count == 1 else "files" }}, {{ total_cases|int_grouped }} {{ "case" if total_cases == 1 else "cases" }}</span>{% endif %}
     </div>
-    <form method="post" action="/dashboard/upload" enctype="multipart/form-data" class="surface-form surface-form-compact">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <div class="form-row">
-            <label for="training_file">Training file</label>
-            <input id="training_file" class="form-control" type="file" name="training_file" accept=".jsonl,.ndjson,text/plain,application/json" required>
-        </div>
-        <p class="surface-hint">Accepted files are validated and then added to your upload history.</p>
-        <div class="surface-actions">
-            <button type="submit" class="btn btn-primary">Upload File</button>
-        </div>
-    </form>
-</section>
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">History</p>
-            <h2>My uploads</h2>
-        </div>
-    </div>
-    <div class="table-shell">
-        <table class="table align-middle mb-0">
+    {% if uploads %}
+        <table class="list">
             <thead>
             <tr>
-                <th>ID</th>
-                <th>Created</th>
-                <th>File</th>
-                <th>Cases</th>
-                <th>Size</th>
-                <th>SHA-256</th>
-                <th>Actions</th>
+                <th scope="col" class="wide-only">ID</th>
+                <th scope="col" class="wide-only">Created (UTC)</th>
+                <th scope="col"><span class="wide-only">File</span><span class="narrow-only">Upload</span></th>
+                <th scope="col" class="num">Cases</th>
+                <th scope="col" class="num wide-only">Size</th>
+                <th scope="col" class="wide-only">SHA-256</th>
+                <th scope="col" class="num">Actions</th>
             </tr>
             </thead>
             <tbody>
-            {% if uploads %}
-                {% for row in uploads %}
-                    <tr>
-                        <td>{{ row.id }}</td>
-                        <td>{{ row.created_at|datetime_utc }}</td>
-                        <td>{{ row.original_file_name }}</td>
-                        <td>{{ row.case_count }}</td>
-                        <td>{{ row.size_bytes }} B</td>
-                        <td><code>{{ row.payload_sha256[:16] }}...</code></td>
-                        <td>
-                            <div class="table-actions">
-                                <a class="btn btn-outline-primary btn-sm" href="/dashboard/uploads/{{ row.id }}/download">Download</a>
-                                <form method="post" action="/dashboard/uploads/{{ row.id }}/delete" class="inline-form">
-                                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                                    <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
-                                </form>
-                            </div>
-                        </td>
-                    </tr>
-                {% endfor %}
-            {% else %}
-                <tr><td colspan="7" class="table-empty">No uploads yet.</td></tr>
-            {% endif %}
+            {% for row in uploads %}
+                {% set day, _, time = (row.created_at|day_time).partition(", ") %}
+                <tr>
+                    <td class="wide-only muted">{{ row.id }}</td>
+                    <td class="wide-only nowrap">{{ day }}, {{ time }}</td>
+                    <th scope="row">
+                        <span class="wide-only">{{ row.original_file_name }}</span>
+                        <span class="narrow-only"><span class="nowrap">{{ day }}</span><span class="sub">{{ time }}, No. {{ row.id }}</span>{{ unusual_name(row.original_file_name) }}</span>
+                        {% if row.status == "quarantined" %}{{ ui.chip("gold", "shield", "Held back") }}{% endif %}
+                    </th>
+                    <td class="num"><strong>{{ row.case_count|int_grouped }}</strong></td>
+                    <td class="num wide-only nowrap">{{ row.size_bytes|file_size }}</td>
+                    <td class="wide-only nowrap"><code class="muted">{{ row.payload_sha256[:10] }}…</code></td>
+                    <td class="ask-cell">
+                        <span class="row-actions">
+                            <a class="icon-btn" href="/dashboard/uploads/{{ row.id }}/download" aria-label="Download upload {{ row.id }}" title="Download">{{ ui.icon("down") }}</a>
+                            {{ ui.ask("Delete upload " ~ row.id, "/dashboard/uploads/" ~ row.id ~ "/delete", csrf_token) }}
+                        </span>
+                    </td>
+                </tr>
+            {% endfor %}
             </tbody>
         </table>
-    </div>
+    {% else %}
+        <div class="empty empty-start">
+            <img src="/css/img/island-training.svg" alt="" width="640" height="520">
+            <p><strong>No uploads yet</strong>Your first file will show up here.</p>
+        </div>
+    {% endif %}
 </section>
 {% endblock %}

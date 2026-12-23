@@ -1,0 +1,36 @@
+{% extends "public.html" %}
+
+{% set signed_in = request.state.user is defined and request.state.user %}
+{% set known = {
+    "Not Found": ("Nothing here", "This page does not exist or has moved."),
+    "Method Not Allowed": ("Nothing to see here", "This address only works through a button on its page."),
+    "Invalid CSRF token.": ("This page was open too long", "Nothing was changed. Go back, reload the page and try again."),
+    "Internal Server Error": ("Something broke on our side", "Please try again in a few minutes."),
+}.get(message) %}
+{% set title = known[0] if known else {403: "This is not for you", 404: "Nothing here", 429: "Slow down a moment"}.get(status_code, "That did not work") %}
+
+{% block title %}{{ title }} - Training Hub{% endblock %}
+
+{% block content %}
+<main id="main-content" class="login">
+    <img class="float" src="/css/img/island-training.svg" width="640" height="520" alt="">
+    <section class="card login-card">
+        <h1>{{ title }}</h1>
+        {% if known %}
+            <p>{{ known[1] }}</p>
+        {% elif status_code == 429 %}
+            {% set minutes = (headers["Retry-After"]|int / 60)|round(0, "ceil")|int %}
+            <p>That was a lot at once. It works again in {{ minutes }} {{ "minute" if minutes == 1 else "minutes" }}.</p>
+        {% else %}
+            <p>{{ message }}</p>
+            {% if status_code != 404 %}<p>If you think this should have worked, go back, reload the page and try again.</p>{% endif %}
+        {% endif %}
+        {% if signed_in %}
+            <a class="btn btn-gold" href="/dashboard">Back to your overview</a>
+        {% else %}
+            <a class="btn btn-gold" href="/">Back to the start page</a>
+        {% endif %}
+        <p class="muted small">Error {{ status_code }}</p>
+    </section>
+</main>
+{% endblock %}

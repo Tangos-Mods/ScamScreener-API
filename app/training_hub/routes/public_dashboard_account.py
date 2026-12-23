@@ -7,6 +7,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ..config.settings import SESSION_COOKIE_NAME, TrainingHubSettings
+from ..core.account_ops import _find_client_identity_to_link, _user_linked_client_identities
 from ..core.external_auth import (
     create_external_auth_redirect,
     external_auth_provider_display_name,
@@ -32,7 +33,13 @@ from ..core.mfa import (
     _create_auth_flow,
     _load_auth_flow,
 )
-from .public_utils import request_meta as _request_meta
+from .public_utils import (
+    CONFIRMATION_OVER,
+    RowId,
+    redirect_with_message,
+    request_meta as _request_meta,
+    same_site_redirect,
+)
 
 ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
 ACCOUNT_CONFIRM_TTL_MINUTES = 10
@@ -69,28 +76,28 @@ def _account_action_metadata(action: str) -> dict[str, str]:
     metadata = {
         "client-link": {
             "page": "clients",
-            "title": "Confirm client ID link",
-            "description": "Confirm this action with one of your linked external identity providers before linking the client ID.",
+            "title": "Link this client",
+            "description": "Its uploads, old and new, then belong to your account.",
         },
         "client-unlink": {
             "page": "clients",
-            "title": "Confirm client ID unlink",
-            "description": "Confirm this action with one of your linked external identity providers before unlinking the client ID.",
+            "title": "Unlink this client",
+            "description": "Its uploads stay on the hub, but they leave your account.",
         },
         "data-export-request": {
             "page": "privacy",
-            "title": "Confirm data export request",
-            "description": "Confirm this action with one of your linked external identity providers before queueing a data export.",
+            "title": "Email your data",
+            "description": "Your data is packed into a ZIP file and sent to your email address.",
         },
         "data-purge": {
             "page": "privacy",
-            "title": "Confirm upload data purge",
-            "description": "Confirm this action with one of your linked external identity providers before deleting uploads and case contributions.",
+            "title": "Delete your uploads and cases",
+            "description": "Every file you uploaded or a linked client sent is deleted, and every case that only you sent in. There is no undo.",
         },
         "account-delete": {
             "page": "privacy",
-            "title": "Confirm account deletion",
-            "description": "Confirm this action with one of your linked external identity providers before permanently deleting this account.",
+            "title": "Delete your account",
+            "description": "Your account is deleted, with every file you uploaded or a linked client sent and every case that only you sent in. There is no undo.",
         },
     }
     return dict(metadata.get(str(action), {}))
@@ -105,10 +112,8 @@ def _account_action_page(payload: dict[str, str]) -> str:
 def _account_action_summary(payload: dict[str, str]) -> str:
     base_action = str(payload.get("action", "")).split(":", 1)[0]
     values = dict(payload.get("values", {})) if isinstance(payload.get("values"), dict) else {}
-    if base_action == "client-link" and values.get("client_id"):
+    if base_action in {"client-link", "client-unlink"} and values.get("client_id"):
         return f"Client ID: {values['client_id']}"
-    if base_action == "client-unlink" and values.get("client_identity_id"):
-        return f"Linked client entry #{values['client_identity_id']}"
     return ""
 
 
@@ -193,10 +198,9 @@ def _account_confirm_context(
         "confirm_title": metadata.get("title", "Confirm account action"),
         "confirm_description": metadata.get("description", "Verify this action before it is applied."),
         "confirm_summary": _account_action_summary(payload),
-        "confirm_action": base_action,
+        "confirm_flow_id": int(flow["id"]),
         "confirm_flow_expires_at": str(flow.get("expires_at", "")),
         "confirm_provider_options": provider_options,
-        "confirm_provider_count": len(provider_options),
     }
 
 
@@ -219,7 +223,6 @@ async def _render_account_action(
     action_error: str,
     status_code: int = 400,
     action_values: dict[str, str] | None = None,
-    pending_totp: dict | None = None,
 ):
     return await run_in_threadpool(
         _render_account,
@@ -230,7 +233,6 @@ async def _render_account_action(
         error="",
         status_code=status_code,
         page=page,
-        pending_totp=pending_totp,
         active_action=active_action,
         action_values=action_values,
         action_error=action_error,
@@ -294,16 +296,13 @@ async def _execute_confirmed_account_action(
             user_agent=user_agent,
         )
         refreshed_user = await run_in_threadpool(_refresh_user, settings.database_path, int(user["id"])) or user
-        notice = f"Client ID {link_result['normalized_client_id']} linked."
-        if str(link_result.get('status', '')) == "already-linked":
-            notice = f"Client ID {link_result['normalized_client_id']} is already linked to your account."
         return await run_in_threadpool(
             _render_account,
             request=request,
             templates=app.state.templates,
             settings=settings,
             user=refreshed_user,
-            notice=notice,
+            notice=f"Client ID {link_result['normalized_client_id']} linked.",
             page=page,
         )
 
@@ -575,27 +574,20 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             source_ip=source_ip,
             user_agent=user_agent,
         )
-        if not bool(flow.get("ok")):
-            message = quote_plus(str(flow.get("error", "Confirmation required.")))
-            response = RedirectResponse(url=f"/account/{_account_action_page({})}?error={message}", status_code=303)
+        if not bool(flow.get("ok")) or int(flow["user_id"]) != int(user["id"]):
+            response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response
-        if int(flow["user_id"]) != int(user["id"]):
-            response = RedirectResponse(url="/account/security?error=Confirmation+is+invalid+for+this+account", status_code=303)
-            _clear_account_confirm_cookie(response, settings)
-            return response
+        action_page = f"/account/{_account_action_page(dict(flow.get('payload', {})))}"
         context = _account_confirm_context(request, settings=settings, user=user, flow=flow, notice=notice, error=error)
         provider_options = list(context.get("confirm_provider_options", []))
         if not provider_options:
-            response = RedirectResponse(
-                url=f"/account/{_account_action_page(dict(flow.get('payload', {})))}?error=No+linked+external+provider+is+available+for+confirmation",
-                status_code=303,
+            response = redirect_with_message(
+                action_page, error="None of your linked sign-ins can confirm this at the moment."
             )
             _clear_account_confirm_cookie(response, settings)
             return response
-        if len(provider_options) == 1:
-            provider_name = str(provider_options[0].get("name", "")).strip().lower()
-            return RedirectResponse(url=f"/account/confirm/external/{provider_name}", status_code=303)
+        # The page also comes with a single provider: it says what is about to happen.
         return await _render_account_confirm(
             app=app,
             request=request,
@@ -607,7 +599,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         )
 
     @app.get("/account/confirm/external/{provider}")
-    async def account_confirm_external_start(request: Request, provider: str):
+    async def account_confirm_external_start(request: Request, provider: str, flow_id: int = 0):
         user = request.state.user
         if user is None:
             return RedirectResponse(url="/login", status_code=303)
@@ -619,14 +611,12 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             source_ip=source_ip,
             user_agent=user_agent,
         )
-        if not bool(flow.get("ok")):
-            response = RedirectResponse(url="/account/security?error=Confirmation+required", status_code=303)
+        # Another tab can have asked something else since the page of this link was opened.
+        if not bool(flow.get("ok")) or int(flow["user_id"]) != int(user["id"]) or int(flow["id"]) != flow_id:
+            response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response
-        if int(flow.get("user_id", 0)) != int(user["id"]):
-            response = RedirectResponse(url="/account/security?error=Confirmation+is+invalid+for+this+account", status_code=303)
-            _clear_account_confirm_cookie(response, settings)
-            return response
+        action_page = f"/account/{_account_action_page(dict(flow.get('payload', {})))}"
         normalized_provider = str(provider or "").strip().lower()
         linked_providers = {
             str(row.get("provider", "")).strip().lower()
@@ -634,15 +624,11 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             if external_auth_provider_enabled(settings, str(row.get("provider", "")).strip().lower())
         }
         if normalized_provider not in linked_providers:
-            page = _account_action_page(dict(flow.get("payload", {})))
-            return RedirectResponse(
-                url=f"/account/{page}?error=This+provider+is+not+linked+to+your+account",
-                status_code=303,
-            )
+            return redirect_with_message(action_page, error="This provider is not linked to your account.")
 
         confirm_token = str(request.cookies.get(ACCOUNT_CONFIRM_COOKIE_NAME, "")).strip()
         if not confirm_token:
-            response = RedirectResponse(url="/account/security?error=Confirmation+required", status_code=303)
+            response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response
         try:
@@ -651,21 +637,14 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 settings,
                 provider=normalized_provider,
                 next_path=f"/account/confirm/complete?confirm_token={quote_plus(confirm_token)}",
-                reauth=True,
                 source_ip=source_ip,
                 user_agent=user_agent,
             )
         except Exception:
-            return RedirectResponse(
-                url=f"/account/{_account_action_page(dict(flow.get('payload', {})))}?error=External+confirmation+could+not+be+started",
-                status_code=303,
-            )
+            return redirect_with_message(action_page, error="The confirmation could not be started. Please try again.")
         if not bool(redirect_result.get("ok")):
-            return RedirectResponse(
-                url=f"/account/{_account_action_page(dict(flow.get('payload', {})))}?error={quote_plus(str(redirect_result.get('error', 'External confirmation could not be started.')))}",
-                status_code=303,
-            )
-        return RedirectResponse(url=str(redirect_result["redirect_url"]), status_code=303)
+            return redirect_with_message(action_page, error=str(redirect_result["error"]))
+        return same_site_redirect(str(redirect_result["redirect_url"]))
 
     @app.get("/account/confirm/complete", response_class=HTMLResponse)
     async def account_confirm_complete(request: Request):
@@ -681,7 +660,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             user_agent=user_agent,
         )
         if not bool(flow.get("ok")) or int(flow.get("user_id", 0)) != int(user["id"]):
-            response = RedirectResponse(url="/account/security?error=Confirmation+required", status_code=303)
+            response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response
         payload = dict(flow["payload"])
@@ -736,12 +715,12 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             templates=app.state.templates,
             settings=settings,
             user=refreshed_user,
-            notice=f"Revoked {revoked_count} other sessions.",
+            notice=f"Signed out everywhere else. Sessions ended: {revoked_count}.",
             page="sessions",
         )
 
     @app.post("/account/sessions/{session_id}/revoke", response_class=HTMLResponse)
-    async def revoke_single_session(request: Request, session_id: int, csrf_token: str = Form(...)):
+    async def revoke_single_session(request: Request, session_id: RowId, csrf_token: str = Form(...)):
         user = request.state.user
         if user is None:
             return RedirectResponse(url="/login", status_code=303)
@@ -755,7 +734,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 templates=app.state.templates,
                 settings=settings,
                 user=user,
-                error="Use logout to end your current session.",
+                error="This is the device you are using. Sign it out in the menu.",
                 status_code=400,
                 page="sessions",
             )
@@ -774,7 +753,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 templates=app.state.templates,
                 settings=settings,
                 user=user,
-                error="Session not found or already revoked.",
+                error="That session has already ended.",
                 status_code=404,
                 page="sessions",
             )
@@ -798,7 +777,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             templates=app.state.templates,
             settings=settings,
             user=refreshed_user,
-            notice=f"Revoked session #{session_id}.",
+            notice=f"Signed out session {session_id}.",
             page="sessions",
         )
 
@@ -812,6 +791,21 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         if user is None:
             return RedirectResponse(url="/login", status_code=303)
         _validate_csrf_token(request, csrf_token)
+        client = await run_in_threadpool(
+            _find_client_identity_to_link, settings.database_path, int(user["id"]), client_id
+        )
+        if not bool(client["ok"]):
+            return await run_in_threadpool(
+                _render_account,
+                request=request,
+                templates=app.state.templates,
+                settings=settings,
+                user=user,
+                error=str(client["error"]),
+                status_code=int(client["status_code"]),
+                page="clients",
+                action_values=_action_values(client_id=client_id),
+            )
         source_ip, user_agent = _request_meta(request, settings)
         return _start_account_confirm_response(
             settings,
@@ -826,7 +820,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
     @app.post("/account/clients/{client_identity_id}/unlink", response_class=HTMLResponse)
     async def unlink_client_id(
         request: Request,
-        client_identity_id: int,
+        client_identity_id: RowId,
         csrf_token: str = Form(...),
     ):
         user = request.state.user
@@ -834,12 +828,14 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             return RedirectResponse(url="/login", status_code=303)
         _validate_csrf_token(request, csrf_token)
         source_ip, user_agent = _request_meta(request, settings)
+        clients = await run_in_threadpool(_user_linked_client_identities, settings.database_path, int(user["id"]))
+        client_id = next((row["normalized_client_id"] for row in clients if row["id"] == client_identity_id), "")
         return _start_account_confirm_response(
             settings,
             user_id=int(user["id"]),
             page="clients",
             action="client-unlink",
-            values={"client_identity_id": str(int(client_identity_id))},
+            values={"client_identity_id": str(int(client_identity_id)), "client_id": client_id},
             source_ip=source_ip,
             user_agent=user_agent,
         )

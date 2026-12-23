@@ -1,15 +1,10 @@
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
+import logging
 import os
-import re
-import secrets
 import shutil
-import tarfile
-import tempfile
 import threading
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -17,20 +12,15 @@ from urllib.parse import urlsplit
 
 from ..infra import db as sqlite3
 from ..config.settings import TrainingHubSettings
-from .common import _is_path_within, _normalize_user_agent_for_binding, _now_utc_iso
-from .session_auth import _hash_password, _validate_password
+from .account_ops import _delete_paths, _delete_upload_rows, _unreferenced_bundle_paths
+from .admin_ops import _clear_restored_case_content, _insert_audit_log
+from .common import _now_utc_iso, _parse_utc_iso
+from .stored_files import _delete_orphaned_payload_files, _delete_unreferenced_payload_files
+
+logger = logging.getLogger(__name__)
 
 _PROCESS_STARTED_AT = datetime.now(timezone.utc)
-
-
-def _parse_utc_iso(value: str) -> datetime:
-    normalized = (value or "").strip()
-    if normalized.endswith("Z"):
-        normalized = normalized[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(normalized)
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+_UPLOAD_BATCH_SIZE = 200
 
 
 def _format_bytes(value: int) -> str:
@@ -176,151 +166,144 @@ def _operational_metrics(settings: TrainingHubSettings, now: datetime) -> dict[s
     }
 
 
+class RetentionCleanupError(RuntimeError):
+    """At least one cleanup step failed. All other steps ran, and their results are in ``summary``."""
+
+    def __init__(self, failed_steps: list[str], summary: dict[str, int]) -> None:
+        super().__init__(f"Retention cleanup failed for: {', '.join(failed_steps)}.")
+        self.failed_steps = failed_steps
+        self.summary = summary
+
+
 def _run_retention_cleanup(settings: TrainingHubSettings) -> dict[str, int]:
+    """Delete everything that is older than its retention period.
+
+    Each step commits on its own, so one that fails neither undoes nor blocks the others. It is logged and
+    reported at the end through ``RetentionCleanupError``.
+    """
     now = datetime.now(timezone.utc)
-    session_cutoff = (now - timedelta(days=int(settings.retention_sessions_days))).isoformat().replace("+00:00", "Z")
-    reset_cutoff = (now - timedelta(days=int(settings.retention_password_reset_days))).isoformat().replace("+00:00", "Z")
-    mfa_cutoff = reset_cutoff
-    audit_cutoff = (now - timedelta(days=int(settings.retention_audit_logs_days))).isoformat().replace("+00:00", "Z")
-    uploads_cutoff = (now - timedelta(days=int(settings.retention_uploads_days))).isoformat().replace("+00:00", "Z")
-    bundles_cutoff = (now - timedelta(days=int(settings.retention_bundles_days))).isoformat().replace("+00:00", "Z")
-    backups_cutoff_epoch = (now - timedelta(days=int(settings.retention_backups_days))).timestamp()
-    rate_limit_cutoff = int((now - timedelta(days=int(settings.retention_rate_limit_days))).timestamp())
 
-    removed_sessions = 0
-    removed_password_reset_tokens = 0
-    removed_admin_mfa_challenges = 0
-    removed_auth_flow_tokens = 0
-    removed_audit_logs = 0
-    removed_uploads = 0
-    removed_bundles = 0
-    removed_backups = 0
-    removed_rate_limit_hits = 0
+    def _cutoff(days: int) -> datetime:
+        return now - timedelta(days=int(days))
 
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.row_factory = sqlite3.Row
-
-        sessions_cursor = connection.execute(
-            """
-            DELETE FROM sessions
-            WHERE (revoked_at IS NOT NULL AND revoked_at < ?)
-               OR (revoked_at IS NULL AND expires_at < ?)
-            """,
-            (session_cutoff, session_cutoff),
+    def _delete_before(table: str, condition: str, cutoff: datetime) -> int:
+        cutoff_iso = cutoff.isoformat().replace("+00:00", "Z")
+        return sqlite3.run_in_transaction(
+            settings.database_path,
+            lambda connection: int(
+                connection.execute(
+                    f"DELETE FROM {table} WHERE {condition}", (cutoff_iso,) * condition.count("?")
+                ).rowcount
+                or 0
+            ),
         )
-        removed_sessions = int(sessions_cursor.rowcount or 0)
 
-        reset_cursor = connection.execute(
-            """
-            DELETE FROM password_reset_tokens
-            WHERE expires_at < ?
-               OR (consumed_at IS NOT NULL AND consumed_at < ?)
-               OR created_at < ?
-            """,
-            (reset_cutoff, reset_cutoff, reset_cutoff),
-        )
-        removed_password_reset_tokens = int(reset_cursor.rowcount or 0)
-
-        mfa_cursor = connection.execute(
-            """
-            DELETE FROM admin_mfa_challenges
-            WHERE expires_at < ?
-               OR (consumed_at IS NOT NULL AND consumed_at < ?)
-               OR created_at < ?
-            """,
-            (mfa_cutoff, mfa_cutoff, mfa_cutoff),
-        )
-        removed_admin_mfa_challenges = int(mfa_cursor.rowcount or 0)
-
-        auth_flow_cursor = connection.execute(
-            """
-            DELETE FROM auth_flow_tokens
-            WHERE expires_at < ?
-               OR (consumed_at IS NOT NULL AND consumed_at < ?)
-               OR created_at < ?
-            """,
-            (mfa_cutoff, mfa_cutoff, mfa_cutoff),
-        )
-        removed_auth_flow_tokens = int(auth_flow_cursor.rowcount or 0)
-
-        audit_cursor = connection.execute(
-            "DELETE FROM audit_logs WHERE created_at < ?",
-            (audit_cutoff,),
-        )
-        removed_audit_logs = int(audit_cursor.rowcount or 0)
-
-        upload_rows = connection.execute(
-            "SELECT id, stored_path FROM uploads WHERE created_at < ?",
-            (uploads_cutoff,),
-        ).fetchall()
-        for row in upload_rows:
-            upload_id = int(row["id"])
-            stored_path = Path(str(row["stored_path"]))
-            if _is_path_within(settings.uploads_dir, stored_path) and stored_path.exists():
-                try:
-                    stored_path.unlink()
-                except OSError:
-                    pass
-            connection.execute(
-                "UPDATE training_cases SET source_upload_id = NULL WHERE source_upload_id = ?",
-                (upload_id,),
-            )
-            connection.execute("DELETE FROM uploads WHERE id = ?", (upload_id,))
-            removed_uploads += 1
-
-        bundle_rows = connection.execute(
-            "SELECT id, bundle_path FROM training_runs WHERE created_at < ?",
-            (bundles_cutoff,),
-        ).fetchall()
-        for row in bundle_rows:
-            run_id = int(row["id"])
-            bundle_path = Path(str(row["bundle_path"]))
-            if _is_path_within(settings.bundles_dir, bundle_path) and bundle_path.exists():
-                try:
-                    bundle_path.unlink()
-                except OSError:
-                    pass
-            connection.execute("DELETE FROM training_runs WHERE id = ?", (run_id,))
-            removed_bundles += 1
-
-        rate_cursor = connection.execute(
-            "DELETE FROM rate_limit_hits WHERE bucket_start < ?",
-            (rate_limit_cutoff,),
-        )
-        removed_rate_limit_hits = int(rate_cursor.rowcount or 0)
-
-        connection.commit()
-
-    if settings.backups_dir.exists():
-        for backup_file in settings.backups_dir.iterdir():
-            if not backup_file.is_file():
-                continue
-            if not (
-                backup_file.name.startswith("training-hub-backup-")
-                and backup_file.name.endswith(".tar.gz")
-            ) and not (
-                backup_file.name.startswith("restore-")
-                and backup_file.name.endswith(".tar.gz")
-            ):
-                continue
-            try:
-                if backup_file.stat().st_mtime < backups_cutoff_epoch:
-                    backup_file.unlink()
-                    removed_backups += 1
-            except OSError:
-                continue
-
-    return {
-        "sessions": removed_sessions,
-        "password_reset_tokens": removed_password_reset_tokens,
-        "admin_mfa_challenges": removed_admin_mfa_challenges,
-        "auth_flow_tokens": removed_auth_flow_tokens,
-        "audit_logs": removed_audit_logs,
-        "uploads": removed_uploads,
-        "bundles": removed_bundles,
-        "backups": removed_backups,
-        "rate_limit_hits": removed_rate_limit_hits,
+    expiring_token = "expires_at < ? OR (consumed_at IS NOT NULL AND consumed_at < ?) OR created_at < ?"
+    token_cutoff = _cutoff(settings.retention_password_reset_days)
+    audit_cutoff = _cutoff(settings.retention_audit_logs_days)
+    uploads_cutoff = _cutoff(settings.retention_uploads_days)
+    rate_limit_cutoff = int(_cutoff(settings.retention_rate_limit_days).timestamp())
+    steps: dict[str, Callable[[], int]] = {
+        "sessions": lambda: _delete_before(
+            "sessions",
+            "(revoked_at IS NOT NULL AND revoked_at < ?) OR (revoked_at IS NULL AND expires_at < ?)",
+            _cutoff(settings.retention_sessions_days),
+        ),
+        "password_reset_tokens": lambda: _delete_before("password_reset_tokens", expiring_token, token_cutoff),
+        "admin_mfa_challenges": lambda: _delete_before("admin_mfa_challenges", expiring_token, token_cutoff),
+        "auth_flow_tokens": lambda: _delete_before("auth_flow_tokens", expiring_token, token_cutoff),
+        "external_auth_states": lambda: _delete_before("external_auth_states", "expires_at < ?", token_cutoff),
+        # The request log holds an address and an IP, so it follows the audit log.
+        "data_export_requests": lambda: _delete_before(
+            "data_export_requests", "status NOT IN ('pending', 'processing') AND created_at < ?", audit_cutoff
+        ),
+        "audit_logs": lambda: _delete_before("audit_logs", "created_at < ?", audit_cutoff),
+        "uploads": lambda: _delete_expired_uploads(settings, uploads_cutoff),
+        "restored_case_content": lambda: _clear_restored_case_content(settings.database_path),
+        "orphaned_files": lambda: _delete_orphaned_payload_files(settings, uploads_cutoff.timestamp()),
+        "bundles": lambda: _delete_expired_bundles(settings, _cutoff(settings.retention_bundles_days)),
+        "backups": lambda: _delete_expired_backups(settings, _cutoff(settings.retention_backups_days)),
+        "rate_limit_hits": lambda: sqlite3.run_in_transaction(
+            settings.database_path,
+            lambda connection: int(
+                connection.execute("DELETE FROM rate_limit_hits WHERE bucket_start < ?", (rate_limit_cutoff,)).rowcount
+                or 0
+            ),
+        ),
     }
+
+    summary: dict[str, int] = {}
+    failed_steps: list[str] = []
+    for name, step in steps.items():
+        summary[name] = 0
+        try:
+            summary[name] = step()
+        except Exception:
+            logger.exception("Retention cleanup step %s failed.", name)
+            failed_steps.append(name)
+    if failed_steps:
+        raise RetentionCleanupError(failed_steps, summary)
+    return summary
+
+
+def _delete_expired_uploads(settings: TrainingHubSettings, cutoff: datetime) -> int:
+    cutoff_iso = cutoff.isoformat().replace("+00:00", "Z")
+
+    def _delete_batch(connection) -> tuple[int, set[str]]:
+        rows = connection.execute(
+            "SELECT id, payload_sha256 FROM uploads WHERE created_at < ? ORDER BY id ASC LIMIT ?",
+            (cutoff_iso, _UPLOAD_BATCH_SIZE),
+        ).fetchall()
+        return len(rows), _delete_upload_rows(connection, list(rows)) if rows else set()
+
+    removed = 0
+    while True:
+        batch_size, payload_hashes = sqlite3.run_in_transaction(
+            settings.database_path, _delete_batch, retry_lost_races=True
+        )
+        # Only after the commit: a failed transaction must not leave uploads without their file.
+        _delete_unreferenced_payload_files(settings, payload_hashes)
+        removed += batch_size
+        if batch_size < _UPLOAD_BATCH_SIZE:
+            return removed
+
+
+def _delete_expired_bundles(settings: TrainingHubSettings, cutoff: datetime) -> int:
+    cutoff_iso = cutoff.isoformat().replace("+00:00", "Z")
+
+    def _delete(connection) -> tuple[int, list[Path]]:
+        rows = connection.execute("SELECT id, bundle_path FROM training_runs WHERE created_at < ?", (cutoff_iso,)).fetchall()
+        for row in rows:
+            connection.execute("DELETE FROM training_runs WHERE id = ?", (int(row["id"]),))
+        paths = _unreferenced_bundle_paths(connection, settings, [str(row["bundle_path"] or "") for row in rows])
+        return len(rows), paths
+
+    removed, bundle_paths = sqlite3.run_in_transaction(settings.database_path, _delete)
+    _delete_paths(bundle_paths)
+    return removed
+
+
+def _delete_expired_backups(settings: TrainingHubSettings, cutoff: datetime) -> int:
+    """Delete old archives, and the working folders that an interrupted backup or restore left behind."""
+    removed = 0
+    if not settings.backups_dir.exists():
+        return removed
+    for path in settings.backups_dir.iterdir():
+        try:
+            if path.stat().st_mtime >= cutoff.timestamp():
+                continue
+            if path.is_file() and path.name.startswith(("training-hub-backup-", "restore-")) and path.name.endswith(".tar.gz"):
+                path.unlink()
+            elif path.is_dir() and not path.is_symlink() and path.name.startswith(("backup-build-", "backup-restore-")):
+                shutil.rmtree(path)
+            else:
+                continue
+            removed += 1
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logger.exception("Failed to delete expired backup %s.", path)
+    return removed
 
 
 def _training_case_statistics(
@@ -384,9 +367,13 @@ def _monitoring_snapshot(settings: TrainingHubSettings) -> dict[str, Any]:
     with sqlite3.connect(settings.database_path) as connection:
         users = int(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0])
         uploads = int(connection.execute("SELECT COUNT(*) FROM uploads").fetchone()[0])
-        cases = int(connection.execute("SELECT COUNT(*) FROM training_cases").fetchone()[0])
-        approved_cases = int(connection.execute("SELECT COUNT(*) FROM training_cases WHERE status = 'approved'").fetchone()[0])
-        rejected_cases = int(connection.execute("SELECT COUNT(*) FROM training_cases WHERE status = 'rejected'").fetchone()[0])
+        cases_by_status = {
+            str(row[0]): int(row[1])
+            for row in connection.execute("SELECT status, COUNT(*) FROM training_cases GROUP BY status").fetchall()
+        }
+        cases = sum(cases_by_status.values())
+        approved_cases = cases_by_status.get("approved", 0)
+        rejected_cases = cases_by_status.get("rejected", 0)
         runs = int(connection.execute("SELECT COUNT(*) FROM training_runs").fetchone()[0])
         audits = int(connection.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0])
         case_statistics = _training_case_statistics(connection, now, cases)
@@ -455,14 +442,53 @@ def _monitoring_snapshot(settings: TrainingHubSettings) -> dict[str, Any]:
             "login_failures_total": login_events,
             "mfa_failed": mfa_failed,
             "password_reset_requested": password_reset_requested,
+            "password_resets_total": password_reset_requested,
         },
         "alerts": alerts,
     }
 
 
+def _record_failed_sign_in(settings: TrainingHubSettings, *, details: str, source_ip: str, user_agent: str) -> None:
+    """Write a refused sign-in to the audit log and raise an alert when one address collects too many.
+
+    Anybody can cause these entries. Once the alert is raised, more of them would say nothing new, so
+    each address gets only as many as the alert needs.
+    """
+    threshold = int(settings.security_alert_failed_login_threshold)
+    window_start = datetime.now(timezone.utc) - timedelta(minutes=max(1, int(settings.security_alert_window_minutes)))
+    normalized_ip = (source_ip or "").strip()[:80]
+    with sqlite3.connect(settings.database_path) as connection:
+        recorded = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM audit_logs WHERE action = ? AND source_ip = ? AND created_at >= ?",
+                ("auth.login.failed", normalized_ip, window_start.isoformat().replace("+00:00", "Z")),
+            ).fetchone()[0]
+        )
+        if recorded >= max(1, threshold):
+            return
+        _insert_audit_log(
+            connection,
+            actor_user_id=None,
+            action="auth.login.failed",
+            target_type="user",
+            target_id=None,
+            details=details,
+            source_ip=normalized_ip,
+            user_agent=user_agent,
+        )
+        connection.commit()
+    _maybe_raise_security_alert(
+        settings,
+        actor_user_id=None,
+        source_ip=normalized_ip,
+        signal_action="auth.login.failed",
+        threshold=threshold,
+    )
+
+
 def _maybe_raise_security_alert(
     settings: TrainingHubSettings,
-    actor_user_id: int,
+    actor_user_id: int | None,
     source_ip: str,
     signal_action: str,
     threshold: int,
@@ -523,7 +549,7 @@ def _maybe_raise_security_alert(
             """,
             (
                 _now_utc_iso(),
-                int(actor_user_id),
+                None if actor_user_id is None else int(actor_user_id),
                 "security.alert.raised",
                 "auth_signal",
                 None,
@@ -534,4 +560,3 @@ def _maybe_raise_security_alert(
         )
         connection.commit()
     return {"triggered": True, "count": signal_count}
-

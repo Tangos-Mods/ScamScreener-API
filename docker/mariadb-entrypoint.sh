@@ -66,11 +66,19 @@ ensure_secret_file() {
     printf '%s' "${value}"
 }
 
+# This script runs as root and may be the first one to create the shared runtime
+# directory. The app user has to be able to write there too: it keeps its secret key in it.
+share_runtime_directory() {
+    [ -d "${SHARED_DIR}/runtime" ] || return 0
+    chown "$(stat -c '%u:%g' "${SHARED_DIR}")" "${SHARED_DIR}/runtime"
+}
+
 main() {
     require_command docker-entrypoint.sh
 
     mkdir -p "${RUNTIME_DIR}"
     chmod 755 "${RUNTIME_DIR}" 2>/dev/null || true
+    share_runtime_directory
     umask 077
 
     export MARIADB_DATABASE="${DB_NAME}"

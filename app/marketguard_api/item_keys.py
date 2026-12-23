@@ -1,17 +1,26 @@
 from __future__ import annotations
 
 import json
-import logging
+import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from .nbt import parse_item_bytes_nbt
 
-logger = logging.getLogger(__name__)
-
 _PET_RARITIES = ("COMMON", "UNCOMMON", "RARE", "EPIC", "LEGENDARY", "MYTHIC")
+# Tiers without a rarity index; only Phoenix pets carry them. Published mods look those pets up by the bare pet type.
+_PET_TIERS_WITHOUT_INDEX = ("SPECIAL", "VERY_SPECIAL")
 _PET_LEVEL_PATTERN = re.compile(r"\[Lvl (?P<level>\d+)]", re.IGNORECASE)
+
+
+@dataclass(frozen=True, slots=True)
+class AuctionItem:
+    """What an item payload says about the item, independent of the price."""
+
+    keys: tuple[str, ...]
+    count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,17 +30,9 @@ class ResolvedAuctionItem:
     count: int
 
 
-def resolve_auction_item(auction: dict[str, Any]) -> ResolvedAuctionItem | None:
-    item_bytes = str(auction.get("item_bytes", "") or "").strip()
-    if not item_bytes:
-        return None
-
+def resolve_item(item_bytes: str, item_name: str) -> AuctionItem | None:
     parsed_item = parse_item_bytes_nbt(item_bytes)
     if parsed_item is None:
-        return None
-
-    price = _parse_unit_price(auction.get("starting_bid"), parsed_item.count)
-    if price is None:
         return None
 
     internal_name = _resolve_internal_name(parsed_item.extra_attributes)
@@ -40,13 +41,31 @@ def resolve_auction_item(auction: dict[str, Any]) -> ResolvedAuctionItem | None:
 
     keys: list[str] = [internal_name]
 
-    if _is_pet(parsed_item.extra_attributes) and _is_level_100_pet(str(auction.get("item_name", "") or "")):
+    if _is_pet(parsed_item.extra_attributes) and _is_level_100_pet(item_name):
         keys.append(f"{internal_name}+100")
 
     attribute_keys = _resolve_attribute_keys(internal_name, parsed_item.extra_attributes.get("attributes"))
     keys.extend(attribute_keys)
 
-    return ResolvedAuctionItem(keys=tuple(dict.fromkeys(keys)), unit_price=price, count=max(1, int(parsed_item.count)))
+    return AuctionItem(keys=tuple(dict.fromkeys(keys)), count=max(1, int(parsed_item.count)))
+
+
+def resolve_auction_item(
+    auction: dict[str, Any],
+    resolver: Callable[[str, str], AuctionItem | None] = resolve_item,
+) -> ResolvedAuctionItem | None:
+    item_bytes = str(auction.get("item_bytes", "") or "").strip()
+    if not item_bytes:
+        return None
+
+    item = resolver(item_bytes, str(auction.get("item_name", "") or ""))
+    if item is None:
+        return None
+
+    unit_price = _parse_unit_price(auction.get("starting_bid"), item.count)
+    if unit_price is None:
+        return None
+    return ResolvedAuctionItem(keys=item.keys, unit_price=unit_price, count=item.count)
 
 
 def _resolve_internal_name(extra_attributes: dict[str, Any]) -> str | None:
@@ -73,13 +92,18 @@ def _resolve_pet_name(extra_attributes: dict[str, Any]) -> str | None:
 
     try:
         pet_info = json.loads(pet_info_raw)
-    except json.JSONDecodeError:
-        logger.warning("Could not decode Hypixel petInfo payload.")
+    except (RecursionError, ValueError):
+        return None
+    if not isinstance(pet_info, dict):
         return None
 
     pet_type = str(pet_info.get("type", "") or "").strip().upper()
     pet_tier = str(pet_info.get("tier", "") or "").strip().upper()
-    if not pet_type or pet_tier not in _PET_RARITIES:
+    if not pet_type:
+        return None
+    if pet_tier in _PET_TIERS_WITHOUT_INDEX:
+        return pet_type
+    if pet_tier not in _PET_RARITIES:
         return None
 
     rarity_index = _PET_RARITIES.index(pet_tier)
@@ -152,13 +176,16 @@ def _parse_unit_price(raw_price: Any, count: int) -> float | None:
     if isinstance(raw_price, bool):
         return None
     if isinstance(raw_price, int):
-        price = float(raw_price)
+        try:
+            price = float(raw_price)
+        except OverflowError:
+            return None
     elif isinstance(raw_price, float):
         price = raw_price
     else:
         return None
 
-    if price < 0:
+    if not math.isfinite(price) or price < 0:
         return None
 
     safe_count = max(1, int(count))

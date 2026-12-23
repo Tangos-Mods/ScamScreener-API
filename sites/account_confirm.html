@@ -1,55 +1,28 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
+{% set active_page = "/account/" ~ account_page %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Confirm Account Action{% endblock %}
-{% block page_eyebrow %}Account{% endblock %}
-{% block page_title %}Confirm Action{% endblock %}
-{% block page_intro %}Finish this sensitive action with a fresh external provider authorization roundtrip.{% endblock %}
+{% block title %}Training Hub Confirm{% endblock %}
+
+{% block page_head %}{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
+<div class="columns confirm">
+    <section class="card login-card">
+        <h1>{{ confirm_title }}</h1>
+        <p>{{ confirm_description }}</p>
+        {% if confirm_summary %}<p class="confirm-what">{{ confirm_summary }}</p>{% endif %}
+        {% if confirm_provider_options %}<p>Confirm with your sign-in. If you are still signed in there, this can be done at once, without another question.</p>{% endif %}
+        {% for provider in confirm_provider_options %}
+            <a class="provider" href="/account/confirm/external/{{ provider.name }}?flow_id={{ confirm_flow_id }}">
+                {{ ui.icon("shield") }}
+                <span><strong>Continue with {{ provider.label }}</strong></span>
+            </a>
+        {% else %}
+            <p>None of your linked sign-ins can confirm this at the moment.</p>
+        {% endfor %}
+        {% if confirm_flow_expires_at %}<p class="muted">You have until {{ confirm_flow_expires_at|day_time }} UTC. After that you start again.</p>{% endif %}
+        <div class="form-actions"><a class="btn btn-soft" href="{{ active_page }}">{{ ui.icon("back") }}Go back, change nothing</a></div>
     </section>
-{% endif %}
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">External Reauthentication</p>
-            <h2>{{ confirm_title }}</h2>
-            <p class="section-copy">{{ confirm_description }}</p>
-            {% if confirm_summary %}
-                <p class="muted">{{ confirm_summary }}</p>
-            {% endif %}
-            {% if confirm_flow_expires_at %}
-                <p class="muted">Expires at {{ confirm_flow_expires_at|datetime_utc }}.</p>
-            {% endif %}
-        </div>
-    </div>
-
-    {% if confirm_provider_count > 0 %}
-        <div class="summary-grid">
-            {% for provider in confirm_provider_options %}
-                <article class="summary-panel">
-                    <p class="summary-panel-label">{{ provider.label }}</p>
-                    <strong class="summary-metric">Reauth</strong>
-                    <p>Open a fresh provider authorization roundtrip and return here to finish this action.</p>
-                    <div class="surface-actions" style="margin-top: 1rem;">
-                        <a class="btn btn-primary" href="/account/confirm/external/{{ provider.name }}">Continue with {{ provider.label }}</a>
-                    </div>
-                </article>
-            {% endfor %}
-        </div>
-    {% else %}
-        <div class="message error" role="alert">
-            No linked external identity provider is currently available for confirmation.
-        </div>
-    {% endif %}
-</section>
+    <img class="float roomy-only" src="/css/img/island-training.svg" width="640" height="520" alt="">
+</div>
 {% endblock %}

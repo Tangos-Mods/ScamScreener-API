@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ CONTENT_SCRUB_MATCH_MODE_LABELS = {
 }
 CONTENT_SCRUB_PATTERN_MAX_LENGTH = 256
 CONTENT_SCRUB_MAX_RULES = 200
+_LEADING_REGEX_FLAGS_RE = re.compile(r"(?:\(\?[aiLmsux]+\))+")
 _CONTENT_SCRUB_PROTECTED_TOP_LEVEL_FIELDS = {"format", "schemaVersion", "caseId"}
 
 
@@ -48,11 +50,11 @@ def _normalize_content_scrub_rule_input(
 ) -> tuple[str, str, bool]:
     normalized_pattern = str(pattern_text or "")
     if not normalized_pattern.strip():
-        raise ValueError("Pattern is required.")
+        raise ValueError("Enter the text to look for.")
     if len(normalized_pattern) > CONTENT_SCRUB_PATTERN_MAX_LENGTH:
-        raise ValueError(f"Pattern must be <= {CONTENT_SCRUB_PATTERN_MAX_LENGTH} characters.")
+        raise ValueError(f"The text can have up to {CONTENT_SCRUB_PATTERN_MAX_LENGTH} characters.")
     if any(ord(char) < 32 and char not in "\t\r\n" for char in normalized_pattern):
-        raise ValueError("Pattern contains unsupported control characters.")
+        raise ValueError("The text has characters that cannot be used.")
 
     normalized_match_mode = str(match_mode or "").strip().lower()
     if normalized_match_mode not in CONTENT_SCRUB_MATCH_MODES:
@@ -63,9 +65,9 @@ def _normalize_content_scrub_rule_input(
         try:
             compiled = re.compile(normalized_pattern)
         except re.error as exc:
-            raise ValueError(f"Invalid regex pattern: {exc}") from exc
+            raise ValueError(f"This is not a valid expression: {exc}.") from exc
         if compiled.search("") is not None:
-            raise ValueError("Regex patterns must not match empty strings.")
+            raise ValueError("This expression would match every text, even an empty one.")
 
     return normalized_pattern, normalized_match_mode, normalized_use_regex
 
@@ -100,18 +102,24 @@ def _scrub_regex_value(value: str, regex: re.Pattern[str], match_mode: str) -> t
         return value[end:], 1
 
     if match_mode == "ends_with":
-        last_match: re.Match[str] | None = None
-        for candidate in regex.finditer(value):
-            last_match = candidate
-        if last_match is None:
+        match = _anchored_at_end(regex).search(value)
+        if match is None or match.end() <= match.start():
             return value, 0
-        start, end = last_match.span()
-        if end != len(value) or end <= start:
-            return value, 0
-        return value[:start], 1
+        return value[: match.start()], 1
 
     scrubbed_value, replacements = regex.subn("", value)
     return scrubbed_value, replacements
+
+
+@lru_cache(maxsize=CONTENT_SCRUB_MAX_RULES)
+def _anchored_at_end(regex: re.Pattern[str]) -> re.Pattern[str]:
+    """Require the match to end with the text. Looking at the last of all matches would miss overlapping ones."""
+    # Global flags such as (?i) must stay at the very start of an expression.
+    flags_match = _LEADING_REGEX_FLAGS_RE.match(regex.pattern)
+    leading_flags = flags_match.group(0) if flags_match is not None else ""
+    # The line break ends a trailing comment in a pattern with the (?x) flag.
+    line_break = "\n" if regex.flags & re.VERBOSE else ""
+    return re.compile(f"{leading_flags}(?:{regex.pattern[len(leading_flags):]}{line_break})\\Z")
 
 
 def _admin_content_scrub_rules(database_path: Path | str) -> list[dict[str, Any]]:
@@ -173,7 +181,7 @@ def _create_content_scrub_rule(
         count_row = connection.execute("SELECT COUNT(*) FROM content_scrub_rules").fetchone()
         existing_count = int(count_row[0] if count_row is not None else 0)
         if existing_count >= CONTENT_SCRUB_MAX_RULES:
-            raise ValueError(f"A maximum of {CONTENT_SCRUB_MAX_RULES} content scrub rules is allowed.")
+            raise ValueError(f"You have reached the limit of {CONTENT_SCRUB_MAX_RULES} rules.")
 
         existing_rule = connection.execute(
             """
@@ -184,30 +192,36 @@ def _create_content_scrub_rule(
             (normalized_match_mode, normalized_pattern, 1 if normalized_use_regex else 0),
         ).fetchone()
         if existing_rule is not None:
-            raise ValueError(f"An enabled rule with the same pattern already exists (#{int(existing_rule['id'])}).")
+            raise ValueError(f"Rule {int(existing_rule['id'])} already looks for this.")
 
-        cursor = connection.execute(
-            """
-            INSERT INTO content_scrub_rules (
-                created_at,
-                updated_at,
-                created_by_user_id,
-                match_mode,
-                pattern_text,
-                use_regex,
-                match_count,
-                is_enabled
-            ) VALUES (?, ?, ?, ?, ?, ?, 0, 1)
-            """,
-            (
-                now,
-                now,
-                int(actor_user_id),
-                normalized_match_mode,
-                normalized_pattern,
-                1 if normalized_use_regex else 0,
-            ),
-        )
+        try:
+            cursor = connection.execute(
+                """
+                INSERT INTO content_scrub_rules (
+                    created_at,
+                    updated_at,
+                    created_by_user_id,
+                    match_mode,
+                    pattern_text,
+                    use_regex,
+                    match_count,
+                    is_enabled
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 1)
+                """,
+                (
+                    now,
+                    now,
+                    int(actor_user_id),
+                    normalized_match_mode,
+                    normalized_pattern,
+                    1 if normalized_use_regex else 0,
+                ),
+            )
+        except Exception as exception:
+            if sqlite3.is_unique_violation(exception):
+                # Another admin added it since the check above.
+                raise ValueError("Another rule already looks for this.") from exception
+            raise
         connection.commit()
         rule_id = int(cursor.lastrowid)
 
@@ -280,7 +294,7 @@ def _load_active_content_scrub_rules(database_path: Path | str) -> list[_Compile
 def _apply_content_scrub_rules_to_cases(
     database_path: Path | str,
     parsed_cases: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     rules = _load_active_content_scrub_rules(database_path)
     if not rules:
         return parsed_cases, [], {
@@ -290,6 +304,7 @@ def _apply_content_scrub_rules_to_cases(
             "cases_scrubbed": 0,
             "accepted_cases": len(parsed_cases),
             "quarantined_cases": 0,
+            "rule_matches": {},
         }
 
     accepted_cases: list[dict[str, Any]] = []
@@ -314,15 +329,6 @@ def _apply_content_scrub_rules_to_cases(
             continue
         accepted_cases.append(payload)
 
-    if per_rule_matches:
-        with sqlite3.connect(database_path) as connection:
-            for rule_id, match_count in per_rule_matches.items():
-                connection.execute(
-                    "UPDATE content_scrub_rules SET match_count = match_count + ? WHERE id = ?",
-                    (int(match_count), int(rule_id)),
-                )
-            connection.commit()
-
     return accepted_cases, quarantined_cases, {
         "rule_count": len(rules),
         "fields_scrubbed": fields_scrubbed,
@@ -330,7 +336,17 @@ def _apply_content_scrub_rules_to_cases(
         "cases_scrubbed": cases_scrubbed,
         "accepted_cases": len(accepted_cases),
         "quarantined_cases": len(quarantined_cases),
+        "rule_matches": per_rule_matches,
     }
+
+
+def _count_content_scrub_rule_matches(connection, rule_matches: dict[int, int]) -> None:
+    """Add the matches of a stored upload to the counters. The fixed order keeps uploads from deadlocking."""
+    for rule_id, match_count in sorted(rule_matches.items()):
+        connection.execute(
+            "UPDATE content_scrub_rules SET match_count = match_count + ? WHERE id = ?",
+            (int(match_count), int(rule_id)),
+        )
 
 
 def _count_content_scrub_matches(

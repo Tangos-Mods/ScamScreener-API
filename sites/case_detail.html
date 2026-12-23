@@ -1,202 +1,139 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
+{% import "_ui.html" as ui %}
+{% set active_page = "/admin/cases" %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Case {{ details.case_id }}{% endblock %}
-{% block page_eyebrow %}Case Detail{% endblock %}
-{% block page_title %}{{ details.case_id }}{% endblock %}
-{% block page_intro %}Inspect the message flow and stage trace without unrelated administrative controls competing for attention.{% endblock %}
-{% block page_actions %}
-    <div class="page-actions-stack">
-        <div class="page-actions-row">
-            <a class="btn btn-outline-secondary" href="/admin/cases">Back to Cases</a>
-            <form method="post" action="/admin/cases/{{ details.id }}/delete" class="inline-form" onsubmit="return confirm('Delete case {{ details.case_id }}?');">
-                <input type="hidden" name="return_to" value="detail">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <button type="submit" class="btn btn-danger">Delete Case</button>
-            </form>
+{% macro fact(name, value, long=false) %}
+    <div{% if long %} class="long"{% endif %}><dt>{{ name }}</dt><dd>{{ value or "-" }}</dd></div>
+{% endmacro %}
+
+{% macro indices(name, values) %}
+    {{ fact(name ~ (" message" if values|length == 1 else " messages"), values|map("string")|map("replace", "", "#", 1)|join(", ")) }}
+{% endmacro %}
+
+{% set list_state = "?" ~ list_query if list_query else "" %}
+
+{% macro action(path, value, class, text, icon_name="") %}
+    <form method="post" action="/admin/cases/{{ details.id }}/{{ path }}{{ list_state }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="{{ value }}">
+        <button type="submit" class="btn {{ class }}">{% if icon_name %}{{ ui.icon(icon_name) }}{% endif %}{{ text }}</button>
+    </form>
+{% endmacro %}
+
+{% block title %}Case {{ details.display_case_id }}{% endblock %}
+
+{% block clouds %}{% endblock %}
+
+{% block page_head %}
+<header class="case-head">
+    <a class="back" href="/admin/cases{{ list_state }}">{{ ui.icon("back") }}All cases</a>
+    <div class="page-head">
+        <div>
+            <h1>Case {{ details.display_case_id }}</h1>
+            <div class="chips">
+                {{ ui.status_chip(details.status) }}
+                {{ ui.label_chip(details.label) }}
+                {% if details.outcome %}{{ ui.chip("gold", "eye", "Outcome: " ~ details.outcome) }}{% endif %}
+                {{ ui.chip("grey", "doc", "Schema v" ~ details.schema_version) }}
+            </div>
         </div>
-        <div class="page-actions-row">
-            <form method="post" action="/admin/cases/{{ details.id }}/status" class="inline-form">
-                <input type="hidden" name="action" value="approve">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <button type="submit" class="btn btn-success" {% if details.status|lower != 'submitted' %}disabled{% endif %}>Approve Case</button>
-            </form>
-            <form method="post" action="/admin/cases/{{ details.id }}/status" class="inline-form">
-                <input type="hidden" name="action" value="reject">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <button type="submit" class="btn btn-outline-danger" {% if details.status|lower != 'submitted' %}disabled{% endif %}>Reject Case</button>
-            </form>
-            {% if details.label|lower == 'safe' %}
-                <form method="post" action="/admin/cases/{{ details.id }}/label" class="inline-form">
-                    <input type="hidden" name="action" value="mark-risk">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <button type="submit" class="btn btn-outline-danger">Mark Risk</button>
-                </form>
-            {% elif details.label|lower == 'risk' %}
-                <form method="post" action="/admin/cases/{{ details.id }}/label" class="inline-form">
-                    <input type="hidden" name="action" value="mark-safe">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <button type="submit" class="btn btn-outline-success">Mark Safe</button>
-                </form>
+        <div class="row-actions">
+            {% if details.status|lower == "submitted" %}
+                {{ action("status", "approve", "btn-green", "Approve", "check") }}
+                {{ action("status", "reject", "", "Reject", "cross") }}
+            {% else %}
+                <a class="btn btn-gold" href="/admin/cases{{ list_state }}">Back to the list</a>
             {% endif %}
         </div>
     </div>
+</header>
 {% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-    </section>
-{% endif %}
-
-<section class="detail-layout">
-    <aside class="detail-rail">
-        <article class="detail-rail-panel">
-            <p class="section-kicker">Status</p>
-            <div class="meta-row">
-                <span class="chip {% if details.status|lower == 'submitted' %}chip-status-submitted{% elif details.status|lower == 'approved' %}chip-status-approved{% elif details.status|lower == 'rejected' %}chip-status-rejected{% endif %}">{{ details.status }}</span>
-                <span class="chip {% if details.label|lower == 'safe' %}chip-label-safe{% elif details.label|lower == 'risk' %}chip-label-risk{% endif %}">{{ details.label or "no-label" }}</span>
-                <span class="chip {% if details.outcome|lower == 'safe' %}chip-outcome-safe{% elif details.outcome|lower == 'review' %}chip-outcome-review{% endif %}">{{ details.outcome or "no-outcome" }}</span>
-                <span class="chip chip-schema">Schema v{{ details.schema_version }}</span>
-            </div>
-        </article>
-
-        <article class="detail-rail-panel">
-            <p class="section-kicker">Metadata</p>
-            <dl class="rail-list">
-                <div>
-                    <dt>Created by</dt>
-                    <dd>{{ details.created_by }}</dd>
-                </div>
-                <div>
-                    <dt>Source</dt>
-                    <dd>{{ details.source_file_name }}</dd>
-                </div>
-                <div>
-                    <dt>Updated</dt>
-                    <dd>{{ details.updated_at|datetime_utc }}</dd>
-                </div>
-                <div>
-                    <dt>Messages</dt>
-                    <dd>{{ details.messages|length }}</dd>
-                </div>
-            </dl>
-        </article>
-
-        <article class="detail-rail-panel">
-            <p class="section-kicker">Observed Pipeline</p>
-            <dl class="rail-list">
-                <div>
-                    <dt>Outcome at Capture</dt>
-                    <dd>{{ details.observed.outcome_at_capture or "-" }}</dd>
-                </div>
-                <div>
-                    <dt>Score at Capture</dt>
-                    <dd>{{ details.observed.score_at_capture or "-" }}</dd>
-                </div>
-                <div>
-                    <dt>Decided by Stage</dt>
-                    <dd>{{ details.observed.decided_by_stage_id or "-" }}</dd>
-                </div>
-            </dl>
-        </article>
-
-        <article class="detail-rail-panel">
-            <p class="section-kicker">Context</p>
-            <dl class="rail-list">
-                <div>
-                    <dt>Signal Tags</dt>
-                    <dd>{{ details.signal_tags|join(", ") if details.signal_tags else "-" }}</dd>
-                </div>
-                <div>
-                    <dt>Target Label</dt>
-                    <dd>{{ details.context_stage.target_label or "-" }}</dd>
-                </div>
-                <div>
-                    <dt>Signal Indices</dt>
-                    <dd>{{ details.context_stage.signal_message_indices|join(", ") if details.context_stage.signal_message_indices else "-" }}</dd>
-                </div>
-                <div>
-                    <dt>Context Indices</dt>
-                    <dd>{{ details.context_stage.context_message_indices|join(", ") if details.context_stage.context_message_indices else "-" }}</dd>
-                </div>
-                <div>
-                    <dt>Excluded Indices</dt>
-                    <dd>{{ details.context_stage.excluded_message_indices|join(", ") if details.context_stage.excluded_message_indices else "-" }}</dd>
-                </div>
-            </dl>
-        </article>
-    </aside>
-
-    <div class="detail-document">
-        <section class="section-shell workspace-section">
-            <div class="section-header">
-                <div>
-                    <p class="section-kicker">Conversation</p>
-                    <h2>Message Flow</h2>
-                </div>
-            </div>
+<div class="columns">
+    <div class="main-column stack">
+        <section class="card" aria-labelledby="flow-title">
+            <h2 id="flow-title">Message flow</h2>
             {% if details.messages %}
-                <div class="conversation-feed">
+                <ol class="messages">
                     {% for msg in details.messages %}
-                        <article class="conversation-item">
-                            <header>
-                                <span class="msg-index">#{{ msg.index }}</span>
-                                {% if msg.classifications %}
-                                    {% for classification in msg.classifications %}
-                                        <span class="msg-label msg-label-{{ classification.tone }}">{{ classification.label }}</span>
-                                    {% endfor %}
-                                {% endif %}
-                            </header>
-                            <p>{{ msg.text or "-" }}</p>
-                        </article>
+                        {% set tones = msg.classifications|map(attribute="tone")|list %}
+                        <li>
+                            <span>#{{ msg.index }}</span>
+                            <div class="bubble{% if 'signal' in tones %} is-signal{% elif 'context' in tones %} is-context{% endif %}">
+                                <p>{{ msg.text or "-" }}</p>
+                                {% for tone in tones %}
+                                    {%- if tone == "signal" %}{{ ui.chip("orange", "warn", "Signal") }}
+                                    {%- elif tone == "context" %}{{ ui.chip("blue", "chat", "Context") }}
+                                    {%- else %}{{ ui.chip("grey", "cross", "Excluded") }}{% endif %}
+                                {% endfor %}
+                            </div>
+                        </li>
                     {% endfor %}
-                </div>
+                </ol>
             {% else %}
-                <p class="muted mb-0">No message content in this case payload.</p>
+                <p class="muted">This case has no messages.</p>
             {% endif %}
         </section>
-
-        <section class="section-shell workspace-section">
-            <div class="section-header">
-                <div>
-                    <p class="section-kicker">Trace</p>
-                    <h2>Stage Results</h2>
-                </div>
-            </div>
-            <div class="table-shell">
-                <table class="table align-middle mb-0">
-                    <thead>
-                    <tr>
-                        <th>Stage ID</th>
-                        <th>Outcome</th>
-                        <th>Score</th>
-                        <th>Reason</th>
-                    </tr>
-                    </thead>
+        <section class="card" aria-labelledby="stages-title">
+            <h2 id="stages-title">Stage results</h2>
+            {% if details.stage_results %}
+                <table class="list stages">
+                    <thead><tr><th scope="col">Stage</th><th scope="col">Outcome</th><th scope="col" class="num">Score</th><th scope="col" class="wide-only">Reason</th></tr></thead>
                     <tbody>
-                    {% if details.stage_results %}
-                        {% for row in details.stage_results %}
-                            <tr>
-                                <td>{{ row.stage_id or "-" }}</td>
-                                <td>{{ row.outcome or "-" }}</td>
-                                <td>{{ row.score or "-" }}</td>
-                                <td class="table-wrap">{{ row.reason or "-" }}</td>
-                            </tr>
-                        {% endfor %}
-                    {% else %}
-                        <tr><td colspan="4" class="table-empty">No stage trace available.</td></tr>
-                    {% endif %}
+                    {% for row in details.stage_results %}
+                        <tr>
+                            <th scope="row">{{ row.stage_id or "-" }}<span class="narrow-only sub">{{ row.reason }}</span></th>
+                            <td>{{ row.outcome|capitalize or "-" }}</td>
+                            <td class="num"><strong>{{ row.score or "-" }}</strong></td>
+                            <td class="wide-only wrap">{{ row.reason or "-" }}</td>
+                        </tr>
+                    {% endfor %}
                     </tbody>
                 </table>
-            </div>
+            {% else %}
+                <p class="muted">The mod sent no stage results for this case.</p>
+            {% endif %}
+        </section>
+        <div class="columns same-height">
+            <section class="card" aria-labelledby="capture-title">
+                <h2 id="capture-title">At capture</h2>
+                <dl class="rail">
+                    {{ fact("Outcome", details.observed.outcome_at_capture|capitalize) }}
+                    {{ fact("Score", details.observed.score_at_capture) }}
+                    {{ fact("Decided by", details.observed.decided_by_stage_id) }}
+                </dl>
+            </section>
+            <section class="card" aria-labelledby="context-title">
+                <h2 id="context-title">Context</h2>
+                <dl class="rail">
+                    {{ fact("Target label", details.context_stage.target_label|capitalize) }}
+                    {{ indices("Signal", details.context_stage.signal_message_indices) }}
+                    {{ indices("Context", details.context_stage.context_message_indices) }}
+                    {{ indices("Excluded", details.context_stage.excluded_message_indices) }}
+                    {{ fact("Signal tags", details.signal_tags|join(", "), long=true) }}
+                </dl>
+            </section>
+        </div>
+    </div>
+    <div class="stack">
+        <section class="card" aria-labelledby="details-title">
+            <h2 id="details-title">Details</h2>
+            <dl class="rail">
+                {{ fact("Created by", details.created_by, long=true) }}
+                {{ fact("Messages", details.messages|length|string) }}
+                {{ fact("Updated", details.updated_at|day_time ~ " UTC", long=true) }}
+                {{ fact("Source", details.source_file_name, long=true) }}
+                {{ fact("Case ID", details.case_id, long=true) }}
+            </dl>
+        </section>
+        <section class="card case-actions" aria-label="More actions">
+            {% if details.label|lower != "safe" %}{{ action("label", "mark-safe", "btn-soft", "Mark as safe") }}{% endif %}
+            {% if details.label|lower != "risk" %}{{ action("label", "mark-risk", "btn-soft", "Mark as risk") }}{% endif %}
+            {% call ui.ask_first("Delete case", "/admin/cases/" ~ details.id ~ "/delete" ~ list_state, csrf_token) %}
+                <p><strong>Delete this case from the list?</strong> It stays in the uploaded file and can come back with the next upload.</p>
+            {% endcall %}
         </section>
     </div>
-</section>
+</div>
 {% endblock %}
