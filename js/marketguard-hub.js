@@ -49,7 +49,11 @@
 
     // Percent below the 7-day average, negative for a price above it.
     function dealOf(price, average) {
-        return average > 0 ? (1 - price / average) * 100 : null;
+        if (!average) {
+            return null;
+        }
+        // Averages arrive rounded to whole coins, so half a coin of difference says nothing.
+        return Math.abs(price - average) <= 0.5 ? 0 : (1 - price / average) * 100;
     }
 
     function describeDeal(deal) {

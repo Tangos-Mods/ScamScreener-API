@@ -291,6 +291,10 @@ def test_price_list_shows_the_price_of_the_whole_stack() -> None:
         (5_400, 1_200, "350% above", ["above", 100]),
         (100_000_000, 1_000, "999%+ above", ["above", 100]),
         (99_999, 1_000_000_000, "99% below", ["below", 100]),
+        # The API rounds averages to whole coins: 2 can mean 1.5, and 4 can mean 4.4.
+        (1.5, 2, "same as usual", ["same", 0]),
+        (4.4, 4, "same as usual", ["same", 0]),
+        (1.4, 2, "30% below", ["below", 100]),
         (88_000_000, None, "No average yet", ["unknown", 0]),
         (0.3, 0, "No average yet", ["unknown", 0]),
     ],
