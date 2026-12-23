@@ -401,6 +401,15 @@ def test_scripts_reach_the_services_of_every_profile() -> None:
     assert set(compose_ops.ALL_PROFILES) == {"--profile", *profiles}
 
 
+def test_image_does_not_depend_on_the_umask_of_the_checkout() -> None:
+    """With umask 077, git writes files that only their owner can read, and the apps run as another user."""
+    steps = (_ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    copied = [step.split()[1] for step in steps if step.startswith("COPY ") and step.split()[1].isalpha()]
+
+    make_readable = steps.index(f"RUN chmod -R a+rX {' '.join(copied)}")
+    assert not any(step.startswith("COPY ") for step in steps[make_readable:])
+
+
 def test_containers_only_get_the_secrets_they_use() -> None:
     hub_secrets = {
         "TRAINING_HUB_SECRET_KEY",

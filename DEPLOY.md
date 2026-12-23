@@ -469,9 +469,13 @@ Keep two backup layers:
 The dump works while the stack is running:
 
 ```bash
-umask 077
-docker exec scamscreener-db sh -c 'exec mariadb-dump --user=root --password="$(cat /scamscreener-shared/runtime/mariadb/root-password)" --single-transaction --all-databases' | gzip > scamscreener-db-$(date +%Y%m%d).sql.gz
+(
+  umask 077
+  docker exec scamscreener-db sh -c 'exec mariadb-dump --user=root --password="$(cat /scamscreener-shared/runtime/mariadb/root-password)" --single-transaction --all-databases' | gzip > scamscreener-db-$(date +%Y%m%d).sql.gz
+)
 ```
+
+Keep the parentheses. They end the `umask` together with the dump; `git pull` would otherwise write a `Caddyfile` that Caddy cannot read.
 
 Do not copy the files of `scamscreener_db_data` while MariaDB is running. Such a copy cannot be restored reliably; run `docker compose down` first.
 
