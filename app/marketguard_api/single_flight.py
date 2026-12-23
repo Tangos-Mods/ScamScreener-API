@@ -19,6 +19,9 @@ class SingleFlight(Generic[T]):
     def __init__(self) -> None:
         self._tasks: dict[str, asyncio.Task[T]] = {}
 
+    def __len__(self) -> int:
+        return len(self._tasks)
+
     def is_running(self, key: str) -> bool:
         return key in self._tasks
 

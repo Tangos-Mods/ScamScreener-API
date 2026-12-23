@@ -48,6 +48,12 @@
     const defaultSortField = view === "bazaar" ? "spreadPercentage" : "title";
     const defaultSortDirection = view === "bazaar" ? "desc" : "asc";
 
+    // Reused because creating a collator is what makes localeCompare() slow for thousands of items.
+    const collator = new Intl.Collator(undefined, { sensitivity: "base" });
+    const requestTimeoutMs = 30000;
+    const nameBatchSize = 24;
+    const nameRetryDelayMs = 30000;
+
     let allItems = [];
     let items = [];
     let loadedCount = 0;
@@ -55,13 +61,12 @@
     let batchSize = 4;
     let isInitialLoad = true;
     let observer = null;
-    let refreshTimer = null;
-    let countdownTimer = null;
     let fetchPromise = null;
     let nextRefreshAt = Date.now() + refreshIntervalMs;
     const resolvedPlayerNames = new Map();
     const unresolvedPlayerNames = new Set();
     const pendingPlayerNames = new Set();
+    const playerNameRetryAt = new Map();
 
     function escapeHtml(value) {
         return String(value ?? "")
@@ -175,7 +180,7 @@
         if (typeof value !== "number" || !Number.isFinite(value)) {
             return "n/a";
         }
-        return formatCompactNumber(Math.round(value), 0);
+        return formatCompactNumber(Math.round(value), 1);
     }
 
     function formatPercent(value) {
@@ -249,8 +254,8 @@
                 auctioneerUuid: entry.auctioneerUuid || "n/a",
             }))
             .sort((left, right) => {
-                const titleCompare = left.title.localeCompare(right.title, undefined, { sensitivity: "base" });
-                return titleCompare !== 0 ? titleCompare : left.key.localeCompare(right.key, undefined, { sensitivity: "base" });
+                const titleCompare = collator.compare(left.title, right.title);
+                return titleCompare !== 0 ? titleCompare : collator.compare(left.key, right.key);
             });
     }
 
@@ -271,7 +276,7 @@
                 if (spreadDiff !== 0) {
                     return spreadDiff;
                 }
-                return left.key.localeCompare(right.key, undefined, { sensitivity: "base" });
+                return collator.compare(left.key, right.key);
             });
     }
 
@@ -289,11 +294,11 @@
         if (!option || option.type === "text") {
             const leftValue = String(left?.[option?.value || "title"] || "");
             const rightValue = String(right?.[option?.value || "title"] || "");
-            const primary = leftValue.localeCompare(rightValue, undefined, { sensitivity: "base" });
+            const primary = collator.compare(leftValue, rightValue);
             if (primary !== 0) {
                 return primary * multiplier;
             }
-            return left.key.localeCompare(right.key, undefined, { sensitivity: "base" }) * multiplier;
+            return collator.compare(left.key, right.key) * multiplier;
         }
 
         const leftValue = Number(left?.[option.value]);
@@ -301,7 +306,7 @@
         const leftMissing = !Number.isFinite(leftValue);
         const rightMissing = !Number.isFinite(rightValue);
         if (leftMissing && rightMissing) {
-            return left.key.localeCompare(right.key, undefined, { sensitivity: "base" }) * multiplier;
+            return collator.compare(left.key, right.key) * multiplier;
         }
         if (leftMissing) {
             return 1;
@@ -313,7 +318,7 @@
         if (numericDiff !== 0) {
             return numericDiff * multiplier;
         }
-        return left.key.localeCompare(right.key, undefined, { sensitivity: "base" }) * multiplier;
+        return collator.compare(left.key, right.key) * multiplier;
     }
 
     function applyFiltersAndSort(options) {
@@ -336,6 +341,10 @@
 
         updateProductCount();
         recomputeRenderCounts();
+        if (isInitialLoad && allItems.length === 0) {
+            // Nothing has arrived yet, so there is nothing to say about matches either.
+            return;
+        }
         if (resetLoadedCount || loadedCount === 0) {
             loadedCount = Math.min(initialCount, items.length);
         } else {
@@ -441,10 +450,23 @@
         }
 
         emptyState.classList.add("d-none");
-        const visibleItems = items.slice(0, loadedCount);
+        grid.innerHTML = renderCards(0, loadedCount);
+        afterRender();
+    }
+
+    function renderCards(from, to) {
         const renderer = view === "bazaar" ? bazaarCard : lowestBinCard;
-        grid.innerHTML = visibleItems.map(renderer).join("");
+        return items.slice(from, to).map(renderer).join("");
+    }
+
+    function afterRender() {
         sentinel.classList.toggle("d-none", loadedCount >= items.length);
+        if (observer) {
+            // The observer only reports changes. In a low window the sentinel can stay within
+            // its margin after a batch; observing it anew makes the next batch load as well.
+            observer.unobserve(sentinel);
+            observer.observe(sentinel);
+        }
         if (view === "lowestbin") {
             void resolveVisiblePlayerNames();
         }
@@ -455,8 +477,10 @@
             sentinel.classList.add("d-none");
             return;
         }
+        const from = loadedCount;
         loadedCount = Math.min(items.length, loadedCount + batchSize);
-        render();
+        grid.insertAdjacentHTML("beforeend", renderCards(from, loadedCount));
+        afterRender();
     }
 
     function installObserver() {
@@ -479,16 +503,22 @@
     }
 
     async function resolveVisiblePlayerNames() {
-        const targets = Array.from(grid.querySelectorAll("[data-auctioneer-uuid]"));
+        const now = Date.now();
         const uuids = [];
-        for (const target of targets) {
+        for (const target of grid.querySelectorAll("[data-auctioneer-uuid]")) {
             const rawUuid = String(target.getAttribute("data-auctioneer-uuid") || "").trim().toLowerCase();
-            if (!rawUuid || resolvedPlayerNames.has(rawUuid) || unresolvedPlayerNames.has(rawUuid) || pendingPlayerNames.has(rawUuid)) {
+            if (
+                !rawUuid
+                || resolvedPlayerNames.has(rawUuid)
+                || unresolvedPlayerNames.has(rawUuid)
+                || pendingPlayerNames.has(rawUuid)
+                || (playerNameRetryAt.get(rawUuid) || 0) > now
+            ) {
                 continue;
             }
             pendingPlayerNames.add(rawUuid);
             uuids.push(rawUuid);
-            if (uuids.length >= 24) {
+            if (uuids.length >= nameBatchSize) {
                 break;
             }
         }
@@ -498,6 +528,8 @@
             return;
         }
 
+        let answered = false;
+        let retryDelayMs = nameRetryDelayMs;
         try {
             const response = await fetch(`${basePath}/api/player-names`, {
                 method: "POST",
@@ -506,38 +538,49 @@
                     "Content-Type": "application/json",
                 },
                 cache: "no-store",
+                signal: AbortSignal.timeout(requestTimeoutMs),
                 body: JSON.stringify({ uuids }),
             });
-            if (!response.ok) {
-                return;
-            }
-            const payload = await response.json();
-            const names = payload && typeof payload === "object" ? payload.playerNames : null;
-            if (!names || typeof names !== "object") {
-                return;
-            }
-            const resolvedThisRound = new Set();
-            for (const [rawUuid, rawName] of Object.entries(names)) {
-                const normalizedUuid = String(rawUuid || "").trim().toLowerCase();
-                const normalizedName = String(rawName || "").trim();
-                if (normalizedUuid && normalizedName) {
-                    resolvedPlayerNames.set(normalizedUuid, normalizedName);
-                    unresolvedPlayerNames.delete(normalizedUuid);
-                    resolvedThisRound.add(normalizedUuid);
+            if (response.ok) {
+                const payload = await response.json();
+                if (payload && typeof payload.playerNames === "object" && payload.playerNames) {
+                    rememberPlayerNames(uuids, payload);
+                    answered = true;
                 }
-            }
-            for (const playerUuid of uuids) {
-                if (!resolvedThisRound.has(playerUuid)) {
-                    unresolvedPlayerNames.add(playerUuid);
-                }
+            } else {
+                retryDelayMs = Math.max(retryDelayMs, (Number(response.headers.get("retry-after")) || 0) * 1000);
             }
         } catch (_error) {
             // Keep UUID fallback rendering if the name lookup is unavailable.
         } finally {
             for (const playerUuid of uuids) {
                 pendingPlayerNames.delete(playerUuid);
+                if (!resolvedPlayerNames.has(playerUuid) && !unresolvedPlayerNames.has(playerUuid)) {
+                    playerNameRetryAt.set(playerUuid, Date.now() + retryDelayMs);
+                }
             }
             syncResolvedPlayerNames();
+        }
+        if (answered && uuids.length === nameBatchSize) {
+            // A full batch means that more visible cards may still wait for their name.
+            void resolveVisiblePlayerNames();
+        }
+    }
+
+    function rememberPlayerNames(uuids, payload) {
+        for (const [rawUuid, rawName] of Object.entries(payload.playerNames)) {
+            const normalizedUuid = String(rawUuid || "").trim().toLowerCase();
+            const normalizedName = String(rawName || "").trim();
+            if (normalizedUuid && normalizedName) {
+                resolvedPlayerNames.set(normalizedUuid, normalizedName);
+            }
+        }
+        // Players whose lookup failed for now are asked for again later, those without a profile are not.
+        const temporarilyUnavailable = new Set(Array.isArray(payload.unavailable) ? payload.unavailable : []);
+        for (const playerUuid of uuids) {
+            if (!resolvedPlayerNames.has(playerUuid) && !temporarilyUnavailable.has(playerUuid)) {
+                unresolvedPlayerNames.add(playerUuid);
+            }
         }
     }
 
@@ -548,8 +591,10 @@
             if (!rawUuid) {
                 continue;
             }
-            const playerName = resolvedPlayerNames.get(rawUuid);
-            target.textContent = playerName || rawUuid;
+            const label = resolvedPlayerNames.get(rawUuid) || rawUuid;
+            if (target.textContent.trim() !== label) {
+                target.textContent = label;
+            }
         }
     }
 
@@ -574,6 +619,8 @@
                 Accept: "application/json",
             },
             cache: "no-store",
+            // Without a limit, one request that never gets an answer blocks all later refreshes.
+            signal: AbortSignal.timeout(requestTimeoutMs),
         })
             .then(async (response) => {
                 const stale = String(response.headers.get("x-data-stale") || "").toLowerCase() === "true";
@@ -592,7 +639,7 @@
                     if (response.status === 429 && retryAfter) {
                         message = `Please wait about ${retryAfter} seconds before trying again.`;
                     }
-                    throw new Error(message);
+                    throw Object.assign(new Error(message), { userMessage: message });
                 }
 
                 const payload = await response.json();
@@ -607,13 +654,16 @@
                 return true;
             })
             .catch((error) => {
-                if (items.length > 0) {
-                    setAlert(error instanceof Error ? error.message : "Market data could not be refreshed.", "warning");
+                // Only errors created above carry a text for visitors; the browser's own ones are technical.
+                const message = error && error.userMessage;
+                resetRefreshCountdown();
+                if (allItems.length > 0) {
+                    setAlert(message || "Market data could not be refreshed.", "warning");
                     setDataState("live", true);
                 } else {
                     grid.innerHTML = "";
                     emptyState.classList.add("d-none");
-                    setAlert(error instanceof Error ? error.message : "Market data could not be loaded.", "secondary");
+                    setAlert(message || "Market data could not be loaded.", "secondary");
                     lastUpdated.textContent = "Unavailable";
                     allItems = [];
                     items = [];
@@ -640,7 +690,7 @@
     }
 
     refreshButton.addEventListener("click", function () {
-        void fetchMarketData({ background: items.length > 0 });
+        void fetchMarketData({ background: allItems.length > 0 });
     });
     searchField?.addEventListener("change", function () {
         applyFiltersAndSort({ resetLoadedCount: true });
@@ -662,20 +712,14 @@
     showSkeletons();
     renderRefreshCountdown();
     void fetchMarketData({ background: false });
-    refreshTimer = window.setInterval(function () {
-        void fetchMarketData({ background: true });
-    }, refreshIntervalMs);
-    countdownTimer = window.setInterval(renderRefreshCountdown, 1000);
 
-    window.addEventListener("beforeunload", function () {
-        if (refreshTimer) {
-            window.clearInterval(refreshTimer);
+    function tick() {
+        renderRefreshCountdown();
+        // A hidden tab waits: half a megabyte a minute for data that nobody looks at.
+        if (!document.hidden && Date.now() >= nextRefreshAt) {
+            void fetchMarketData({ background: true });
         }
-        if (countdownTimer) {
-            window.clearInterval(countdownTimer);
-        }
-        if (observer) {
-            observer.disconnect();
-        }
-    });
+    }
+    window.setInterval(tick, 1000);
+    document.addEventListener("visibilitychange", tick);
 }());
