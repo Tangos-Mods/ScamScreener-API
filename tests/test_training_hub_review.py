@@ -51,6 +51,11 @@ def _review(hub: Hub, case_id: str, *, status: str, label: str | None = None) ->
     _update_training_case_status(hub.settings.database_path, case_db_id, status=status)
 
 
+def _approve_submitted_cases(hub: Hub) -> None:
+    for row in hub.rows("SELECT case_id FROM training_cases WHERE status = 'submitted'"):
+        _review(hub, row["case_id"], status="approved")
+
+
 def _bundle(hub: Hub, owner: int) -> list[dict]:
     result = _run_training_pipeline(hub.settings, owner)
     assert result["status"] == "prepared", result
@@ -123,6 +128,7 @@ def test_a_rejected_case_does_not_return_with_another_verdict(hub: Hub) -> None:
     _review(hub, "case-1", status="rejected")
 
     _upload(hub, case_payload("case-1", label="safe"), case_payload("case-2"))
+    _approve_submitted_cases(hub)
 
     assert _case(hub, "case-1")["status"] == "rejected"
     assert _bundled_cases(hub, owner) == ["case-2"]
@@ -315,6 +321,7 @@ def test_deleted_content_that_an_older_version_brought_back_is_removed(hub: Hub,
     assert _upload(hub, case_payload("in-case", "deleted text"), user_id=alice)["skipped_rejected_cases"] == 1
 
     if trigger == "training-run":
+        _review(hub, "kept", status="approved")
         assert _bundled_cases(hub, alice) == ["kept"]
     else:
         assert _run_retention_cleanup(hub.settings)["restored_case_content"] == 2
@@ -343,6 +350,7 @@ def test_a_case_an_admin_deleted_stays_deleted(hub: Hub) -> None:
     alice = hub.add_user("alice")
     first = _upload(hub, case_payload("case-1", "private chat"), user_id=alice)
     second = _upload(hub, case_payload("case-1", "private chat"), case_payload("case-2"), user_id=alice)
+    _approve_submitted_cases(hub)
     _delete_training_case(hub.settings.database_path, int(_case(hub, "case-1")["id"]))
 
     assert _bundled_cases(hub, owner) == ["case-2"]
@@ -356,6 +364,7 @@ def test_deleted_rejected_content_is_not_part_of_new_bundles(hub: Hub) -> None:
     _upload(hub, case_payload("case-1", "private chat"), case_payload("case-2"))
     _review(hub, "case-1", status="rejected")
     _delete_rejected_training_case_content(hub.settings.database_path)
+    _approve_submitted_cases(hub)
 
     assert _bundled_cases(hub, owner) == ["case-2"]
 
@@ -372,24 +381,37 @@ def test_a_deleted_case_returns_with_the_next_changed_file(hub: Hub) -> None:
     assert _case(hub, "case-1")["status"] == "submitted"
 
 
-def test_rejected_cases_are_not_part_of_new_bundles(hub: Hub) -> None:
+def test_only_approved_cases_are_part_of_new_bundles(hub: Hub) -> None:
     owner = hub.add_user("owner", admin=True)
-    _upload(hub, case_payload("case-1"), case_payload("case-2"), case_payload("case-3"))
-    _review(hub, "case-1", status="rejected")
-    _review(hub, "case-2", status="approved")
+    _upload(hub, case_payload("rejected"), case_payload("approved"), case_payload("not-reviewed"))
+    _review(hub, "rejected", status="rejected")
+    _review(hub, "approved", status="approved")
 
-    # Cases that nobody has reviewed yet are included.
-    assert _bundled_cases(hub, owner) == ["case-2", "case-3"]
+    assert _bundled_cases(hub, owner) == ["approved"]
 
 
-def test_a_bundle_without_any_case_is_not_built(hub: Hub) -> None:
+def test_an_approved_case_with_a_changed_chat_waits_for_a_new_review(hub: Hub) -> None:
+    owner = hub.add_user("owner", admin=True)
+    _upload(hub, case_payload("case-1", "first version"), case_payload("case-2"))
+    _approve_submitted_cases(hub)
+    _upload(hub, case_payload("case-1", "second version"), case_payload("case-2"))
+
+    assert _bundled_cases(hub, owner) == ["case-2"]
+    _approve_submitted_cases(hub)
+    assert _bundled_cases(hub, owner) == ["case-1", "case-2"]
+
+
+@pytest.mark.parametrize("status", ["submitted", "rejected"])
+def test_a_bundle_without_any_approved_case_is_not_built(hub: Hub, status: str) -> None:
     owner = hub.add_user("owner", admin=True)
     _upload(hub, case_payload("case-1"))
-    _review(hub, "case-1", status="rejected")
+    if status == "rejected":
+        _review(hub, "case-1", status="rejected")
 
     result = _run_training_pipeline(hub.settings, owner)
 
     assert (result["status"], result["run_id"]) == ("failed", None)
+    assert "approved" in result["message"]
     assert list(hub.settings.bundles_dir.iterdir()) == []
 
 
@@ -398,6 +420,7 @@ def test_every_case_is_in_a_bundle_once_in_its_current_version(hub: Hub) -> None
     _upload(hub, case_payload("case-1", "first version"), case_payload("case-2"))
     _upload(hub, case_payload("case-1", "second version"), case_payload("case-2"), case_payload("case-3"))
     _upload(hub, case_payload("case-1", "version of somebody else"), client_id="client-2")
+    _approve_submitted_cases(hub)
 
     cases = _bundle(hub, owner)
 
@@ -410,6 +433,7 @@ def test_cases_of_expired_uploads_are_not_part_of_new_bundles(hub: Hub) -> None:
     expired = _upload(hub, case_payload("case-1"))
     _upload(hub, case_payload("case-2"), client_id="client-2")
     hub.execute("UPDATE uploads SET created_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", (expired["upload_id"],))
+    _approve_submitted_cases(hub)
     _run_retention_cleanup(hub.settings)
 
     assert _bundled_cases(hub, owner) == ["case-2"]
@@ -457,6 +481,7 @@ def test_a_label_corrected_and_put_back_changes_nothing_in_the_bundle(hub: Hub) 
     _upload(hub, case)
     for label in ("safe", "risk"):
         _update_training_case_label(hub.settings.database_path, int(_case(hub, "case-1")["id"]), label=label)
+    _review(hub, "case-1", status="approved")
 
     assert _bundle(hub, owner) == [case]
 
@@ -465,7 +490,7 @@ def test_a_label_corrected_and_put_back_changes_nothing_in_the_bundle(hub: Hub) 
 def test_a_label_can_be_corrected_on_incomplete_cases(hub: Hub, change: dict) -> None:
     owner = hub.add_user("owner", admin=True)
     _upload(hub, {**case_payload("case-1", label="risk"), **change})
-    _update_training_case_label(hub.settings.database_path, int(_case(hub, "case-1")["id"]), label="safe")
+    _review(hub, "case-1", status="approved", label="safe")
 
     assert [case["caseData"]["label"] for case in _bundle(hub, owner)] == ["safe"]
 

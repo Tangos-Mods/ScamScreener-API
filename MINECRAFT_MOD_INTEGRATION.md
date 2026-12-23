@@ -494,7 +494,7 @@ These rules affect how the mod should serialize and resend files.
 
 Training bundles are built from the stored cases, not from the uploaded files:
 
-- Every `caseId` occurs once, in its current version. Rejected and deleted cases are left out. Cases that nobody has reviewed yet are included.
+- Every `caseId` occurs once, in its current version. Only cases that an admin has approved are included. A case whose chat changed is left out until it has been approved again.
 - When an admin corrected the label, `caseData.label` and `supervision.contextStage.targetLabel` have the corrected label. `supervision.fixedStageCalibrations` is empty for these cases, because the hints followed from the old label.
 - All other cases are written exactly as they are stored.
 - A case that an admin deleted comes back as a new case with the next changed file that still contains it. Cases removed with "Delete Rejected" do not come back.

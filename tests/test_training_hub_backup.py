@@ -55,7 +55,8 @@ def _fill(hub: Hub) -> int:
     _upload(hub, case_payload("case-1"), user_id=alice)
     _upload(hub, case_payload("case-2"), case_payload("case-3", "join my discord ü \u2028"), user_id=alice)
     _upload(hub, case_payload("case-4", "only discord"), client_id="client-1")
-    _run_training_pipeline(hub.settings, owner)
+    hub.execute("UPDATE training_cases SET status = 'approved'")
+    assert _run_training_pipeline(hub.settings, owner)["status"] == "prepared"
     return owner
 
 

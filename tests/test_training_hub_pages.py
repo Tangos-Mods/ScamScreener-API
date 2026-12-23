@@ -870,12 +870,17 @@ def test_retention_only_goes_back_to_pages_that_offer_it(admin: TestClient) -> N
     assert response.headers["location"].startswith("/admin?notice=")
 
 
-def test_a_new_bundle_shows_up_in_the_list_of_runs(admin: TestClient) -> None:
+def test_a_new_bundle_shows_up_in_the_list_of_runs(settings: TrainingHubSettings, admin: TestClient) -> None:
     failed = admin.get(_post(admin, "/admin/train").headers["location"]).text
     assert "No accepted uploads available for training." in failed
     assert "No bundles yet" in failed
 
     _upload(admin, _case("case-a", "hello"))
+    failed = admin.get(_post(admin, "/admin/train").headers["location"]).text
+    assert "No approved cases available for training." in failed
+    assert "No bundles yet" in failed
+
+    _set_case_status(settings, "case-a", "approved")
     built = admin.get(_post(admin, "/admin/train").headers["location"]).text
     assert "Training bundle built successfully." in built
     assert 'href="/admin/runs/1/bundle"' in built
