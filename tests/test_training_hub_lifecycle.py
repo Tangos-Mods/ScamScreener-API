@@ -128,6 +128,7 @@ def test_retention_removes_finished_login_states_and_export_requests(hub: Hub) -
 def test_retention_removes_training_bundles_and_interrupted_backup_folders(hub: Hub) -> None:
     owner = hub.add_user("owner", admin=True)
     _upload(hub, case_payload("case-1"), client_id="client-1")
+    hub.execute("UPDATE training_cases SET status = 'approved'")
     assert _run_training_pipeline(hub.settings, owner)["status"] != "failed"
     assert len(_names(hub.settings.bundles_dir)) == 1
     hub.execute("UPDATE training_runs SET created_at = ?", (LONG_AGO,))
@@ -209,6 +210,7 @@ def test_account_with_every_kind_of_reference_can_be_deleted(hub: Hub) -> None:
     stored_path = _stored_path(hub, upload["upload_id"])
     _upload(hub, case_payload("linked"), client_id="client-1")
     hub.execute("UPDATE client_identities SET linked_user_id = ?", (leaving,))
+    hub.execute("UPDATE training_cases SET status = 'approved'")
     assert _run_training_pipeline(hub.settings, leaving)["status"] != "failed"
     hub.execute(
         "INSERT INTO data_export_requests (created_at, user_id, requested_email, status) VALUES (?, ?, 'l@example.com', 'sent')",
@@ -453,6 +455,7 @@ def test_retention_route_reports_a_failed_step(hub: Hub, monkeypatch: pytest.Mon
 def test_training_bundles_built_in_the_same_second_are_separate_files(hub: Hub) -> None:
     owner = hub.add_user("owner", admin=True)
     _upload(hub, case_payload("case-1"), client_id="client-1")
+    hub.execute("UPDATE training_cases SET status = 'approved'")
 
     for _ in range(3):
         assert _run_training_pipeline(hub.settings, owner)["status"] == "prepared"
@@ -467,6 +470,7 @@ def test_a_failed_training_run_leaves_no_bundle_behind(hub: Hub) -> None:
     # An upload from before the case index whose file is gone.
     _stored_path(hub, upload_id).unlink()
     hub.execute("DELETE FROM upload_cases")
+    hub.execute("UPDATE training_cases SET status = 'approved'")
 
     assert _run_training_pipeline(hub.settings, owner)["status"] == "failed"
     assert _names(hub.settings.bundles_dir) == []

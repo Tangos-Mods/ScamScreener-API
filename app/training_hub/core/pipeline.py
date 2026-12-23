@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 def _run_training_pipeline(settings: TrainingHubSettings, started_by_user_id: int) -> dict[str, Any]:
-    """Write one file with the current version of every case that may be used for training."""
+    """Write one file with the current version of every approved case."""
     included_uploads: set[int] = set()
     included_cases = 0
 
@@ -49,7 +49,7 @@ def _run_training_pipeline(settings: TrainingHubSettings, started_by_user_id: in
     if included_cases == 0:
         return {
             "status": "failed",
-            "message": "No cases available for training. Rejected and deleted cases are not used.",
+            "message": "No approved cases available for training. Approve cases on their pages first.",
             "run_id": None,
             "output_log": "",
         }
@@ -104,8 +104,8 @@ def _run_training_pipeline(settings: TrainingHubSettings, started_by_user_id: in
     }
 
 
-# Rejected cases stay out. Cases that nobody has reviewed yet are used.
-_USED_FOR_TRAINING = "tc.status <> 'rejected' AND tc.content_deleted_at IS NULL"
+# Only what an admin has approved. Rejected cases and those that nobody has reviewed yet stay out.
+_USED_FOR_TRAINING = "tc.status = 'approved' AND tc.content_deleted_at IS NULL"
 
 
 def _training_cases_for_bundle(connection) -> Iterator[tuple[int | None, str]]:
