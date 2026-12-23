@@ -9,7 +9,6 @@ from pathlib import Path
 import compose_ops
 
 _BASE_HEALTHCHECKED_SERVICES = ("scamscreener-db", "scamscreener-hub", "scamscreener-api", "marketguard-hub")
-_RUNNING_ONLY_SERVICES = ("caddy",)
 _FORCE_RECREATE_SERVICES = ("caddy",)
 
 
@@ -141,8 +140,8 @@ def run_update(context: compose_ops.ComposeContext, args: argparse.Namespace) ->
                 context,
                 ["up", "-d", "--force-recreate", *_FORCE_RECREATE_SERVICES],
             )
-        for service_name in _RUNNING_ONLY_SERVICES:
-            compose_ops.ensure_service_running(context, service_name)
+        for service_name in _FORCE_RECREATE_SERVICES:
+            compose_ops.wait_for_service_health(context, service_name, args.health_timeout)
         if not compose_ops.marketguard_redis_enabled(context):
             compose_ops.run_compose(
                 context,

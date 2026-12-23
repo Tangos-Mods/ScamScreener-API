@@ -169,13 +169,6 @@ def wait_for_service_health(
     raise RuntimeError(f"Timed out waiting for compose service {service_name} to become healthy.")
 
 
-def ensure_service_running(context: ComposeContext, service_name: str) -> None:
-    container_id = service_container_id(context, service_name)
-    running_state = inspect_container(container_id, "{{.State.Running}}", cwd=context.repo_root)
-    if running_state != "true":
-        raise RuntimeError(f"Compose service {service_name} is not running.")
-
-
 def show_compose_logs(context: ComposeContext, *, tail_lines: int) -> None:
     try:
         run_compose(context, ["logs", f"--tail={tail_lines}"])

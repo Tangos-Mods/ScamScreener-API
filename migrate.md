@@ -332,7 +332,7 @@ Expected:
 - `scamscreener-hub` healthy
 - `scamscreener-api` healthy
 - `marketguard-hub` healthy
-- `caddy` running
+- `caddy` healthy
 
 ## 11) Perform The First External Sign-In
 

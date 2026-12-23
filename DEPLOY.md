@@ -337,7 +337,7 @@ This performs:
 - `docker compose build --pull`
 - `docker compose up -d --remove-orphans`
 - health waiting for the DB, hub, API, and market services
-- a final recreate of `caddy`
+- a final recreate of `caddy`, which has to become healthy as well
 - removal of the Redis container if Redis has been switched off
 - persistence of an OAuth deployment marker in the shared app-data volume
 - final `docker compose ps`
@@ -380,7 +380,7 @@ Expected:
 - `scamscreener-hub` is `healthy`
 - `scamscreener-api` is `healthy`
 - `marketguard-hub` is `healthy`
-- `caddy` is `running`
+- `caddy` is `healthy`
 
 ## 12) Verify The Public Surface
 

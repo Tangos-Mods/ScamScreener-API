@@ -42,11 +42,6 @@ def test_update_runs_preflight_build_up_and_health_checks(tmp_path: Path, monkey
     )
     monkeypatch.setattr(
         compose_ops,
-        "ensure_service_running",
-        lambda _context, service_name: calls.append(("running", service_name)),
-    )
-    monkeypatch.setattr(
-        compose_ops,
         "write_deployment_auth_marker",
         lambda _context, mode="external": calls.append(("marker", mode)),
     )
@@ -65,8 +60,9 @@ def test_update_runs_preflight_build_up_and_health_checks(tmp_path: Path, monkey
     assert ("wait", ("scamscreener-hub", 120)) in calls
     assert ("wait", ("scamscreener-api", 120)) in calls
     assert ("wait", ("marketguard-hub", 120)) in calls
-    assert ("compose", ["up", "-d", "--force-recreate", "caddy"]) in calls
-    assert ("running", "caddy") in calls
+    # A Caddy that cannot read its configuration restarts for ever and still counts as running in between.
+    recreate = calls.index(("compose", ["up", "-d", "--force-recreate", "caddy"]))
+    assert ("wait", ("caddy", 120)) in calls[recreate:]
     assert ("marker", "external") in calls
     assert ("compose", ["ps"]) in calls
 
@@ -104,11 +100,6 @@ def test_update_waits_for_optional_redis_when_enabled(tmp_path: Path, monkeypatc
         compose_ops,
         "wait_for_service_health",
         lambda _context, service_name, timeout_seconds, **_kwargs: waits.append(service_name),
-    )
-    monkeypatch.setattr(
-        compose_ops,
-        "ensure_service_running",
-        lambda _context, service_name: None,
     )
     monkeypatch.setattr(
         compose_ops,
@@ -335,11 +326,6 @@ def test_update_allows_runtime_probe_mismatch_when_external_marker_exists(
         compose_ops,
         "wait_for_service_health",
         lambda _context, service_name, timeout_seconds, **_kwargs: None,
-    )
-    monkeypatch.setattr(
-        compose_ops,
-        "ensure_service_running",
-        lambda _context, service_name: None,
     )
     monkeypatch.setattr(
         compose_ops,
