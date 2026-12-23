@@ -168,6 +168,7 @@ def test_upload_page_recognises_a_file_sent_twice(member: TestClient) -> None:
         (b"no json", 400, "Invalid JSON on line 1"),
         (b"x" * (1024 * 1024 + 1), 413, "File exceeds limit (1048576 bytes)."),
     ],
+    ids=["empty", "broken", "too-big"],
 )
 def test_upload_page_explains_why_a_file_was_refused(
     member: TestClient, payload: bytes, status_code: int, message: str

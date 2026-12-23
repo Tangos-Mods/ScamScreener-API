@@ -908,8 +908,11 @@
     .drop input[type="file"] {
         position: static;
         width: auto;
+        min-width: 0;
+        max-width: 100%;
         height: auto;
         clip-path: none;
+        font: inherit;
     }
 
     .drop .drop-pick,
