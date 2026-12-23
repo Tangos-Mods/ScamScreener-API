@@ -790,7 +790,12 @@ a:hover {
     .btn,
     .icon-btn,
     .chip,
-    .card {
+    .card,
+    .search {
         border: 1px solid;
+    }
+
+    .bar-link[aria-current] {
+        text-decoration: underline;
     }
 }

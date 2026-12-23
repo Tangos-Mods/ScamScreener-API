@@ -115,7 +115,8 @@ def create_marketguard_hub_app(
                 "page_description": (
                     "What Bazaar items cost right now, and how far buy and sell prices are apart."
                     if active_view == "bazaar"
-                    else "The cheapest Buy It Now offers on Hypixel SkyBlock, compared with their usual price."
+                    else "The cheapest Buy It Now offers on Hypixel SkyBlock, compared with their 7-day average. "
+                    "One overpriced offer can distort it, so check past sales before you buy."
                 ),
                 "api_url": "/api/v1/bazaar" if active_view == "bazaar" else "/api/v2/lowestbin",
             },

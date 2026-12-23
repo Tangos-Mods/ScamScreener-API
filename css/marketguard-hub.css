@@ -130,6 +130,11 @@
     table-layout: fixed;
 }
 
+/* Keeps the landscape below the window until the first prices are there. */
+.market .list[aria-busy="true"] {
+    margin-bottom: 100vh;
+}
+
 .market .list thead th {
     padding-block: 6px;
 }

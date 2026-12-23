@@ -49,8 +49,10 @@ def test_marketguard_hub_root_renders_lowestbin_page() -> None:
     assert 'id="market-more-button"' in response.text
     assert "The price list needs JavaScript." in response.text
     assert "bootstrap" not in response.text
-    assert "Content-Security-Policy" in response.headers
-    assert "connect-src 'self'" in response.headers["content-security-policy"]
+    assert response.headers["content-security-policy"] == (
+        "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; "
+        "connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:"
+    )
     assert response.headers["cache-control"] == "no-store, max-age=0"
 
 
@@ -63,7 +65,9 @@ def test_marketguard_hub_bazaar_renders_bazaar_page() -> None:
     assert response.status_code == 200
     assert 'data-view="bazaar"' in response.text
     assert 'data-api-url="/api/v1/bazaar"' in response.text
-    assert 'aria-current="page"' in response.text
+    assert re.findall(r'href="([^"]+)" aria-current="page"', response.text) == ["/market/bazaar"]
+    columns = re.findall(r'<td.*?data-cell="(\w+)"', response.text, re.DOTALL)
+    assert columns == ["buy", "sell", "spread", "buyVolume", "sellVolume"]
 
 
 def test_marketguard_hub_prefixed_routes_render_without_caddy_strip_prefix() -> None:
@@ -102,6 +106,8 @@ def test_marketguard_hub_serves_assets_and_internal_health() -> None:
     assert "applyFiltersAndSort" in js_response.text
     assert "spreadPercentage" in js_response.text
     assert "/api/player-names" in js_response.text
+    # Names of items and players are written by strangers.
+    assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write", js_response.text)
     assert health_response.status_code == 200
     assert health_response.json()["service"] == "marketguard-hub"
 
@@ -185,7 +191,8 @@ def test_marketguard_hub_limits_name_lookups_per_client() -> None:
         (
             "/market/",
             "Lowest BIN",
-            "The cheapest Buy It Now offers on Hypixel SkyBlock, compared with their usual price.",
+            "The cheapest Buy It Now offers on Hypixel SkyBlock, compared with their 7-day average. "
+            "One overpriced offer can distort it, so check past sales before you buy.",
             '<option value="deal:desc">Best deal</option>',
         ),
         (
@@ -338,6 +345,8 @@ def test_price_list_searches_names_and_ids_at_once() -> None:
         "BAT_WAND": _offer(item_name="Spirit Sceptre"),
         "SPIRIT_BOW": _offer(item_name="Spirit Bow"),
         "TRICKY_ITEM": _offer(item_name="<b>Tricky</b> (.*)"),
+        "ULTIMATE_WISE;5": _offer(item_name="Enchanted Book"),
+        "NECRON_HELMET": _offer(item_name="Heroic Necron's Helmet"),
     }
 
     def _find(query: str) -> list[str]:
@@ -347,7 +356,11 @@ def test_price_list_searches_names_and_ids_at_once() -> None:
     assert _find("  bat_w ") == ["BAT_WAND"]
     assert _find("(.*)") == ["TRICKY_ITEM"]
     assert _find("zzz") == []
-    assert len(_find("")) == 3
+    assert len(_find("")) == 5
+    # All books have the same name, only the id says which one it is.
+    assert _find("ultimate wise 5") == ["ULTIMATE_WISE;5"]
+    assert _find("necron helmet heroic") == ["NECRON_HELMET"]
+    assert _find("necron\u2019s") == ["NECRON_HELMET"]
 
 
 @needs_node
@@ -363,12 +376,7 @@ def test_price_list_knows_which_items_need_their_id_to_be_told_apart() -> None:
 
 @needs_node
 def test_price_list_uses_the_spread_of_the_api() -> None:
-    products = {
-        "SUPERIOR_FRAGMENT": _bazaar_product(),
-        "NOBODY_SELLS_THIS": _bazaar_product(buy=40.0, sell=0.0, spread=40.0, spreadPercentage=0.0),
-    }
-
-    fragment, unsold = _in_node(f"buildItems({json.dumps(products)}).map(bazaarTexts)")
+    fragment = _in_node(f"bazaarTexts(buildItems({json.dumps({'SUPERIOR_FRAGMENT': _bazaar_product()})})[0])")
 
     assert fragment == {
         "title": "Superior Dragon Fragment",
@@ -380,12 +388,33 @@ def test_price_list_uses_the_spread_of_the_api() -> None:
         "buyVolume": "903k",
         "sellVolume": "761k",
     }
-    assert (unsold["sell"], unsold["spreadPercentage"]) == ("0", "0%")
     assert _in_node("[-0, -0.04, 4997.519].map(p => bazaarTexts({ spreadPercentage: p }).spreadPercentage)") == [
         "0%",
         "0%",
         "4,998%",
     ]
+
+
+@needs_node
+def test_price_list_does_not_take_an_empty_side_of_the_bazaar_for_a_price_of_zero() -> None:
+    products = {
+        "NO_BUY_PRICE": _bazaar_product(buy=0.0, sell=5_000.0, spread=-5_000.0, spreadPercentage=-100.0),
+        "NO_SELL_PRICE": _bazaar_product(buy=40.0, sell=0.0, spread=40.0, spreadPercentage=0.0),
+        "TRADED": _bazaar_product(),
+    }
+    items = f"buildItems({json.dumps(products)})"
+
+    texts = _in_node(f"{items}.map(bazaarTexts).map(t => [t.buy, t.sell, t.spread, t.spreadPercentage])")
+    assert texts == [["-", "5,000", "-", "no"], ["40", "-", "-", "no"], ["64.2k", "59.8k", "4,400", "7.4%"]]
+    for direction in ("asc", "desc"):
+        order = _in_node(f"sortItems({items}, 'spreadPercentage', '{direction}').map(i => i.key)")
+        assert order == ["TRADED", "NO_BUY_PRICE", "NO_SELL_PRICE"]
+
+
+@needs_node
+def test_price_list_says_the_day_of_the_prices() -> None:
+    assert _in_node("formatUpdated(Date.UTC(2026, 11, 22, 23, 54, 40))") == "Updated 22 Dec 2026, 23:54 UTC"
+    assert _in_node("formatUpdated(null)") == ""
 
 
 _UPSTREAM_FAILURES: dict[str, Callable[[httpx.Request], httpx.Response]] = {

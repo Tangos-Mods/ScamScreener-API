@@ -4,7 +4,6 @@
     // Reused because creating a collator is what makes localeCompare() slow for thousands of items.
     const collator = new Intl.Collator(undefined, { sensitivity: "base" });
     const groupedFormatter = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
-    const timeFormatter = new Intl.DateTimeFormat("en-GB", { timeStyle: "medium", timeZone: "UTC" });
     const dayTimeFormatter = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
 
     // Numbers and words
@@ -36,15 +35,11 @@
     }
 
     function formatPercent(value) {
-        return typeof value === "number" ? `${formatCompactNumber(roundTo(value, 1))}%` : "-";
+        return typeof value === "number" ? `${formatCompactNumber(roundTo(value, 1))}%` : "no";
     }
 
     function formatUpdated(timestamp) {
-        if (!timestamp) {
-            return "";
-        }
-        const isRecent = Date.now() - timestamp < 12 * 60 * 60 * 1000;
-        return `Updated ${(isRecent ? timeFormatter : dayTimeFormatter).format(timestamp)} UTC`;
+        return timestamp ? `Updated ${dayTimeFormatter.format(timestamp)} UTC` : "";
     }
 
     // Percent below the 7-day average, negative for a price above it.
@@ -79,10 +74,16 @@
         }
         return Object.entries(products).map(([key, entry]) => {
             const title = entry.item_name || key;
+            const hasBothSides = entry.buy && entry.sell;
             return {
                 ...entry,
                 key,
                 title,
+                // The Bazaar answers 0 for a side without orders, that is no price.
+                buy: entry.buy || null,
+                sell: entry.sell || null,
+                spread: hasBothSides ? entry.spread : null,
+                spreadPercentage: hasBothSides ? entry.spreadPercentage : null,
                 // An average below half a coin arrives as 0, that is nothing to compare with.
                 avg7d: entry.avg7d || null,
                 avg30d: entry.avg30d || null,
@@ -94,8 +95,8 @@
     }
 
     function findItems(items, query) {
-        const text = query.trim().toLowerCase();
-        return items.filter((item) => item.searchText.includes(text));
+        const words = query.trim().toLowerCase().replace(/’/g, "'").split(/\s+/);
+        return items.filter((item) => words.every((word) => item.searchText.includes(word)));
     }
 
     function compareItems(left, right, field, direction) {
@@ -149,7 +150,9 @@
 
     if (typeof module === "object") {
         // For the tests, everything below needs the page.
-        module.exports = { formatCompactNumber, describeDeal, buildItems, findItems, sortItems, lowestBinTexts, bazaarTexts };
+        module.exports = {
+            formatCompactNumber, formatUpdated, describeDeal, buildItems, findItems, sortItems, lowestBinTexts, bazaarTexts,
+        };
         return;
     }
 
@@ -175,6 +178,7 @@
     const sortField = document.getElementById("market-sort-field");
 
     const requestTimeoutMs = 30000;
+    const oldDataMs = 15 * 60 * 1000;
     const typingDelayMs = 200;
     const batchSize = 50;
     const fillStepMs = 40;
@@ -334,6 +338,7 @@
     function startOver() {
         rowLimit = batchSize;
         batchesLeft = automaticBatches;
+        productCount.setAttribute("aria-live", "polite");
         applyFiltersAndSort();
         if (allItems.length > 0) {
             render();
@@ -387,7 +392,7 @@
                     "Content-Type": "application/json",
                 },
                 cache: "no-store",
-                signal: AbortSignal.timeout(requestTimeoutMs),
+                signal: AbortSignal.timeout?.(requestTimeoutMs),
                 body: JSON.stringify({ uuids }),
             });
             if (response.ok) {
@@ -442,10 +447,14 @@
             },
             cache: "no-store",
             // Without a limit, one request that never gets an answer blocks all later refreshes.
-            signal: AbortSignal.timeout(requestTimeoutMs),
+            // Browsers from before 2022 have none.
+            signal: AbortSignal.timeout?.(requestTimeoutMs),
         });
         if (response.ok) {
-            return { ...await response.json(), isStale: response.headers.get("x-data-stale") === "true" };
+            const data = await response.json();
+            // Hypixel can repeat old prices. Both times are from servers, the clock of the visitor may be wrong.
+            const isOld = Date.parse(response.headers.get("date")) - data.lastUpdated > oldDataMs;
+            return { ...data, isStale: isOld || response.headers.get("x-data-stale") === "true" };
         }
 
         const error = new Error(`Status ${response.status}`);
@@ -486,6 +495,8 @@
         isLoading = true;
         refreshButton.setAttribute("aria-busy", "true");
         showState(allItems.length > 0 ? "refreshing" : "loading");
+        // Screen readers say how many items a search found, but not every change of the total.
+        productCount.setAttribute("aria-live", allItems.length > 0 ? "off" : "polite");
         let waitMs = refreshIntervalMs;
         try {
             const data = await fetchMarketData();
@@ -528,7 +539,14 @@
     refreshButton.addEventListener("click", refresh);
     moreButton.addEventListener("click", function () {
         batchesLeft = automaticBatches;
+        const firstNew = rows.length;
         showMore();
+        if (sentinel.hidden) {
+            // The button is gone, so the keyboard goes on from the first new item.
+            const head = rows[firstNew].element.firstElementChild;
+            head.tabIndex = -1;
+            head.focus({ preventScroll: true });
+        }
     });
     emptyButton.addEventListener("click", async function () {
         if (allItems.length > 0) {
