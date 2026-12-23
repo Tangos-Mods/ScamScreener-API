@@ -3137,22 +3137,18 @@ def test_background_refresher_survives_upstream_failure_and_retries_sooner() -> 
     )
     service = _marketguard_service(settings, _handler, clock=lambda: 0.0)
 
-    async def _exercise() -> tuple[bool, float]:
+    async def _exercise() -> float:
         refresher = MarketSnapshotRefresher("lowestbin", service, settings, sleep=_single_cycle_sleep())
         await refresher.start()
         assert await refresher.wait_for_first_refresh(timeout=5)
-        # A failed refresh must not hand the request path off to a snapshot that
-        # does not exist yet.
-        inline_still_enabled = service.inline_refresh_enabled
         retry_delay = refresher._next_delay_seconds(False)
         await refresher.stop()
         await service.aclose()
-        return inline_still_enabled, retry_delay
+        return retry_delay
 
-    inline_still_enabled, retry_delay = asyncio.run(_exercise())
+    retry_delay = asyncio.run(_exercise())
 
     assert attempts >= 1
-    assert inline_still_enabled is True
     assert retry_delay == 15.0
 
 

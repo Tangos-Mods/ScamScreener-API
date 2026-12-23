@@ -71,6 +71,8 @@ class MarketSnapshotRefresher:
         if self.is_running:
             return
         self._first_refresh_done.clear()
+        # Not only after the first success: until then, requests would wait for a slow or failing Hypixel.
+        self._service.disable_inline_refresh()
         self._task = asyncio.create_task(self._run(), name=f"marketguard-refresh-{self._name}")
         logger.info(
             "Started MarketGuard %s background refresher (interval %ss).",
@@ -128,9 +130,6 @@ class MarketSnapshotRefresher:
             logger.exception("Unexpected error during MarketGuard %s background refresh.", self._name)
             return False
 
-        # Only now is a request guaranteed to find a snapshot it can serve
-        # without going upstream itself.
-        self._service.disable_inline_refresh()
         logger.debug("Refreshed MarketGuard %s snapshot.", self._name)
         return True
 

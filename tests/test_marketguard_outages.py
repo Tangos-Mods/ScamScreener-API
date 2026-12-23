@@ -137,6 +137,58 @@ def test_request_during_the_first_refresh_after_a_restart_gets_the_stored_snapsh
     assert requests == 1
 
 
+def test_requests_between_failed_refreshes_get_the_stored_snapshot_right_away() -> None:
+    """Until the first success, requests still refreshed on their own and waited for Hypixel to answer."""
+
+    async def _exercise() -> tuple[int, int]:
+        hypixel = _Hypixel()
+        hypixel.status_code = 503
+        clock = [_NOW]
+        settings = _marketguard_settings()
+        service = _marketguard_service(
+            settings, hypixel, clock=lambda: clock[0], storage=_stored_snapshot(age_seconds=90)
+        )
+        start_delay_is_over = asyncio.Event()
+        delays = [start_delay_is_over, asyncio.Event()]
+
+        async def _sleep(_delay: float) -> None:
+            await delays.pop(0).wait()
+
+        refresher = MarketSnapshotRefresher("lowestbin", service, settings, sleep=_sleep)
+        await refresher.start()
+        assert (await service.get_lowest_bins_v2()).is_stale is True
+        before_the_first_attempt = hypixel.requests
+
+        start_delay_is_over.set()
+        assert await refresher.wait_for_first_refresh(timeout=5)
+        by_the_refresher = hypixel.requests
+        clock[0] += 10
+        assert (await service.get_lowest_bins_v2()).is_stale is True
+        await refresher.stop()
+        await service.aclose()
+        return before_the_first_attempt, hypixel.requests - by_the_refresher
+
+    assert asyncio.run(_exercise()) == (0, 0)
+
+
+def test_request_without_any_snapshot_does_not_wait_for_the_next_scheduled_refresh() -> None:
+    async def _exercise() -> Any:
+        hypixel = _Hypixel()
+        hypixel.status_code = 503
+        clock = [_NOW]
+        settings = _marketguard_settings()
+        service = _marketguard_service(settings, hypixel, clock=lambda: clock[0])
+        refresher = MarketSnapshotRefresher("lowestbin", service, settings, sleep=_single_cycle_sleep())
+        await refresher.start()
+        assert await refresher.wait_for_first_refresh(timeout=5)
+        hypixel.status_code = 200
+        clock[0] += 10
+        snapshot = await service.get_lowest_bins_v2()
+        await refresher.stop()
+        await service.aclose()
+        return snapshot
+
+    assert asyncio.run(_exercise()).items["HYPERION"].price == 100_000_000.0
 
 
 def test_scheduled_refreshes_do_not_label_healthy_data_as_stale() -> None:
