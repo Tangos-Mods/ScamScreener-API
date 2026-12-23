@@ -490,7 +490,7 @@ def test_approving_the_same_selection_twice_is_no_mistake(settings: TrainingHubS
 
     page = admin.get(_approve_selected(admin, page, "case-a", "case-b").headers["location"]).text
 
-    assert "Already approved, nothing was changed." in page
+    assert "Everything you selected is approved." in page
     assert "notice-error" not in page
     assert len(_admin_audit_logs(settings.database_path)) == entries
 

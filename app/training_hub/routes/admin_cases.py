@@ -88,7 +88,7 @@ def register_admin_case_routes(app: FastAPI, settings: TrainingHubSettings) -> N
             )
             message["notice"] = f"Approved {amount}."
         elif not left_out:
-            message["notice"] = "Already approved, nothing was changed."
+            message["notice"] = "Everything you selected is approved."
         if left_out == 1:
             message["error"] = "1 case was left out, because it was changed, rejected or deleted in the meantime."
         elif left_out:

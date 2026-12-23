@@ -90,6 +90,10 @@
                 question.cameFrom = document.activeElement;
             }
         });
+        // With a mouse or a finger the page would jump there
+        document.addEventListener("pointerdown", function () {
+            question.cameFrom = null;
+        });
         const list = document.querySelector(".list");
         // The open question would cover what the Tab key reaches
         list.addEventListener("focusin", function (event) {
@@ -103,7 +107,8 @@
             const chat = event.target.closest(".case-chat");
             if (chat) {
                 event.preventDefault();
-                if (getSelection().isCollapsed) {
+                // Marking text selects no case. A double click marks a word, so it takes back the first click.
+                if (getSelection().isCollapsed || event.detail === 2) {
                     chat.control.click();
                 }
             }
