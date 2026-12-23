@@ -1,17 +1,29 @@
 from __future__ import annotations
 
-import secrets
+import gzip
+import logging
+import lzma
+import tarfile
+import zlib
 from pathlib import Path
-from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from starlette.background import BackgroundTask
 
-from ..core.hub_core import _create_audit_log, _create_backup_archive, _render_admin, _restore_backup_archive, _validate_csrf_token
 from ..config.settings import TrainingHubSettings
-from .admin_utils import read_upload_bytes as _read_upload_bytes, request_meta as _request_meta
+from ..core.hub_core import (
+    _create_audit_log,
+    _create_backup_archive,
+    _refresh_user,
+    _render_admin,
+    _restore_backup_archive,
+    _validate_csrf_token,
+)
+from .admin_utils import request_meta as _request_meta
+
+logger = logging.getLogger(__name__)
 
 
 def register_admin_backup_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
@@ -70,90 +82,55 @@ def register_admin_backup_routes(app: FastAPI, settings: TrainingHubSettings) ->
             raise HTTPException(status_code=403, detail="Admin access required.")
         _validate_csrf_token(request, csrf_token)
 
-        if backup_file is None:
-            return await run_in_threadpool(
-                _render_admin,
+        def _render_error(message: str, status_code: int) -> HTMLResponse:
+            return _render_admin(
                 request=request,
                 templates=app.state.templates,
                 settings=settings,
                 user=user,
-                error="No backup file uploaded.",
-                status_code=400,
+                error=message,
+                status_code=status_code,
                 page="system",
             )
+
+        size_bytes = int(backup_file.size or 0)
+        max_bytes = int(settings.backup_restore_max_bytes)
+        if size_bytes > max_bytes:
+            return await run_in_threadpool(_render_error, f"File exceeds limit ({max_bytes} bytes).", 413)
+        if size_bytes == 0:
+            return await run_in_threadpool(_render_error, "Uploaded backup file is empty.", 400)
 
         try:
-            payload = await _read_upload_bytes(backup_file, int(settings.backup_restore_max_bytes))
-        except HTTPException as exception:
-            return await run_in_threadpool(
-                _render_admin,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                error=str(exception.detail),
-                status_code=exception.status_code,
-                page="system",
+            restore_result = await run_in_threadpool(
+                _restore_backup_archive,
+                settings,
+                backup_file.file,
+                keep_session_id=getattr(request.state, "session_id", None),
             )
-        if not payload:
+        except ValueError as exception:
+            logger.warning("Backup restore was refused: %s", exception)
+            return await run_in_threadpool(_render_error, f"Backup restore failed: {exception}", 400)
+        except (tarfile.TarError, EOFError, zlib.error, lzma.LZMAError, gzip.BadGzipFile):
+            logger.warning("Backup restore was refused, because the file is not a readable archive.", exc_info=True)
             return await run_in_threadpool(
-                _render_admin,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                error="Uploaded backup file is empty.",
-                status_code=400,
-                page="system",
-            )
-
-        temp_restore_file = settings.backups_dir / f"restore-{secrets.token_hex(16)}.tar.gz"
-
-        def _restore_from_temp() -> dict[str, Any]:
-            temp_restore_file.write_bytes(payload)
-            try:
-                return _restore_backup_archive(settings, temp_restore_file)
-            finally:
-                if temp_restore_file.exists():
-                    try:
-                        temp_restore_file.unlink()
-                    except OSError:
-                        pass
-
-        try:
-            restore_result = await run_in_threadpool(_restore_from_temp)
-        except (ValueError, FileNotFoundError) as exception:
-            return await run_in_threadpool(
-                _render_admin,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                error=f"Backup restore failed: {exception}",
-                status_code=400,
-                page="system",
+                _render_error, "Backup restore failed: The file is not a readable backup archive.", 400
             )
         except Exception:
-            return await run_in_threadpool(
-                _render_admin,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                error="Backup restore failed due to an internal error.",
-                status_code=500,
-                page="system",
-            )
+            logger.exception("Backup restore failed.")
+            return await run_in_threadpool(_render_error, "Backup restore failed due to an internal error.", 500)
 
         source_ip, user_agent = _request_meta(request, settings)
+        actor = await run_in_threadpool(_refresh_user, settings.database_path, int(user["id"]))
+        is_same_account = actor is not None and str(actor["username"]) == str(user["username"])
         await run_in_threadpool(
             _create_audit_log,
             settings.database_path,
-            actor_user_id=int(user["id"]),
+            # The backup can have another account with this ID, or none.
+            actor_user_id=int(user["id"]) if is_same_account else None,
             action="backup.restored",
             target_type="backup",
             target_id=None,
-            details=f"Restored backup. Rows: {restore_result.get('row_counts', {})}",
+            details=f"Backup restored by {user['username']}. Rows: {restore_result['row_counts']}",
             source_ip=source_ip,
             user_agent=user_agent,
         )

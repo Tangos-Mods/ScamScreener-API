@@ -14,6 +14,7 @@ from ..infra import db as sqlite3
 from ..services.mailer import send_account_data_export_email
 from .admin_ops import _create_audit_log
 from .common import _now_utc_iso
+from .storage_fs import _temp_dir
 from .training_data import _safe_file_name
 
 logger = logging.getLogger(__name__)
@@ -713,7 +714,7 @@ def _build_user_data_export_archive(
 
     archive_base = f"account-data-export-{int(user_row['id'])}-{_archive_timestamp()}"
     archive_name = f"{archive_base}.zip"
-    with tempfile.TemporaryDirectory() as temp_dir_name:
+    with tempfile.TemporaryDirectory(dir=_temp_dir(settings)) as temp_dir_name:
         temp_dir = Path(temp_dir_name)
         archive_path = temp_dir / archive_name
         with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:

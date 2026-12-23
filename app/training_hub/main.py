@@ -32,6 +32,7 @@ from .core.hub_core import (
 from .core.common import _format_integer_grouped, _format_utc_timestamp
 from .core.data_exports import _fail_interrupted_data_export_requests
 from .core.mfa import _user_requires_admin_mfa_setup
+from .core.storage_fs import _clear_temp_dir
 from .routes import register_admin_routes, register_public_routes
 from .config.settings import CSRF_COOKIE_NAME, TrainingHubSettings
 
@@ -103,6 +104,12 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
 
     @contextlib.asynccontextmanager
     async def app_lifespan(app: FastAPI):
+        await run_in_threadpool(_clear_temp_dir, settings)
+        async with _background_workers(app):
+            yield
+
+    @contextlib.asynccontextmanager
+    async def _background_workers(app: FastAPI):
         app.state.retention_task = None
         app.state.data_export_task = None
         app.state.data_export_wake = asyncio.Event()

@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 
 from ..infra import db as sqlite3
 from ..core.hub_core import _create_audit_log
+from ..core.storage_fs import _temp_dir
 from ..config.settings import TrainingHubSettings
 from .admin_utils import is_path_within as _is_path_within, request_meta as _request_meta
 
@@ -30,7 +31,9 @@ def register_admin_download_routes(app: FastAPI, settings: TrainingHubSettings) 
             if not files:
                 raise HTTPException(status_code=404, detail="No quarantined cases available.")
 
-            file_descriptor, bundle_name = tempfile.mkstemp(prefix="scrub-quarantine-", suffix=".jsonl")
+            file_descriptor, bundle_name = tempfile.mkstemp(
+                prefix="scrub-quarantine-", suffix=".jsonl", dir=_temp_dir(settings)
+            )
             os.close(file_descriptor)
             bundle_path = Path(bundle_name)
             case_count = 0
