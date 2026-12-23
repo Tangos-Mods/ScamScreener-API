@@ -18,6 +18,14 @@ x-without-secrets: &without-secrets
   MARIADB_PASSWORD: ""
   MARIADB_ROOT_PASSWORD: ""
 
+# Docker keeps every line otherwise. The database logs next to nothing and goes without, because a change
+# here would replace its container.
+x-limited-logs: &limited-logs
+  driver: json-file
+  options:
+    max-size: 50m
+    max-file: "3"
+
 services:
   scamscreener-db:
     image: mariadb:11.4
@@ -76,6 +84,7 @@ services:
       - ./docker/redis-entrypoint.sh:/usr/local/bin/scamscreener-redis-entrypoint.sh:ro
       - ./docker/redis-healthcheck.sh:/usr/local/bin/scamscreener-redis-healthcheck.sh:ro
     restart: unless-stopped
+    logging: *limited-logs
     init: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
@@ -127,6 +136,7 @@ services:
     volumes:
       - scamscreener_data:/app/data
     restart: unless-stopped
+    logging: *limited-logs
     init: true
     # Running requests get 10 seconds (docker/entrypoint.sh), the rest is for a clean shutdown.
     stop_grace_period: 15s
@@ -177,6 +187,7 @@ services:
       # Only for the database and Redis passwords in runtime/.
       - scamscreener_data:/app/data:ro
     restart: unless-stopped
+    logging: *limited-logs
     init: true
     stop_grace_period: 15s
     read_only: true
@@ -212,6 +223,7 @@ services:
       SCAMSCREENER_APP_MODE: market
       SCAMSCREENER_EXTRA_TRUSTED_PROXIES: "172.31.255.10"
     restart: unless-stopped
+    logging: *limited-logs
     init: true
     stop_grace_period: 15s
     read_only: true
@@ -250,6 +262,7 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     restart: unless-stopped
+    logging: *limited-logs
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
