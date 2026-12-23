@@ -65,7 +65,7 @@ class PlayerService:
         async def _lookup(key: tuple[str, str], query: PlayerProfileQuery) -> tuple[tuple[str, str], dict[str, object]]:
             try:
                 return key, await self._lookup_player(query, skills)
-            except HypixelAuthenticationError:
+            except (HypixelAuthenticationError, HypixelRateLimitError):
                 raise
             except (HypixelUpstreamError, MojangUpstreamError):
                 logger.warning("Player lookup is temporarily unavailable.")

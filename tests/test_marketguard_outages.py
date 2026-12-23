@@ -9,17 +9,23 @@ from typing import Any
 import httpx
 import pytest
 
+from app.marketguard_api import client as client_module
 from app.marketguard_api.exceptions import HypixelRateLimitError, HypixelUpstreamError, MarketGuardStorageError
+from app.marketguard_api.main import create_marketguard_app
 from app.marketguard_api.refresher import MarketSnapshotRefresher
 from test_marketguard_api import (
     _auction,
     _epoch_millis,
     _marketguard_bazaar_service,
+    _marketguard_player_service,
     _marketguard_service,
     _marketguard_settings,
     _MemoryMarketGuardStorage,
+    _noop_marketguard_services,
+    _request_without_lifespan,
     _seed_lowestbin_snapshot,
     _single_cycle_sleep,
+    _unexpected_mojang_handler,
 )
 from app.marketguard_api.service import _clock_datetime
 
@@ -131,6 +137,8 @@ def test_request_during_the_first_refresh_after_a_restart_gets_the_stored_snapsh
     assert requests == 1
 
 
+
+
 def test_scheduled_refreshes_do_not_label_healthy_data_as_stale() -> None:
     """The refresher starts when the TTL runs out, so in normal operation data is a bit older than the TTL."""
 
@@ -200,6 +208,7 @@ def test_snapshot_from_the_future_does_not_block_refreshes(dataset: str) -> None
         return snapshot.is_stale, requests
 
     assert asyncio.run(_exercise()) == (False, 2)
+
 
 
 def test_mariadb_restart_does_not_interrupt_the_price_data() -> None:
@@ -288,3 +297,40 @@ def test_refresher_waits_as_long_as_hypixel_asks_for(retry_after: int | None, ex
     asyncio.run(_exercise())
 
     assert delays[1] == expected_delay
+
+
+def test_player_lookup_reports_an_exhausted_hypixel_key_as_temporary_failure(monkeypatch) -> None:
+    """It used to come back as HTTP 200 with an "unavailable" player, which every cache then kept."""
+    now = [0.0]
+    monkeypatch.setattr(
+        client_module,
+        "_HYPIXEL_KEY_RATE_LIMITER",
+        client_module._HypixelKeyRateLimiter(max_requests=2, window_seconds=300, clock=lambda: now[0]),
+    )
+
+    async def _hypixel(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/resources/skyblock/skills":
+            return httpx.Response(200, json={"success": True, "skills": {}})
+        if request.url.path == "/v2/player":
+            return httpx.Response(200, json={"success": True, "player": {"displayname": "Tester"}})
+        return httpx.Response(200, json={"success": True, "profiles": []})
+
+    settings = _marketguard_settings(hypixel_api_key="test-hypixel-key")
+    lowestbin_service, bazaar_service = _noop_marketguard_services(settings)
+    app = create_marketguard_app(
+        settings=settings,
+        service=lowestbin_service,
+        bazaar_service=bazaar_service,
+        player_service=_marketguard_player_service(settings, _hypixel, _unexpected_mojang_handler),
+    )
+
+    def _lookup(player_uuid: str) -> httpx.Response:
+        return _request_without_lifespan(app, "QUERY", "/api/v1/players", {"players": [{"player": player_uuid}]})
+
+    # One lookup costs two requests, so the second player no longer fits into the window.
+    assert _lookup("a" * 32).json()["players"][0]["name"] == "Tester"
+    exhausted = _lookup("b" * 32)
+    assert (exhausted.status_code, exhausted.headers.get("Retry-After")) == (503, "300")
+
+    now[0] = 300.0
+    assert _lookup("b" * 32).json()["players"][0]["name"] == "Tester"
