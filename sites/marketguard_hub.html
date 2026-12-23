@@ -1,127 +1,183 @@
+{%- import "_ui.html" as ui -%}
+{%- set assets = base_path ~ "/assets" -%}
+{%- set bazaar = active_view == "bazaar" -%}
+
+{%- macro tab(href, text, active) %}
+    <a class="bar-link" href="{{ href }}"{% if active %} aria-current="page"{% endif %}>{{ text }}</a>
+{%- endmacro -%}
+
+{%- macro sort_head(field, text, class="") %}
+    <th scope="col" class="{{ class }}"><button type="button" class="sort" data-sort="{{ field }}">{{ text }}{{ ui.icon("sort") }}</button></th>
+{%- endmacro -%}
+
+{%- macro sort_options(field, text) %}
+    <option value="{{ field }}:desc">{{ text }}, high to low</option>
+    <option value="{{ field }}:asc">{{ text }}, low to high</option>
+{%- endmacro -%}
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>MarketGuard Hub | {{ page_title }}</title>
-    <link rel="stylesheet" href="{{ base_path }}/assets/css/bootstrap.min.css">
-    <link rel="stylesheet" href="{{ base_path }}/assets/css/marketguard-hub.css">
+    <link rel="icon" href="{{ assets }}/css/img/mark-market.svg" type="image/svg+xml">
+    <link rel="preload" href="{{ assets }}/css/fonts/nunito.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="{{ assets }}/css/fonts/fredoka.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="{{ assets }}/css/hub.css?v={{ asset_version }}">
+    <link rel="stylesheet" href="{{ assets }}/css/marketguard-hub.css?v={{ asset_version }}">
+    <script src="{{ assets }}/js/marketguard-hub.js?v={{ asset_version }}" defer></script>
 </head>
-<body class="marketguard-body">
-    <a class="visually-hidden-focusable skip-link" href="#market-content">Skip to content</a>
-    <div
-        id="marketguard-app"
-        class="market-shell"
-        data-view="{{ active_view }}"
-        data-api-url="{{ api_url }}"
-        data-base-path="{{ base_path }}"
-        data-refresh-interval-ms="{{ refresh_interval_ms }}"
-    >
-        <nav class="navbar navbar-expand-lg market-navbar">
-            <div class="container-xxl">
-                <a class="navbar-brand market-brand" href="{{ base_path }}/">
-                    <span class="market-brand-mark">ScamScreener</span>
-                    <span class="market-brand-subtitle">MarketGuard Hub</span>
-                </a>
-                <div class="market-nav-shell">
-                    <ul class="navbar-nav ms-auto market-nav">
-                        <li class="nav-item">
-                            <a class="nav-link{% if active_view == 'lowestbin' %} active{% endif %}" href="{{ base_path }}/"{% if active_view == 'lowestbin' %} aria-current="page"{% endif %}>Lowest BIN</a>
-                        </li>
-                        <li class="nav-item">
-                            <a class="nav-link{% if active_view == 'bazaar' %} active{% endif %}" href="{{ base_path }}/bazaar"{% if active_view == 'bazaar' %} aria-current="page"{% endif %}>Bazaar</a>
-                        </li>
-                    </ul>
-                    <div class="market-header-meta" aria-live="polite">
-                        <div class="market-header-meta-item">
-                            <span class="market-header-meta-label">Last update</span>
-                            <strong id="market-last-updated">Loading...</strong>
-                        </div>
-                        <div class="market-header-meta-item">
-                            <span class="market-header-meta-label">Products</span>
-                            <strong id="market-product-count">0</strong>
-                        </div>
-                        <div class="market-header-meta-item">
-                            <span class="market-header-meta-label">State</span>
-                            <span id="market-data-state" class="badge text-bg-light">Loading</span>
-                        </div>
-                    </div>
-                    <button id="market-refresh-button" type="button" class="btn btn-outline-secondary btn-sm market-refresh-button" aria-label="Refresh market data now">
-                        <svg class="market-refresh-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                            <path d="M20 5v5h-5l1.93-1.93A6.96 6.96 0 0 0 12 6a7 7 0 0 0-6.32 4H3.6A9 9 0 0 1 12 4c2.21 0 4.24.8 5.8 2.12L20 5Zm.4 9A9 9 0 0 1 12 20a8.96 8.96 0 0 1-5.8-2.12L4 19v-5h5l-1.93 1.93A6.96 6.96 0 0 0 12 18a7 7 0 0 0 6.32-4h2.08Z"></path>
-                        </svg>
-                        <span id="market-refresh-countdown">60s</span>
-                    </button>
+<body>
+{% include "_icons.html" %}
+<a class="skip-link" href="#main-content">Skip to content</a>
+<div
+    id="marketguard-app"
+    class="outside market"
+    data-view="{{ active_view }}"
+    data-api-url="{{ api_url }}"
+    data-base-path="{{ base_path }}"
+    data-refresh-interval-ms="{{ refresh_interval_ms }}"
+>
+    <header class="bar">
+        <a class="brand" href="{{ base_path }}/">
+            <img src="{{ assets }}/css/img/mark-market.svg" alt="" width="46" height="46">
+            <span><strong>ScamScreener</strong>MarketGuard Hub</span>
+        </a>
+        <nav aria-label="Primary">
+            {{- tab(base_path ~ "/", "Lowest BIN", not bazaar) }}
+            {{- tab(base_path ~ "/bazaar", "Bazaar", bazaar) }}
+        </nav>
+        <a class="other-hub" href="/"><img src="{{ assets }}/css/img/mark-training.svg" alt="" width="26" height="26"><span>Training<span> Hub</span></span></a>
+    </header>
+    <main id="main-content">
+        <header class="market-head">
+            <div>
+                <h1>{{ page_title }}</h1>
+                <p>{{ page_description }}</p>
+            </div>
+            <img src="{{ assets }}/css/img/island-market.svg" alt="A floating island with a golden shield and a green arrow pointing up" width="640" height="520">
+        </header>
+        <section class="card" aria-label="Prices">
+            <noscript><p class="empty">The price list needs JavaScript. Switch it on in your browser and load this page again.</p></noscript>
+            <div class="tools">
+                <label class="search">
+                    {{ ui.icon("find") }}
+                    <span class="visually-hidden">Search items</span>
+                    <input id="market-search-input" type="search" inputmode="search" autocomplete="off" spellcheck="false" placeholder="Search items">
+                </label>
+                <label class="tools-sort">Sort by
+                    <select id="market-sort-field" class="input" autocomplete="off">
+                        {%- if bazaar %}
+                        <option value="spreadPercentage:desc">Widest spread</option>
+                        <option value="spreadPercentage:asc">Narrowest spread</option>
+                        {{- sort_options("buy", "Buy price") }}
+                        {{- sort_options("sell", "Sell price") }}
+                        {%- else %}
+                        <option value="deal:desc">Best deal</option>
+                        <option value="deal:asc">Worst deal</option>
+                        {{- sort_options("price", "Price") }}
+                        {%- endif %}
+                        <option value="title:asc">Name, A to Z</option>
+                        <option value="title:desc">Name, Z to A</option>
+                        {%- if bazaar %}
+                        {{- sort_options("buyVolume", "Buy volume") }}
+                        {{- sort_options("sellVolume", "Sell volume") }}
+                        {%- else %}
+                        {{- sort_options("avg7d", "7-day average") }}
+                        {{- sort_options("avg30d", "30-day average") }}
+                        {%- endif %}
+                    </select>
+                </label>
+                <p class="tools-count"><span id="market-product-count" role="status"></span><span id="market-last-updated" class="sub"></span></p>
+                <div class="tools-state">
+                    <span id="market-data-state" class="chip chip-blue"><span class="dot" hidden></span>{{ ui.icon("clock") }}<span>Loading</span></span>
+                    <button id="market-refresh-button" type="button" class="btn btn-soft">{{ ui.icon("again") }}<span id="market-refresh-countdown">{{ refresh_interval_ms // 1000 }}s</span></button>
                 </div>
             </div>
-        </nav>
-
-        <main id="market-content" class="market-content">
-            <section class="market-hero">
-                <div class="container-xxl">
-                    <div class="market-hero-panel">
-                        <div class="market-hero-layout">
-                            <div class="market-hero-copy">
-                                <p class="market-eyebrow">Public market overview</p>
-                                <h1 class="market-title">{{ page_title }}</h1>
-                                <p class="market-description">{{ page_description }}</p>
-                            </div>
-                            <div class="market-hero-controls">
-                                <div class="market-search-shell">
-                                    <label class="visually-hidden" for="market-search-input">Search market entries</label>
-                                    <div class="market-search-row">
-                                        <select id="market-search-field" class="form-select form-select-sm market-search-field" aria-label="Choose search field">
-                                            <option value="title">Name</option>
-                                            <option value="key">Item key</option>
-                                        </select>
-                                        <input
-                                            id="market-search-input"
-                                            class="form-control form-control-sm market-search-input"
-                                            type="search"
-                                            inputmode="search"
-                                            autocomplete="off"
-                                            spellcheck="false"
-                                            placeholder="Search market entries"
-                                        >
-                                    </div>
-                                </div>
-                                <details class="market-sort-menu">
-                                    <summary class="market-sort-toggle" aria-label="Open sort options">
-                                        <svg class="market-sort-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                                            <path d="M7 4h10v2H7V4Zm-3 7h16v2H4v-2Zm4 7h8v2H8v-2Z"></path>
-                                        </svg>
-                                        <span class="visually-hidden">Sort options</span>
-                                    </summary>
-                                    <div class="market-sort-panel">
-                                        <label class="market-sort-label" for="market-sort-field">Sort by</label>
-                                        <select id="market-sort-field" class="form-select form-select-sm market-sort-field" aria-label="Choose sort field"></select>
-                                        <label class="market-sort-label" for="market-sort-direction">Direction</label>
-                                        <select id="market-sort-direction" class="form-select form-select-sm market-sort-direction" aria-label="Choose sort direction">
-                                            <option value="asc">Ascending</option>
-                                            <option value="desc">Descending</option>
-                                        </select>
-                                    </div>
-                                </details>
-                            </div>
-                        </div>
-                    </div>
+            <div aria-live="polite">
+                <p id="market-alert-slot" class="notice notice-warn" hidden>{{ ui.icon("warn") }}<span></span></p>
+                <div id="market-empty-state" class="empty" hidden>
+                    <p id="market-empty-message"></p>
+                    <button id="market-empty-button" type="button" class="btn btn-gold"></button>
                 </div>
-            </section>
-
-            <section class="market-grid-section">
-                <div class="container-xxl">
-                    <div id="market-alert-slot" class="market-alert-slot" aria-live="polite"></div>
-                    <div id="market-empty-state" class="market-empty-state d-none">
-                        <div class="alert alert-secondary mb-0" role="status" id="market-empty-message">
-                            No market entries are available right now.
-                        </div>
-                    </div>
-                    <div id="market-grid" class="row row-cols-1 row-cols-md-2 row-cols-xl-3 row-cols-xxl-4 g-4"></div>
-                    <div id="market-sentinel" class="market-sentinel" aria-hidden="true"></div>
-                </div>
-            </section>
-        </main>
-    </div>
-    <script src="{{ base_path }}/assets/js/marketguard-hub.js" defer></script>
+            </div>
+            <table class="list {{ active_view }}" aria-busy="true">
+                <caption class="visually-hidden">{{ page_title }} prices</caption>
+                <thead>
+                <tr>
+                    {%- if bazaar %}
+                    {{- sort_head("title", "Item") }}
+                    {{- sort_head("buy", "Buy", "num") }}
+                    {{- sort_head("sell", "Sell", "num wide-only") }}
+                    {{- sort_head("spreadPercentage", "Spread", "num wide-only") }}
+                    {{- sort_head("buyVolume", "Buy volume", "num roomy-only") }}
+                    {{- sort_head("sellVolume", "Sell volume", "num roomy-only") }}
+                    {%- else %}
+                    {{- sort_head("title", "Item") }}
+                    {{- sort_head("price", "Price", "num") }}
+                    {{- sort_head("deal", "Against the 7-day average", "wide-only") }}
+                    {{- sort_head("avg7d", "7 days", "num roomy-only") }}
+                    {{- sort_head("avg30d", "30 days", "num roomy-only") }}
+                    <th scope="col" class="num roomy-only">Seller</th>
+                    {%- endif %}
+                </tr>
+                </thead>
+                <tbody id="market-grid"></tbody>
+            </table>
+            <template id="market-row">
+                <tr>
+                    <th scope="row">
+                        <span class="ghost" data-cell="title"></span>
+                        <span class="sub item-id"><span class="ghost" data-cell="key"></span></span>
+                        {%- if bazaar %}
+                        <span class="sub compact-only">Buy volume <span class="ghost" data-cell="buyVolume"></span></span>
+                        <span class="sub compact-only">Sell volume <span class="ghost" data-cell="sellVolume"></span></span>
+                    </th>
+                    <td class="num price">
+                        <span class="ghost" data-cell="buy"></span>
+                        <span class="sub narrow-only">sell <span class="ghost" data-cell="sell"></span></span>
+                        <span class="sub narrow-only"><span class="ghost" data-cell="spreadPercentage"></span> spread</span>
+                    </td>
+                    <td class="num price wide-only"><span class="ghost" data-cell="sell"></span></td>
+                    <td class="num wide-only"><span class="ghost" data-cell="spread"></span><span class="sub"><span data-cell="spreadPercentage"></span> spread</span></td>
+                    <td class="num roomy-only"><span class="ghost" data-cell="buyVolume"></span></td>
+                    <td class="num roomy-only"><span class="ghost" data-cell="sellVolume"></span></td>
+                        {%- else %}
+                        <span class="sub compact-only" data-cell="averages"></span>
+                        <span class="sub compact-only">Sold by <span class="ghost" data-cell="seller"></span></span>
+                    </th>
+                    <td class="num price">
+                        <span class="ghost" data-cell="price"></span>
+                        <span class="deal is-unknown narrow-only" data-cell="shortDeal"></span>
+                        <span class="sub" data-cell="stack"></span>
+                    </td>
+                    <td class="wide-only">
+                        <span class="deal is-unknown balance">
+                            <svg class="balance-track" aria-hidden="true">
+                                <svg width="50%"><rect y="3" width="0" height="10" rx="4"></rect></svg>
+                                <rect class="balance-middle" x="50%" width="1" height="16"></rect>
+                            </svg>
+                            <span><span class="ghost" data-cell="deal"></span></span>
+                        </span>
+                    </td>
+                    <td class="num roomy-only"><span class="ghost" data-cell="avg7d"></span></td>
+                    <td class="num roomy-only"><span class="ghost" data-cell="avg30d"></span></td>
+                    <td class="num roomy-only wrap"><span class="ghost" data-cell="seller"></span></td>
+                        {%- endif %}
+                </tr>
+            </template>
+            <div id="market-sentinel" class="more" hidden><button id="market-more-button" type="button" class="btn btn-soft">Show more items</button></div>
+        </section>
+        <p class="market-note">
+            Prices come from Hypixel SkyBlock and refresh every {{ "minute" if refresh_interval_ms == 60000 else refresh_interval_ms // 1000 ~ " seconds" }}.
+            <span id="market-more-note" hidden>More items load as you scroll.</span>
+        </p>
+    </main>
+    <footer class="foot">
+        <img class="foot-hills" src="{{ assets }}/css/img/hills.svg" alt="" width="1440" height="300">
+        {{ ui.foot() }}
+    </footer>
+</div>
 </body>
 </html>

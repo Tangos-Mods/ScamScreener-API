@@ -12,6 +12,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from app.asset_version import asset_version
 from app.marketguard_api.rate_limit import InMemoryRateLimiter, enforce_rate_limit
 
 from .config import MarketGuardHubSettings
@@ -71,6 +72,7 @@ def create_marketguard_hub_app(
     app.state.profile_resolver = runtime_profile_resolver
     app.state.rate_limiter = InMemoryRateLimiter()
     app.state.templates = Jinja2Templates(directory=str(base_dir / "sites"))
+    app.state.templates.env.globals["asset_version"] = asset_version(base_dir)
     app.mount("/assets/css", StaticFiles(directory=str(base_dir / "css")), name="marketguard-hub-css")
     app.mount("/assets/js", StaticFiles(directory=str(base_dir / "js")), name="marketguard-hub-js")
     app.mount("/market/assets/css", StaticFiles(directory=str(base_dir / "css")), name="marketguard-hub-css-prefixed")
@@ -111,9 +113,9 @@ def create_marketguard_hub_app(
                 "refresh_interval_ms": runtime_settings.refresh_interval_seconds * 1000,
                 "page_title": "Bazaar" if active_view == "bazaar" else "Lowest BIN",
                 "page_description": (
-                    "Track Bazaar spreads, volumes, and current buy/sell prices."
+                    "What Bazaar items cost right now, and how far buy and sell prices are apart."
                     if active_view == "bazaar"
-                    else "Monitor current Lowest BIN pricing with 7d and 30d average context."
+                    else "The cheapest Buy It Now offers on Hypixel SkyBlock, compared with their usual price."
                 ),
                 "api_url": "/api/v1/bazaar" if active_view == "bazaar" else "/api/v2/lowestbin",
             },
