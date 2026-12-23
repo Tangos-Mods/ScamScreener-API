@@ -389,6 +389,14 @@ def register_marketguard_routes(
                 settings=marketguard_settings,
             ),
         )
+        # The grace period only looks at the age. After a failed refresh the service may already
+        # refuse data that is still within it.
+        for dataset_service, component in (
+            (marketguard_service, lowestbin_component),
+            (marketguard_bazaar_service, bazaar_component),
+        ):
+            if component["status"] != "down" and not await dataset_service.has_servable_snapshot():
+                component["status"] = "down"
 
         payload: dict[str, object] = {
             "status": "ok",

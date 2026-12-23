@@ -581,6 +581,8 @@ uptime checks flap, work through this in order.
    `MARKETGUARD_READINESS_FRESH_GRACE_SECONDS` rather than lowering
    `MARKETGUARD_CACHE_TTL_SECONDS`; Hypixel only regenerates these datasets
    about once per minute, so fetching more often buys nothing and burns quota.
+   The grace period does not hide an outage: once clients no longer get the
+   data, the endpoint returns `503`.
 
 Behind Cloudflare, also make sure the monitor is not being served a cached
 response: `/api/v1/ready` sends `Cache-Control: no-store`, so a cached `200`

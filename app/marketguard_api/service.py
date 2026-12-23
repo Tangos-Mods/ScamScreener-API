@@ -269,7 +269,7 @@ class _SnapshotService(Generic[SnapshotT]):
         if current is not None and self._is_fresh(current, now):
             return current
 
-        servable = current is not None and _age_seconds(current, now) < self._settings.stale_if_error_seconds
+        servable = self._is_servable_while_stale(current, now)
         recent_failure = self._recent_failure(now)
         if servable and (
             not self._inline_refresh_enabled or self._flights.is_running(_REFRESH) or recent_failure is not None
@@ -287,6 +287,15 @@ class _SnapshotService(Generic[SnapshotT]):
                 raise
             logger.warning("Serving stale MarketGuard %s data after a failed refresh.", self._dataset)
             return replace(current, is_stale=True)
+
+    async def has_servable_snapshot(self) -> bool:
+        """Whether a request gets data right away, even if stale, instead of having to wait for Hypixel."""
+        try:
+            current = await self._current_snapshot()
+        except MarketGuardStorageError:
+            return False
+        now = self._clock()
+        return current is not None and (self._is_fresh(current, now) or self._is_servable_while_stale(current, now))
 
     async def _current_snapshot(self) -> SnapshotT | None:
         """The snapshot in memory, or a newer one from MariaDB once that one is no longer fresh."""
@@ -337,6 +346,9 @@ class _SnapshotService(Generic[SnapshotT]):
             limit = max(limit, self._settings.effective_background_refresh_interval_seconds) * _REFRESH_LEEWAY
         # abs(): after the clock was set back, a snapshot from the future must not count as fresh until it caught up.
         return abs(_age_seconds(snapshot, now)) < limit
+
+    def _is_servable_while_stale(self, snapshot: SnapshotT | None, now: float) -> bool:
+        return snapshot is not None and _age_seconds(snapshot, now) < self._settings.stale_if_error_seconds
 
     def _remember_failure(self, failure: HypixelUpstreamError | MarketGuardStorageError) -> None:
         self._failure = failure

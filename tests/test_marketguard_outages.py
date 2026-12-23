@@ -22,7 +22,9 @@ from test_marketguard_api import (
     _marketguard_settings,
     _MemoryMarketGuardStorage,
     _noop_marketguard_services,
+    _relative_snapshot_time,
     _request_without_lifespan,
+    _seed_bazaar_snapshot,
     _seed_lowestbin_snapshot,
     _single_cycle_sleep,
     _unexpected_mojang_handler,
@@ -261,6 +263,38 @@ def test_snapshot_from_the_future_does_not_block_refreshes(dataset: str) -> None
 
     assert asyncio.run(_exercise()) == (False, 2)
 
+
+def test_readiness_does_not_call_data_healthy_that_requests_no_longer_get() -> None:
+    """With a TTL as long as the stale limit, the grace period ends after the data was already refused."""
+    settings = _marketguard_settings(
+        cache_ttl_seconds=300, stale_if_error_seconds=300, readiness_fresh_grace_seconds=120
+    )
+    storage = _MemoryMarketGuardStorage(retention_days=45)
+    generated_at = _relative_snapshot_time(330)
+    _seed_lowestbin_snapshot(
+        storage, snapshot_last_updated=1, item_prices={"HYPERION": 5.0}, generated_at=generated_at
+    )
+    _seed_bazaar_snapshot(storage, snapshot_last_updated=1, generated_at=generated_at)
+    hypixel = _Hypixel()
+    hypixel.status_code = 503
+    lowestbin_service = _marketguard_service(settings, hypixel, storage=storage)
+    bazaar_service = _marketguard_bazaar_service(settings, hypixel, storage=storage)
+    for service in (lowestbin_service, bazaar_service):
+        service.disable_inline_refresh()
+
+    def _get(path: str) -> httpx.Response:
+        # Only the services remember something here, so no cache of an app hides their state.
+        app = create_marketguard_app(settings=settings, service=lowestbin_service, bazaar_service=bazaar_service)
+        return _request_without_lifespan(app, "GET", path, {})
+
+    # The scheduled refresh is due, and until it has failed nothing is wrong with the data.
+    assert (_get("/api/v2/lowestbin").status_code, _get("/api/v1/ready").status_code) == (200, 200)
+
+    with pytest.raises(HypixelUpstreamError):
+        asyncio.run(lowestbin_service.refresh())
+    ready = _get("/api/v1/ready")
+    assert (_get("/api/v2/lowestbin").status_code, ready.status_code) == (503, 503)
+    assert [ready.json()[dataset]["status"] for dataset in ("lowestbinV2", "bazaar")] == ["down", "ok"]
 
 
 def test_mariadb_restart_does_not_interrupt_the_price_data() -> None:
