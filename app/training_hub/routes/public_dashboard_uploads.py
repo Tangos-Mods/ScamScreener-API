@@ -36,115 +36,32 @@ def register_public_dashboard_upload_routes(app: FastAPI, settings: TrainingHubS
             return RedirectResponse(url="/login", status_code=303)
         _validate_csrf_token(request, csrf_token)
 
-        if training_file is None:
-            return await run_in_threadpool(
-                _render_dashboard,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                error="No file uploaded.",
-                status_code=400,
-                page="uploads",
-            )
-
+        source_ip, user_agent = _request_meta(request, settings)
         try:
             payload = await _read_upload_bytes(training_file, settings.max_upload_bytes)
-        except HTTPException as exception:
-            return await run_in_threadpool(
-                _render_dashboard,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                error=str(exception.detail),
-                status_code=exception.status_code,
-                page="uploads",
-            )
-        user_id = int(user["id"])
-        source_ip, user_agent = _request_meta(request, settings)
-
-        try:
             upload_result = await run_in_threadpool(
                 _accept_training_upload,
                 settings,
-                user_id=user_id,
+                user_id=int(user["id"]),
                 payload=payload,
                 original_name=training_file.filename,
                 source_ip=source_ip,
                 user_agent=user_agent,
             )
+            status_code = {"accepted": 201, "quarantined": 202, "quota-exceeded": 429}.get(upload_result["status"], 200)
         except HTTPException as exception:
-            return await run_in_threadpool(
-                _render_dashboard,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                error=str(exception.detail),
-                status_code=exception.status_code,
-                page="uploads",
-            )
+            upload_result = {"error": str(exception.detail)}
+            status_code = exception.status_code
 
-        if str(upload_result.get("status", "")) == "quota-exceeded":
-            return await run_in_threadpool(
-                _render_dashboard,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                error=str(upload_result["error"]),
-                status_code=429,
-                page="uploads",
-            )
-        if str(upload_result.get("status", "")) == "duplicate":
-            return await run_in_threadpool(
-                _render_dashboard,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                notice=f"File already uploaded in your account (upload #{int(upload_result['upload_id'])}).",
-                page="uploads",
-            )
-
-        upload_id = int(upload_result["upload_id"])
-        case_count = int(upload_result["case_count"])
-        accepted_cases = int(upload_result.get("accepted_case_count", 0))
-        quarantined_cases = int(upload_result.get("quarantined_case_count", 0))
-        inserted_cases = int(upload_result["inserted_cases"])
-        updated_cases = int(upload_result["updated_cases"])
-        skipped_rejected_cases = int(upload_result.get("skipped_rejected_cases", 0))
-        scrubbed_fields = int(upload_result.get("scrubbed_fields", 0))
-        scrubbed_replacements = int(upload_result.get("scrubbed_replacements", 0))
-        refreshed_user = await run_in_threadpool(_refresh_user, settings.database_path, user_id) or user
-        skipped_notice = ""
-        if skipped_rejected_cases:
-            skipped_notice = f" Rejected-case tombstones skipped: {skipped_rejected_cases}."
-        scrub_notice = ""
-        if scrubbed_fields:
-            scrub_notice = (
-                f" Content scrubbing quarantined {quarantined_cases} cases after "
-                f"{scrubbed_replacements} matches across {scrubbed_fields} fields."
-            )
-        upload_status = str(upload_result.get("status", "accepted"))
-        notice_prefix = (
-            f"Upload #{upload_id} quarantined all {case_count} submitted cases."
-            if upload_status == "quarantined"
-            else f"Upload #{upload_id} accepted with {accepted_cases} of {case_count} submitted cases."
-        )
         return await run_in_threadpool(
             _render_dashboard,
             request=request,
             templates=app.state.templates,
             settings=settings,
-            user=refreshed_user,
-            notice=(
-                f"{notice_prefix} "
-                f"Cases inserted: {inserted_cases}, updated: {updated_cases}.{scrub_notice}{skipped_notice}"
-            ),
-            status_code=201 if upload_status == "accepted" else 202,
+            user=user,
+            status_code=status_code,
             page="uploads",
+            upload_result=upload_result,
         )
 
     @app.get("/dashboard/uploads/{upload_id}/download")

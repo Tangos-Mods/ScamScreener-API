@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+
+{% set signed_in = request.state.user is defined and request.state.user %}
+
+{% block body %}
+<div class="outside">
+    <header class="bar">
+        <a class="brand" href="/">
+            <img src="/css/img/mark-training.svg" alt="" width="46" height="46">
+            <span><strong>ScamScreener</strong>Training Hub</span>
+        </a>
+        {% block bar %}
+        <div class="bar-end">
+            <a class="other-hub" href="/market/"><img src="/css/img/mark-market.svg" alt="" width="26" height="26">MarketGuard Hub</a>
+            <a class="btn btn-gold bar-sign-in" href="{{ '/dashboard' if signed_in else '/login' }}">{{ "Your overview" if signed_in else "Sign in" }}</a>
+        </div>
+        {% endblock %}
+    </header>
+    {% block content %}{% endblock %}
+    <footer class="foot">
+        <img class="foot-hills" src="/css/img/hills.svg" alt="" width="1440" height="300">
+        {{ ui.foot() }}
+    </footer>
+</div>
+{% endblock %}

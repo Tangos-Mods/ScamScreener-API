@@ -54,7 +54,11 @@ def register_public_site_routes(app: FastAPI, settings: TrainingHubSettings) -> 
 
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request):
-        return RedirectResponse(url="/dashboard", status_code=303)
+        if request.state.user:
+            return RedirectResponse(url="/dashboard", status_code=303)
+        context = _base_context(request)
+        context["stats"] = await run_in_threadpool(_global_stats, settings.database_path)
+        return app.state.templates.TemplateResponse(request, "landing.html", context)
 
     @app.get("/hub")
     async def hub_redirect(request: Request):

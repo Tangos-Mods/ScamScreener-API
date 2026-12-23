@@ -255,6 +255,7 @@ def _admin_case_detail(database_path: Path, case_db_id: int) -> dict[str, Any] |
     return {
         "id": int(row["id"]),
         "case_id": str(row["case_id"]),
+        "display_case_id": _short_admin_case_id(str(row["case_id"])),
         "created_at": str(row["created_at"]),
         "updated_at": str(row["updated_at"]),
         "status": str(row["status"]),

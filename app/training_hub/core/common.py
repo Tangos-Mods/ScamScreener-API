@@ -153,17 +153,29 @@ def _format_utc_timestamp(value: Any) -> str:
     return parsed.strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _format_day_time(value: Any) -> str:
+    """Short form for lists, e.g. "21 Dec 2026, 18:42". The column heading names the time zone."""
+    raw = value.isoformat() if isinstance(value, datetime) else str(value or "").strip()
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return raw
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return f"{parsed.day} {parsed:%b %Y, %H:%M}"
+
+
+def _format_file_size(value: Any) -> str:
+    size = int(value or 0)
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.0f} KB"
+    return f"{size / 1024 / 1024:.1f} MB"
+
+
 def _format_integer_grouped(value: Any) -> str:
     try:
-        numeric = int(value)
+        return f"{int(value):,}"
     except (TypeError, ValueError):
         return str(value or "")
-
-    sign = "-" if numeric < 0 else ""
-    digits = str(abs(numeric))
-    grouped_parts: list[str] = []
-    while digits:
-        grouped_parts.append(digits[-3:])
-        digits = digits[:-3]
-    return sign + ".".join(reversed(grouped_parts or ["0"]))
-

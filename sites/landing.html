@@ -1,73 +1,148 @@
-{% extends "base.html" %}
+{% extends "public.html" %}
 
-{% block shell_mode %}public{% endblock %}
-{% block title %}ScamScreener - Training Hub{% endblock %}
+{% macro price_row(item, price, difference) %}
+{% set width = difference|abs * 5 %}
+<tr>
+    <th scope="row">{{ item }}</th>
+    <td class="num">{{ price }}</td>
+    <td>
+        <span class="balance {{ 'is-below' if difference < 0 else 'is-above' }}">
+            <svg class="balance-track" aria-hidden="true">
+                <svg x="{{ '0' if difference < 0 else '50%' }}" width="50%"><rect x="{{ 100 - width if difference < 0 else -20 }}%" y="3" width="{{ width + 20 }}%" height="10" rx="4"></rect></svg>
+                <rect class="balance-middle" x="50%" width="1" height="16"></rect>
+            </svg>
+            <span>{{ difference|abs }}% {{ "below" if difference < 0 else "above" }}</span>
+        </span>
+    </td>
+</tr>
+{% endmacro %}
+
+{% block title %}ScamScreener Training Hub{% endblock %}
+
+{% block bar %}
+<nav aria-label="Primary">
+    <a class="bar-link" href="#how">How it works</a>
+    <a class="bar-link" href="#prices">Prices</a>
+    <a class="bar-link" href="#data">Your data</a>
+</nav>
+{{ super() }}
+{% endblock %}
 
 {% block content %}
-<section class="section-shell public-page-header">
-    <p class="section-kicker">Training Data Operations</p>
-    <h1 class="landing-title">Professional case intake and review for ScamScreener training.</h1>
-    <p class="landing-lead">
-        The Training Hub gives contributors and moderators one controlled workspace for uploads, case review, training
-        bundle preparation, and accountable operations. The structure now follows the same utilitarian logic as the
-        authenticated workspace instead of a marketing-style card wall.
-    </p>
-    <div class="landing-action-row">
-        {% if current_user %}
-            <a class="btn btn-primary btn-lg" href="/dashboard">Open Dashboard</a>
-            {% if current_user.is_admin == 1 %}
-                <a class="btn btn-outline-primary btn-lg" href="/admin">Open Admin</a>
-            {% endif %}
-        {% else %}
-            <a class="btn btn-primary btn-lg" href="/login">Open Login</a>
-            <a class="btn btn-outline-primary btn-lg" href="/login">Use External Identity</a>
-        {% endif %}
-    </div>
-    <div class="overview-strip">
-        <article class="overview-stat">
-            <span>Users</span>
-            <strong>{{ stats.users }}</strong>
-        </article>
-        <article class="overview-stat">
-            <span>Uploads</span>
-            <strong>{{ stats.uploads }}</strong>
-        </article>
-        <article class="overview-stat">
-            <span>Operating mode</span>
-            <strong>Controlled</strong>
-        </article>
-    </div>
-</section>
-
-<section class="public-section-grid">
-    <article class="public-section-panel">
-        <p class="section-kicker">Contributor workflow</p>
-        <h2>Upload, review, manage account data.</h2>
-        <p>Contributors can upload structured case files, inspect submission history, export their data, manage active sessions, and update passwords in one place.</p>
-    </article>
-    <article class="public-section-panel">
-        <p class="section-kicker">Moderator workflow</p>
-        <h2>Operate from one admin workspace.</h2>
-        <p>Moderators review users, inspect case inventory, watch security signals, trigger retention jobs, and generate training bundles without fragmented screens.</p>
-    </article>
-</section>
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Platform design</p>
-            <h2>Aligned with the new dashboard language.</h2>
+<main id="main-content" class="landing">
+    <section class="hero">
+        <div class="hero-text">
+            <h1>Teach ScamScreener to spot scams</h1>
+            <p>Share the chats you reviewed in the mod. Moderators go through new cases, and what you share helps the next version warn players earlier.</p>
+            <div class="hero-actions">
+                <a class="btn btn-gold btn-big" href="/login">Sign in and share</a>
+                <a class="btn btn-big" href="https://modrinth.com/mod/scamscreener">{{ ui.icon("down") }}Get the mod</a>
+                <a class="only-phone" href="/market/">Check prices in MarketGuard Hub</a>
+            </div>
+            <p class="hero-numbers">
+                <span><strong>{{ stats.users|int_grouped }}</strong> accounts</span>
+                <span><strong>{{ stats.uploads|int_grouped }}</strong> uploads so far</span>
+            </p>
         </div>
+        <img class="hero-island float" src="/css/img/island-training.svg" width="640" height="520" alt="A floating island with a tree and a hut, guarded by a golden shield and an eye">
+    </section>
+
+    <div class="landing-main">
+        <section id="how" class="steps" aria-labelledby="how-title">
+            <h2 id="how-title" class="visually-hidden">How it works</h2>
+            <article class="card step">
+                <div class="step-picture picture-chat" aria-hidden="true">
+                    <img src="/css/img/hills.svg" alt="">
+                    <div class="chat">
+                        <i>TotallyNotAScam:</i> free coins, add me on discord
+                        <div><strong class="chat-title">HIGH RISK MESSAGE</strong><b>TotallyNotAScam</b> | <strong>72</strong><br><em>[review]</em> <em>[info]</em></div>
+                    </div>
+                </div>
+                <div class="step-text">
+                    <h3><span>1</span>The mod warns you</h3>
+                    <p>ScamScreener checks incoming chat on your own computer and points out messages that look like a scam.</p>
+                </div>
+            </article>
+            <article class="card step">
+                <div class="step-picture picture-sort" aria-hidden="true">
+                    <div class="picture-card">
+                        <div class="picture-line"><span>hey, want free coins?</span><span class="chip chip-blue">Context</span></div>
+                        <div class="picture-line"><span>add me on discord</span><span class="chip chip-orange">Signal</span></div>
+                        <div class="picture-line"><span>anyone up for a dungeon?</span><span class="chip">Excluded</span></div>
+                        <div class="picture-choice"><span class="is-chosen">Risk</span><span>Safe</span><span>Dismiss</span></div>
+                    </div>
+                </div>
+                <div class="step-text">
+                    <h3><span>2</span>You sort the case</h3>
+                    <p>Open the review, tag what gave it away and save the case as risk or safe.</p>
+                </div>
+            </article>
+            <article class="card step">
+                <div class="step-picture picture-share" aria-hidden="true">
+                    <img src="/css/img/mark-training.svg" alt="">
+                    <div class="picture-card">
+                        <div class="picture-done">{{ ui.icon("check") }}132 cases shared, thank you!</div>
+                        <span class="picture-bar"></span>
+                    </div>
+                </div>
+                <div class="step-text">
+                    <h3><span>3</span>You share it</h3>
+                    <p>Press Upload in the mod, no account needed. With an approved account you can also send your file here.</p>
+                </div>
+            </article>
+        </section>
+
+        <section id="prices" class="prices">
+            <div class="prices-text">
+                <img src="/css/img/mark-market.svg" alt="" width="72" height="72">
+                <h2>Check the price before you buy</h2>
+                <p>MarketGuard Hub lists the cheapest Buy It Now offers on Hypixel SkyBlock next to their usual price. It is open to everyone, without an account.</p>
+                <a class="btn" href="/market/">Open MarketGuard Hub</a>
+            </div>
+            <div class="card">
+                <table class="list">
+                    <thead>
+                    <tr><th scope="col">Item</th><th scope="col" class="num">Price</th><th scope="col">Against the 7-day average</th></tr>
+                    </thead>
+                    <tbody>
+                    {{ price_row("Juju Shortbow", "21.9M", -16) }}
+                    {{ price_row("Bonzo's Staff", "1.38M", -11) }}
+                    {{ price_row("Necron's Chestplate", "139M", -8) }}
+                    {{ price_row("Hyperion", "1.42B", -4) }}
+                    {{ price_row("Livid Dagger", "7.4M", 4) }}
+                    </tbody>
+                </table>
+                <p>Example prices. The hub shows the live ones.</p>
+            </div>
+        </section>
+
+        <section id="data" class="data">
+            <h2>What happens with your data</h2>
+            <ul>
+                <li>
+                    <span class="data-icon">{{ ui.icon("up") }}</span>
+                    <h3>You decide what you share</h3>
+                    <p>The mod never uploads on its own. Cases are only sent when you press Upload.</p>
+                </li>
+                <li>
+                    <span class="data-icon">{{ ui.icon("shield") }}</span>
+                    <h3>Player IDs stay out</h3>
+                    <p>UUIDs are removed before the upload. Names can still appear inside a chat line.</p>
+                </li>
+                <li>
+                    <span class="data-icon">{{ ui.icon("trash") }}</span>
+                    <h3>Yours to take back</h3>
+                    <p>Once signed in you can export your data by email, or delete uploads and your account.</p>
+                </li>
+            </ul>
+            <a href="/privacy">Read the privacy notice</a>
+        </section>
+
+        <section class="call">
+            <h2>Got a chat that smelled like a scam?</h2>
+            <p>Send it in. It might save the next player their coins.</p>
+            <a class="btn btn-gold btn-big" href="/login">Sign in and share</a>
+        </section>
     </div>
-    <div class="public-section-grid">
-        <article class="public-section-panel">
-            <h3>Hierarchy first</h3>
-            <p>Primary tasks surface early. Secondary reference material and destructive actions are visually separated instead of fighting for equal weight.</p>
-        </article>
-        <article class="public-section-panel">
-            <h3>Operational trust</h3>
-            <p>Neutral surfaces, lower-radius components, stronger typographic structure, and explicit status treatment replace the older bubbly look.</p>
-        </article>
-    </div>
-</section>
+</main>
 {% endblock %}

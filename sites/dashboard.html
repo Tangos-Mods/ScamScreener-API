@@ -1,116 +1,77 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
+{% from "_upload_box.html" import upload_box %}
 
-{% block shell_mode %}app{% endblock %}
 {% block title %}Training Hub Overview{% endblock %}
-{% block page_eyebrow %}Workspace Overview{% endblock %}
-{% block page_title %}Your Case Contributions{% endblock %}
-{% block page_intro %}Start with the next upload, review recent activity, or move to account controls when you need a security or privacy action.{% endblock %}
-{% block page_actions %}
-    <a class="btn btn-primary" href="/dashboard/uploads">Upload Cases</a>
-    <a class="btn btn-outline-primary" href="/account/security">Account Settings</a>
+
+{% block clouds %}{% endblock %}
+
+{% block page_head %}
+<header class="welcome">
+    <div>
+        <h1>Welcome back, {{ current_user.username }}</h1>
+        <p>Every chat you share helps ScamScreener recognise scams a little earlier.</p>
+        <dl class="figures">
+            <div><dt>Uploads</dt><dd>{{ uploads|length|int_grouped }}</dd></div>
+            <div><dt>Cases</dt><dd>{{ total_cases|int_grouped }}</dd></div>
+            <div><dt>Active sessions</dt><dd>{{ active_session_count }}</dd></div>
+        </dl>
+    </div>
+    <img class="float" src="/css/img/island-training.svg" width="640" height="520" alt="A floating island with a tree and a hut, guarded by a golden shield and an eye">
+</header>
 {% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-    </section>
-{% endif %}
+{{ upload_box(csrf_token, max_mb) }}
 
-<section class="overview-strip">
-    <article class="overview-stat">
-        <span>Uploads</span>
-        <strong>{{ uploads|length }}</strong>
-    </article>
-    <article class="overview-stat">
-        <span>Cases</span>
-        <strong>{{ total_cases }}</strong>
-    </article>
-    <article class="overview-stat">
-        <span>Active Sessions</span>
-        <strong>{{ active_session_count }}</strong>
-    </article>
-</section>
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Next step</p>
-            <h2>Upload new training data</h2>
-            <p class="section-copy">The main intake flow lives on a dedicated page so your history and security controls stay out of the way.</p>
+<div class="columns">
+    <section class="card main-column" aria-labelledby="latest-title">
+        <div class="card-head">
+            <h2 id="latest-title">Latest uploads</h2>
+            {% if recent_uploads %}<a href="/dashboard/uploads">See all</a>{% endif %}
         </div>
-    </div>
-    <div class="surface-actions">
-        <a class="btn btn-primary" href="/dashboard/uploads">Go to Uploads</a>
-        <a class="btn btn-outline-secondary" href="/account/security">Open Account Settings</a>
-    </div>
-</section>
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Recent activity</p>
-            <h2>Latest uploads</h2>
-        </div>
-        <a class="button-small" href="/dashboard/uploads">See full history</a>
-    </div>
-    <div class="table-shell">
-        <table class="table align-middle mb-0">
-            <thead>
-            <tr>
-                <th>ID</th>
-                <th>Created</th>
-                <th>File</th>
-                <th>Cases</th>
-                <th>Action</th>
-            </tr>
-            </thead>
-            <tbody>
-            {% if recent_uploads %}
+        {% if recent_uploads %}
+            <table class="list">
+                <thead>
+                <tr>
+                    <th scope="col" class="wide-only">ID</th>
+                    <th scope="col" class="wide-only">Created (UTC)</th>
+                    <th scope="col"><span class="wide-only">File</span><span class="narrow-only">Upload</span></th>
+                    <th scope="col" class="num">Cases</th>
+                    <th scope="col" class="num">Download</th>
+                </tr>
+                </thead>
+                <tbody>
                 {% for row in recent_uploads %}
+                    {% set day, _, time = (row.created_at|day_time).partition(", ") %}
                     <tr>
-                        <td>{{ row.id }}</td>
-                        <td>{{ row.created_at|datetime_utc }}</td>
-                        <td>{{ row.original_file_name }}</td>
-                        <td>{{ row.case_count }}</td>
-                        <td><a class="btn btn-outline-primary btn-sm" href="/dashboard/uploads/{{ row.id }}/download">Download</a></td>
+                        <td class="wide-only muted">{{ row.id }}</td>
+                        <td class="wide-only nowrap">{{ day }}, {{ time }}</td>
+                        <th scope="row">
+                            <span class="wide-only">{{ row.original_file_name }}</span>
+                            <span class="narrow-only nowrap">{{ day }}<span class="sub">{{ time }}, No. {{ row.id }}</span></span>
+                        </th>
+                        <td class="num"><strong>{{ row.case_count|int_grouped }}</strong></td>
+                        <td class="num"><a class="icon-btn" href="/dashboard/uploads/{{ row.id }}/download" aria-label="Download upload {{ row.id }}" title="Download">{{ ui.icon("down") }}</a></td>
                     </tr>
                 {% endfor %}
-            {% else %}
-                <tr><td colspan="5" class="table-empty">No uploads yet.</td></tr>
-            {% endif %}
-            </tbody>
-        </table>
-    </div>
-</section>
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Account</p>
-            <h2>Security and data controls</h2>
-            <p class="section-copy">Password changes, session revocation, data exports, and destructive account actions are grouped on one page.</p>
-        </div>
-    </div>
-    <div class="summary-grid">
-        <article class="summary-panel">
-            <p class="summary-panel-label">Data exports</p>
-            <strong class="summary-metric">{{ data_export_requests|length }}</strong>
-            <p>Review requests and trigger a fresh export from the account page.</p>
-        </article>
-        <article class="summary-panel">
-            <p class="summary-panel-label">Pending exports</p>
-            <strong class="summary-metric">{{ pending_export_count }}</strong>
-            <p>Queued or processing exports remain visible in the same settings surface.</p>
-        </article>
-    </div>
-    <div class="surface-actions">
-        <a class="btn btn-outline-primary" href="/account/security">Open Account Page</a>
-    </div>
-</section>
+                </tbody>
+            </table>
+        {% else %}
+            <div class="empty empty-start">
+                <img src="/css/img/island-training.svg" alt="" width="640" height="520">
+                <p><strong>No uploads yet</strong>Your first file will show up here.</p>
+            </div>
+        {% endif %}
+    </section>
+    <section class="card" aria-labelledby="account-title">
+        <h2 id="account-title">Your account</h2>
+        <ul class="facts">
+            <li><a href="/account/security">Linked sign-ins<strong>{{ linked_external_identities|map(attribute="provider_label")|unique|join(", ") or "None" }}</strong>{{ ui.icon("next") }}</a></li>
+            <li><a href="/account/clients">Linked clients<strong>{{ linked_client_identity_count }}</strong>{{ ui.icon("next") }}</a></li>
+            <li><a href="/account/privacy">Data exports<strong>{{ data_export_requests|length }}</strong>{{ ui.icon("next") }}</a></li>
+            <li><a href="/account/privacy">Pending exports<strong>{{ pending_export_count }}</strong>{{ ui.icon("next") }}</a></li>
+        </ul>
+        {% if email_exports_enabled %}<p>Data exports reach you by email as a ZIP file.</p>{% endif %}
+    </section>
+</div>
 {% endblock %}

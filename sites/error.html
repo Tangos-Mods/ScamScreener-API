@@ -1,0 +1,23 @@
+{% extends "public.html" %}
+
+{% set signed_in = request.state.user is defined and request.state.user %}
+{% set title = {403: "This is not for you", 404: "Nothing here", 429: "Slow down a moment"}.get(status_code, "That did not work") %}
+
+{% block title %}{{ title }} - Training Hub{% endblock %}
+
+{% block content %}
+<main id="main-content" class="login">
+    <img class="float" src="/css/img/island-training.svg" width="640" height="520" alt="">
+    <section class="card login-card">
+        <h1>{{ title }}</h1>
+        <p>{{ message if status_code != 404 or message != "Not Found" else "This page does not exist or has moved." }}</p>
+        {% if status_code != 404 %}<p>If you think this should have worked, go back, reload the page and try again.</p>{% endif %}
+        {% if signed_in %}
+            <a class="btn btn-gold" href="/dashboard">Back to your overview</a>
+        {% else %}
+            <a class="btn btn-gold" href="/">Back to the start page</a>
+        {% endif %}
+        <p class="muted small">Error {{ status_code }}</p>
+    </section>
+</main>
+{% endblock %}

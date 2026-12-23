@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from urllib.parse import urlencode
 from typing import Any
 
 from fastapi import Request
@@ -8,7 +7,14 @@ from fastapi.templating import Jinja2Templates
 
 from ..config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TrainingHubSettings
 from .access_policies import _access_policies
-from .admin_ops import _admin_audit_logs, _admin_cases, _admin_runs, _admin_users, _normalize_admin_case_sort
+from .admin_ops import (
+    _admin_audit_logs,
+    _admin_cases,
+    _admin_runs,
+    _admin_users,
+    _normalize_admin_case_sort,
+    _parse_admin_case_filter,
+)
 from .account_ops import _user_linked_client_identities
 from .content_scrubbing import (
     CONTENT_SCRUB_MATCH_MODES,
@@ -63,31 +69,6 @@ def _legal_context(settings: TrainingHubSettings) -> dict[str, Any]:
     }
 
 
-def _admin_case_sort_link(
-    filter_query: str,
-    current_sort_by: str,
-    current_sort_dir: str,
-    target_sort_by: str,
-) -> dict[str, str | bool]:
-    is_active = current_sort_by == target_sort_by
-    next_sort_dir = "desc" if is_active and current_sort_dir == "asc" else "asc"
-    params = {
-        "sort_by": target_sort_by,
-        "sort_dir": next_sort_dir,
-    }
-    if filter_query:
-        params["filter"] = filter_query
-    href = "/admin/cases?" + urlencode(params)
-    indicator = "↑" if is_active and current_sort_dir == "asc" else "↓" if is_active else "↕"
-    aria_sort = "ascending" if is_active and current_sort_dir == "asc" else "descending" if is_active else "none"
-    return {
-        "href": href,
-        "indicator": indicator,
-        "aria_sort": aria_sort,
-        "is_active": is_active,
-    }
-
-
 def _dashboard_context(
     request: Request,
     settings: TrainingHubSettings,
@@ -118,6 +99,7 @@ def _dashboard_context(
         "sessions": sessions,
         "data_export_requests": data_export_requests,
         "linked_client_identities": linked_client_identities,
+        "linked_external_identities": external_identities_for_user(settings, int(user["id"])),
         "total_cases": total_cases,
         "max_mb": settings.max_upload_bytes // (1024 * 1024),
         "email_exports_enabled": settings.outbound_email_enabled,
@@ -150,6 +132,7 @@ def _render_dashboard(
     active_action: str = "",
     action_values: dict[str, Any] | None = None,
     action_error: str = "",
+    upload_result: dict[str, Any] | None = None,
 ):
     template_map = {
         "overview": "dashboard.html",
@@ -170,6 +153,7 @@ def _render_dashboard(
         action_error=action_error,
     )
     context["dashboard_page"] = page
+    context["upload_result"] = upload_result
     return templates.TemplateResponse(request, template_name, context, status_code=status_code)
 
 
@@ -203,7 +187,6 @@ def _account_context(
             "pending_totp_enrollment": dict(pending_totp or {}),
             "external_auth_enabled": settings.external_auth_enabled,
             "external_auth_providers": external_auth_provider_options(settings),
-            "linked_external_identities": external_identities_for_user(settings, int(user["id"])),
             "admin_navigation_locked": bool(int(user.get("is_admin", 0)) == 1 and mfa_state.get("admin_setup_required")),
         }
     )
@@ -259,10 +242,11 @@ def _admin_context(
     error: str,
 ) -> dict[str, Any]:
     access_policies = _access_policies(settings.database_path)
-    case_filter_query = str(request.query_params.get("filter", "") or "").strip() if request.url.path == "/admin/cases" else ""
-    raw_case_sort_by = str(request.query_params.get("sort_by", "") or "").strip() if request.url.path == "/admin/cases" else ""
-    raw_case_sort_dir = str(request.query_params.get("sort_dir", "") or "").strip() if request.url.path == "/admin/cases" else ""
-    case_sort_by, case_sort_dir = _normalize_admin_case_sort(raw_case_sort_by, raw_case_sort_dir)
+    query = request.query_params if request.url.path == "/admin/cases" else {}
+    case_filter_query = " ".join(
+        [f"{key}:{query[key]}" for key in ("status", "label") if query.get(key)] + [query.get("filter", "")]
+    )
+    case_sort_by, case_sort_dir = _normalize_admin_case_sort(query.get("sort_by", ""), query.get("sort_dir", ""))
     users = [dict(row) for row in _admin_users(settings.database_path)]
     cases = [
         dict(row)
@@ -280,16 +264,6 @@ def _admin_context(
     admin_navigation_locked = bool(
         int(user.get("is_admin", 0)) == 1 and _user_requires_admin_mfa_setup(settings, int(user["id"]))
     )
-    case_sort_links = {
-        "id": _admin_case_sort_link(case_filter_query, case_sort_by, case_sort_dir, "id"),
-        "case_id": _admin_case_sort_link(case_filter_query, case_sort_by, case_sort_dir, "case_id"),
-        "status": _admin_case_sort_link(case_filter_query, case_sort_by, case_sort_dir, "status"),
-        "label": _admin_case_sort_link(case_filter_query, case_sort_by, case_sort_dir, "label"),
-        "outcome": _admin_case_sort_link(case_filter_query, case_sort_by, case_sort_dir, "outcome"),
-        "updated": _admin_case_sort_link(case_filter_query, case_sort_by, case_sort_dir, "updated"),
-        "mod_version": _admin_case_sort_link(case_filter_query, case_sort_by, case_sort_dir, "mod_version"),
-    }
-    clear_case_filter_href = "/admin/cases?" + urlencode({"sort_by": case_sort_by, "sort_dir": case_sort_dir})
     return {
         "request": request,
         "notice": notice,
@@ -298,11 +272,9 @@ def _admin_context(
         "csrf_token": getattr(request.state, "csrf_token", ""),
         "outbound_email_enabled": settings.outbound_email_enabled,
         "access_policies": access_policies,
-        "case_filter_query": case_filter_query,
+        "case_filter": _parse_admin_case_filter(case_filter_query),
         "case_sort_by": case_sort_by,
         "case_sort_dir": case_sort_dir,
-        "case_sort_links": case_sort_links,
-        "clear_case_filter_href": clear_case_filter_href,
         "monitoring": _monitoring_snapshot(settings),
         "users": users,
         "cases": cases,

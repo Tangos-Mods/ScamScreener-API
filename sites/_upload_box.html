@@ -1,0 +1,45 @@
+{% import "_ui.html" as ui %}
+
+{% macro upload_box(csrf_token, max_mb) %}
+<section class="card upload" aria-label="Upload cases">
+    <form class="drop" method="post" action="/dashboard/upload" enctype="multipart/form-data" data-state="idle" data-max-bytes="{{ max_mb * 1024 * 1024 }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <span class="tile">{{ ui.icon("up") }}</span>
+        <div class="drop-text" aria-live="polite">
+            <strong>Drop your training-cases-v2.jsonl here</strong>
+            <span>Or pick it from your computer. Up to {{ max_mb }} MB per file.</span>
+            <div class="drop-progress" aria-hidden="true"></div>
+        </div>
+        <input id="training_file" class="visually-hidden" type="file" name="training_file" accept=".jsonl,.ndjson,text/plain,application/json" required>
+        <label class="btn btn-gold drop-pick" for="training_file">Choose file</label>
+        <button type="submit" class="btn btn-gold drop-send">Upload file</button>
+        <button type="button" class="btn drop-reset">Remove</button>
+    </form>
+</section>
+{% endmacro %}
+
+{% macro upload_result_box(result) %}
+{% set held = result.quarantined_case_count|default(0) %}
+{% if result.error %}
+    {% set state, icon_name, title, text = "error", "warn", "Nothing was uploaded", result.error %}
+{% elif result.status == "duplicate" %}
+    {% set state, icon_name, title, text = "same", "doc", "You already uploaded this file", "It is upload " ~ result.upload_id ~ " in your list." %}
+{% else %}
+    {% set state = "held" if held else "done" %}
+    {% set icon_name = "shield" if held else "check" %}
+    {% set title = result.accepted_case_count|int_grouped ~ " of " ~ result.case_count|int_grouped ~ " cases accepted" %}
+    {% set text %}
+        Upload {{ result.upload_id }}: {{ result.inserted_cases|int_grouped }} new {{ "case" if result.inserted_cases == 1 else "cases" }}
+        {%- if result.updated_cases %}, {{ result.updated_cases|int_grouped }} updated{% endif %}
+        {%- if result.skipped_rejected_cases %}, {{ result.skipped_rejected_cases|int_grouped }} skipped because a moderator rejected them before{% endif %}.
+        {% if held %}{{ held|int_grouped }} {{ "case was" if held == 1 else "cases were" }} held back by the content filter.{% else %}Thank you!{% endif %}
+    {% endset %}
+{% endif %}
+<section class="card upload" aria-label="Upload cases">
+    <div class="drop" data-state="{{ state }}" role="{{ 'alert' if state == 'error' else 'status' }}">
+        <span class="tile">{{ ui.icon(icon_name) }}</span>
+        <div class="drop-text"><strong>{{ title }}</strong><span>{{ text }}</span></div>
+        <a class="btn" href="/dashboard/uploads">{{ "Choose another file" if state == "error" else "Upload another file" }}</a>
+    </div>
+</section>
+{% endmacro %}

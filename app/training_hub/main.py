@@ -10,13 +10,17 @@ from urllib.parse import urlsplit
 
 from fastapi.concurrency import run_in_threadpool
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import PlainTextResponse, RedirectResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from ..asset_version import asset_version
 from .http.live_api_metrics import LiveApiRequestMetrics
 from .http.persistent_api_metrics import PersistentApiMetricsRecorder
 from .http.rate_limit import _DatabaseRateLimiter, _rate_limit_identity, _rate_limit_rule
@@ -29,7 +33,7 @@ from .core.hub_core import (
     _process_next_data_export_request,
     _run_retention_cleanup,
 )
-from .core.common import _format_integer_grouped, _format_utc_timestamp
+from .core.common import _format_day_time, _format_file_size, _format_integer_grouped, _format_utc_timestamp
 from .core.mfa import _user_requires_admin_mfa_setup
 from .routes import register_admin_routes, register_public_routes
 from .config.settings import CSRF_COOKIE_NAME, TrainingHubSettings
@@ -176,12 +180,34 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
     app.state.settings = settings
     app.state.templates = Jinja2Templates(directory=str(base_dir / "sites"))
     app.state.templates.env.filters["datetime_utc"] = _format_utc_timestamp
+    app.state.templates.env.filters["day_time"] = _format_day_time
+    app.state.templates.env.filters["file_size"] = _format_file_size
     app.state.templates.env.filters["int_grouped"] = _format_integer_grouped
+    app.state.templates.env.globals["asset_version"] = asset_version(base_dir)
     app.state.rate_limiter = _DatabaseRateLimiter(settings.database_path)
     app.state.live_api_metrics = LiveApiRequestMetrics()
     app.state.persistent_api_metrics = PersistentApiMetricsRecorder(settings.database_path)
     app.mount("/css", StaticFiles(directory=str(base_dir / "css")), name="css")
     app.mount("/js", StaticFiles(directory=str(base_dir / "js")), name="js")
+
+    def _error_response(request: Request, status_code: int, message: str) -> Response:
+        """People get a page, the mod and other API clients keep their short answers."""
+        if request.url.path.startswith("/api/"):
+            return PlainTextResponse(message, status_code=status_code)
+        context = {"status_code": status_code, "message": message}
+        return app.state.templates.TemplateResponse(request, "error.html", context, status_code=status_code)
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exception: HTTPException) -> Response:
+        if request.url.path.startswith("/api/"):
+            return await http_exception_handler(request, exception)
+        return _error_response(request, exception.status_code, str(exception.detail))
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exception: RequestValidationError) -> Response:
+        if request.url.path.startswith("/api/"):
+            return await request_validation_exception_handler(request, exception)
+        return _error_response(request, 422, "The request was incomplete or had an unexpected value.")
 
     async def _persistent_api_metrics_worker() -> None:
         while True:
@@ -214,7 +240,7 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
             return _apply_security_headers(redirect, settings.enforce_https, request.url.path)
 
         if settings.enforce_origin_check and not _is_same_origin_post(request, settings):
-            rejected = PlainTextResponse("Invalid request origin.", status_code=403)
+            rejected = _error_response(request, 403, "Invalid request origin.")
             _apply_no_store_headers(rejected, request)
             return _apply_security_headers(rejected, settings.enforce_https, request.url.path)
 
@@ -265,7 +291,7 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
                         window_seconds,
                     )
                     if not allowed:
-                        limited = PlainTextResponse("Too many requests.", status_code=429)
+                        limited = _error_response(request, 429, "Too many requests.")
                         limited.headers["Retry-After"] = str(retry_after)
                         if set_csrf_cookie:
                             limited.set_cookie(
