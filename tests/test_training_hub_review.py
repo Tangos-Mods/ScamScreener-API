@@ -51,11 +51,17 @@ def _review(hub: Hub, case_id: str, *, status: str, label: str | None = None) ->
     _update_training_case_status(hub.settings.database_path, case_db_id, status=status)
 
 
-def _bundled_cases(hub: Hub, owner: int) -> list[str]:
+def _bundle(hub: Hub, owner: int) -> list[dict]:
     result = _run_training_pipeline(hub.settings, owner)
     assert result["status"] == "prepared", result
-    bundle_path = Path(hub.scalar("SELECT bundle_path FROM training_runs WHERE id = ?", (result["run_id"],)))
-    return [json.loads(line)["caseId"] for line in bundle_path.read_text(encoding="utf-8").splitlines()]
+    run = hub.rows("SELECT bundle_path, case_count FROM training_runs WHERE id = ?", (result["run_id"],))[0]
+    cases = [json.loads(line) for line in Path(run["bundle_path"]).read_text(encoding="utf-8").splitlines()]
+    assert int(run["case_count"]) == len(cases)
+    return cases
+
+
+def _bundled_cases(hub: Hub, owner: int) -> list[str]:
+    return [case["caseId"] for case in _bundle(hub, owner)]
 
 
 def test_sending_a_reviewed_case_again_keeps_the_review(hub: Hub) -> None:
@@ -79,6 +85,47 @@ def test_changed_content_needs_a_new_review(hub: Hub) -> None:
     case = _case(hub, "case-1")
     assert (case["status"], case["label"]) == ("submitted", "risk")
     assert "a different chat" in case["payload_json"]
+
+
+@pytest.mark.parametrize("status", ["approved", "rejected"])
+def test_a_review_stays_when_only_the_export_format_changes(hub: Hub, status: str) -> None:
+    _upload(hub, case_payload("case-1", label="risk"), case_payload("case-2", label="risk"))
+    _review(hub, "case-1", status=status, label="safe")
+
+    # A new release of the mod exports one more field for every message.
+    newer = [case_payload("case-1", label="risk"), case_payload("case-2", label="risk")]
+    for case in newer:
+        case["caseData"]["messages"][0]["mappingIds"] = ["stage.rule:rule.link"]
+    result = _upload(hub, *newer)
+
+    case = _case(hub, "case-1")
+    assert (case["status"], case["label"]) == (status, "safe")
+    assert "rule.link" in case["payload_json"]
+    assert int(case["source_upload_id"]) == int(result["upload_id"])
+    assert (_case(hub, "case-2")["status"], _case(hub, "case-2")["label"]) == ("submitted", "risk")
+
+
+def test_a_new_verdict_of_the_player_does_not_replace_a_corrected_label(hub: Hub) -> None:
+    _upload(hub, case_payload("case-1", label="risk"), case_payload("case-2", label="risk"))
+    _review(hub, "case-1", status="approved", label="safe")
+    _review(hub, "case-2", status="approved")
+
+    _upload(hub, case_payload("case-1", label="ignored"), case_payload("case-2", label="ignored"))
+
+    assert (_case(hub, "case-1")["status"], _case(hub, "case-1")["label"]) == ("approved", "safe")
+    # Nobody has corrected this label. The approval was for the old one, so the case has to be reviewed again.
+    assert (_case(hub, "case-2")["status"], _case(hub, "case-2")["label"]) == ("submitted", "ignored")
+
+
+def test_a_rejected_case_does_not_return_with_another_verdict(hub: Hub) -> None:
+    owner = hub.add_user("owner", admin=True)
+    _upload(hub, case_payload("case-1", label="risk"), case_payload("case-2"))
+    _review(hub, "case-1", status="rejected")
+
+    _upload(hub, case_payload("case-1", label="safe"), case_payload("case-2"))
+
+    assert _case(hub, "case-1")["status"] == "rejected"
+    assert _bundled_cases(hub, owner) == ["case-2"]
 
 
 def test_other_clients_cannot_replace_a_case(hub: Hub) -> None:
@@ -311,6 +358,116 @@ def test_deleted_rejected_content_is_not_part_of_new_bundles(hub: Hub) -> None:
     _delete_rejected_training_case_content(hub.settings.database_path)
 
     assert _bundled_cases(hub, owner) == ["case-2"]
+
+
+def test_a_deleted_case_returns_with_the_next_changed_file(hub: Hub) -> None:
+    """The mod sends its complete file again as soon as it has a new case. Only "Delete Rejected" blocks one."""
+    _upload(hub, case_payload("case-1"), case_payload("case-2"))
+    _delete_training_case(hub.settings.database_path, int(_case(hub, "case-1")["id"]))
+
+    assert _upload(hub, case_payload("case-1"), case_payload("case-2"))["status"] == "duplicate"
+    assert hub.rows("SELECT id FROM training_cases WHERE case_id = 'case-1'") == []
+
+    _upload(hub, case_payload("case-1"), case_payload("case-2"), case_payload("case-3"))
+    assert _case(hub, "case-1")["status"] == "submitted"
+
+
+def test_rejected_cases_are_not_part_of_new_bundles(hub: Hub) -> None:
+    owner = hub.add_user("owner", admin=True)
+    _upload(hub, case_payload("case-1"), case_payload("case-2"), case_payload("case-3"))
+    _review(hub, "case-1", status="rejected")
+    _review(hub, "case-2", status="approved")
+
+    # Cases that nobody has reviewed yet are included.
+    assert _bundled_cases(hub, owner) == ["case-2", "case-3"]
+
+
+def test_a_bundle_without_any_case_is_not_built(hub: Hub) -> None:
+    owner = hub.add_user("owner", admin=True)
+    _upload(hub, case_payload("case-1"))
+    _review(hub, "case-1", status="rejected")
+
+    result = _run_training_pipeline(hub.settings, owner)
+
+    assert (result["status"], result["run_id"]) == ("failed", None)
+    assert list(hub.settings.bundles_dir.iterdir()) == []
+
+
+def test_every_case_is_in_a_bundle_once_in_its_current_version(hub: Hub) -> None:
+    owner = hub.add_user("owner", admin=True)
+    _upload(hub, case_payload("case-1", "first version"), case_payload("case-2"))
+    _upload(hub, case_payload("case-1", "second version"), case_payload("case-2"), case_payload("case-3"))
+    _upload(hub, case_payload("case-1", "version of somebody else"), client_id="client-2")
+
+    cases = _bundle(hub, owner)
+
+    assert [case["caseId"] for case in cases] == ["case-1", "case-2", "case-3"]
+    assert cases[0]["caseData"]["messages"][0]["text"] == "second version"
+
+
+def test_cases_of_expired_uploads_are_not_part_of_new_bundles(hub: Hub) -> None:
+    owner = hub.add_user("owner", admin=True)
+    expired = _upload(hub, case_payload("case-1"))
+    _upload(hub, case_payload("case-2"), client_id="client-2")
+    hub.execute("UPDATE uploads SET created_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", (expired["upload_id"],))
+    _run_retention_cleanup(hub.settings)
+
+    assert _bundled_cases(hub, owner) == ["case-2"]
+
+
+def _supervised_case(case_id: str, label: str) -> dict:
+    """A case as the mod writes it: target and hints follow from the verdict."""
+    case = case_payload(case_id, label=label)
+    weight = {"risk": 2, "safe": -2}[label]
+    case["supervision"] = {
+        "contextStage": {"targetLabel": label, "signalMessageIndices": [0], "targetSignalTagIds": ["middleman-claim"]},
+        "fixedStageCalibrations": [
+            {
+                "mappingId": "stage.rule:rule.link",
+                "action": "increase" if weight > 0 else "decrease",
+                "strength": "strong",
+                "weightDeltaHint": weight,
+                "becauseMessageIndices": [0],
+            }
+        ],
+    }
+    return case
+
+
+def test_a_corrected_label_reaches_the_bundle_without_contradictions(hub: Hub) -> None:
+    owner = hub.add_user("owner", admin=True)
+    corrected, confirmed = _supervised_case("case-1", "risk"), _supervised_case("case-2", "risk")
+    _upload(hub, corrected, confirmed)
+    _review(hub, "case-1", status="approved", label="safe")
+    _review(hub, "case-2", status="approved", label="risk")
+
+    bundled = _bundle(hub, owner)
+
+    corrected["caseData"]["label"] = "safe"
+    corrected["supervision"]["contextStage"]["targetLabel"] = "safe"
+    corrected["supervision"]["fixedStageCalibrations"] = []
+    assert bundled == [corrected, confirmed]
+    # The upload itself stays as it was sent.
+    assert '"label":"risk"' in _case(hub, "case-1")["payload_json"]
+
+
+def test_a_label_corrected_and_put_back_changes_nothing_in_the_bundle(hub: Hub) -> None:
+    owner = hub.add_user("owner", admin=True)
+    case = _supervised_case("case-1", "risk")
+    _upload(hub, case)
+    for label in ("safe", "risk"):
+        _update_training_case_label(hub.settings.database_path, int(_case(hub, "case-1")["id"]), label=label)
+
+    assert _bundle(hub, owner) == [case]
+
+
+@pytest.mark.parametrize("change", [{"supervision": "text"}, {"supervision": {"contextStage": 1}}, {"caseData": {}}])
+def test_a_label_can_be_corrected_on_incomplete_cases(hub: Hub, change: dict) -> None:
+    owner = hub.add_user("owner", admin=True)
+    _upload(hub, {**case_payload("case-1", label="risk"), **change})
+    _update_training_case_label(hub.settings.database_path, int(_case(hub, "case-1")["id"]), label="safe")
+
+    assert [case["caseData"]["label"] for case in _bundle(hub, owner)] == ["safe"]
 
 
 def test_approving_and_rejecting_at_once_has_one_winner(hub: Hub) -> None:

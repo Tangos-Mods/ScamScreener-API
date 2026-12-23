@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from ..infra import db as sqlite3
 from ..config.settings import TRAINING_FORMAT, TRAINING_SCHEMA_VERSION, TrainingHubSettings
 
+from .admin_ops import CORRECTED_CASE_LABELS, _normalize_case_messages
 from .common import _now_utc_iso
 
 CLIENT_ID_MAX_LENGTH = 128
@@ -27,6 +28,8 @@ _CASE_MAX_GROWTH = 12
 # Cases of the mod have about six levels. The JSON encoder and the scrub rules recurse.
 _CASE_MAX_NESTING = 100
 _CASE_BATCH_SIZE = 200
+# One case can have a megabyte, so load the content of only a few at once.
+_CASE_CONTENT_BATCH_SIZE = 50
 # JSON strings may contain U+0085, U+2028 and similar characters unescaped, so str.splitlines() would cut
 # through the middle of a case. Only real line breaks separate cases.
 _CASE_LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
@@ -110,6 +113,46 @@ def _extract_case_fields(payload: dict[str, Any]) -> tuple[str, str, list[str]]:
         raw_tags = []
     tags = [str(value).strip() for value in raw_tags if str(value).strip()]
     return label, outcome, tags
+
+
+def _load_case(payload_json: str) -> dict[str, Any]:
+    """Return a stored case, or nothing when its content cannot be read."""
+    try:
+        payload = json.loads(payload_json)
+    except (ValueError, RecursionError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _corrected_label(label: str, payload: dict[str, Any]) -> str:
+    """Return the label an admin has set, or nothing when the case still has the label of its upload."""
+    normalized = label.strip().lower()
+    uploaded = _extract_case_fields(payload)[0].lower()
+    return normalized if normalized in CORRECTED_CASE_LABELS and normalized != uploaded else ""
+
+
+def _review_of_new_version(case: sqlite3.Row, stored_payload_json: str, payload: dict[str, Any]) -> tuple[str, str]:
+    """Return status and label of a case when its content is replaced.
+
+    An admin judges the chat. As long as that is the same, the decision holds: a corrected label stays and a
+    rejected case stays rejected, also when a new release of the mod exports more fields. An approval does not
+    cover another verdict of the player, and nobody has judged a different chat yet.
+    """
+    label = _extract_case_fields(payload)[0]
+    stored_payload = _load_case(stored_payload_json)
+    if _message_texts(stored_payload) != _message_texts(payload):
+        return "submitted", label
+    status, stored_label = str(case["status"]), str(case["label"])
+    corrected = _corrected_label(stored_label, stored_payload)
+    if status == "approved" and not corrected and label != stored_label:
+        return "submitted", label
+    return status, corrected or label
+
+
+def _message_texts(payload: dict[str, Any]) -> list[str]:
+    case_data = payload.get("caseData")
+    messages = case_data.get("messages") if isinstance(case_data, dict) else None
+    return [message["text"] for message in _normalize_case_messages(messages)]
 
 
 def _normalize_client_id(value: str) -> str:
@@ -208,8 +251,9 @@ def _ingest_cases_from_upload(
     """Index the cases of an upload and bring the reviewed cases up to date.
 
     The mod always sends its complete file, so most cases are already known. Unchanged ones keep their review,
-    including a label an admin corrected. New content for a known caseId needs a new review. It is ignored
-    when it comes from somebody else, who must not be able to replace a case they did not submit.
+    including a label an admin corrected. New content for a known caseId needs a new review when the chat or the
+    approved verdict has changed. It is ignored when it comes from somebody else, who must not be able to
+    replace a case they did not submit.
 
     Returns the number of new, already known and skipped (deleted by an admin) cases.
     """
@@ -231,7 +275,7 @@ def _ingest_cases_from_upload(
         )
         accepted: dict[str, dict[str, Any]] = {}
         new_rows: list[tuple[Any, ...]] = []
-        changed_rows: list[tuple[Any, ...]] = []
+        changed: list[tuple[sqlite3.Row, dict[str, Any]]] = []
         unchanged_ids: list[int] = []
         for case_id, payload in batch:
             existing = rows_by_case_id.get(case_id)
@@ -264,9 +308,7 @@ def _ingest_cases_from_upload(
             if stored_payloads.get(int(existing["id"])) == payload_json:
                 unchanged_ids.append(int(existing["id"]))
             else:
-                changed_rows.append(
-                    (now, "submitted", label, outcome, _json_dumps(tags), upload_id, payload_json, int(existing["id"]))
-                )
+                changed.append((existing, payload))
 
         _upsert_upload_case_entries(connection, int(upload_id), list(accepted.values()))
         inserted += len(new_rows)
@@ -288,14 +330,8 @@ def _ingest_cases_from_upload(
             """,
             new_rows,
         )
-        connection.executemany(
-            """
-            UPDATE training_cases
-            SET updated_at = ?, status = ?, label = ?, outcome = ?, tag_ids_json = ?, source_upload_id = ?, payload_json = ?
-            WHERE id = ?
-            """,
-            changed_rows,
-        )
+        for changed_batch in _batches(changed, _CASE_CONTENT_BATCH_SIZE):
+            _replace_case_content(connection, changed_batch, updated_at=now, source_upload_id=upload_id)
         if unchanged_ids:
             connection.execute(
                 f"""
@@ -306,6 +342,45 @@ def _ingest_cases_from_upload(
             )
 
     return inserted, known, skipped_rejected
+
+
+def _replace_case_content(
+    connection, new_versions: list[tuple[sqlite3.Row, dict[str, Any]]], *, updated_at: str, source_upload_id: int
+) -> None:
+    """Store new versions of locked cases. The caller limits their number, because old versions are loaded too."""
+    # A case that waits for its review with the same label stays that way, whatever its old content was.
+    reviewed = [
+        int(case["id"])
+        for case, payload in new_versions
+        if str(case["status"]) != "submitted" or str(case["label"]) != _extract_case_fields(payload)[0]
+    ]
+    stored_payloads = _stored_payloads(connection, reviewed)
+    rows = []
+    for case, payload in new_versions:
+        label, outcome, tags = _extract_case_fields(payload)
+        status = "submitted"
+        if int(case["id"]) in stored_payloads:
+            status, label = _review_of_new_version(case, stored_payloads[int(case["id"])], payload)
+        rows.append(
+            (
+                updated_at,
+                status,
+                label,
+                outcome,
+                _json_dumps(tags),
+                source_upload_id,
+                _json_dumps(payload),
+                int(case["id"]),
+            )
+        )
+    connection.executemany(
+        """
+        UPDATE training_cases
+        SET updated_at = ?, status = ?, label = ?, outcome = ?, tag_ids_json = ?, source_upload_id = ?, payload_json = ?
+        WHERE id = ?
+        """,
+        rows,
+    )
 
 
 def _lock_training_cases(connection, case_ids: list[str]) -> dict[str, sqlite3.Row]:
@@ -325,7 +400,7 @@ def _lock_training_cases(connection, case_ids: list[str]) -> dict[str, sqlite3.R
     rows = connection.execute(
         f"""
         SELECT id, case_id, created_at, content_deleted_at, created_by_user_id, created_by_client_identity_id,
-               source_upload_id, LENGTH(payload_json) AS payload_length
+               source_upload_id, status, label, LENGTH(payload_json) AS payload_length
         FROM training_cases
         WHERE id IN ({", ".join("?" for _ in ids)})
         ORDER BY id

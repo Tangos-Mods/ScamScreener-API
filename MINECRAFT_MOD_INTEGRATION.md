@@ -206,7 +206,7 @@ Optional but safe to include:
 
 - `supervision.fixedStageCalibrations`
 
-The current server stores and exports submitted cases as-is, unless an admin-configured content-scrubbing rule matches somewhere in a case during ingestion. Matching cases are discarded from normal ingestion and written to server-side quarantine so admins can export the false positives as a separate bundle for mod tuning. Several pages derive their visible values from these exact fields. If a field is missing, the upload still succeeds; the page simply cannot render that value.
+The current server stores submitted cases as-is, unless an admin-configured content-scrubbing rule matches somewhere in a case during ingestion. Matching cases are discarded from normal ingestion and written to server-side quarantine so admins can export the false positives as a separate bundle for mod tuning. Several pages derive their visible values from these exact fields. If a field is missing, the upload still succeeds; the page simply cannot render that value.
 
 ## Field-by-field contract
 
@@ -488,9 +488,16 @@ These rules affect how the mod should serialize and resend files.
 - If a different client ID uploads the same cases, the upload is still accepted for that client ID. It is only linked internally as a duplicate of the first upload.
 - Case updates are keyed by `caseId`.
 - An unchanged case keeps its review. This includes a label that an admin corrected, so sending the complete file every time is fine.
-- Changed content for a known `caseId` replaces the stored case, which then needs a new review. Only the client ID that submitted the case first can change it, or another one linked to the same account. The server keeps its version when the change comes from somebody else.
+- Changed content for a known `caseId` replaces the stored case. It needs a new review when the text of a message changed, or when the case was approved with another label. A corrected label and a rejection stay as long as the chat is the same, for example when a new release of the mod exports more fields. Only the client ID that submitted the case first can change it, or another one linked to the same account. The server keeps its version when the change comes from somebody else.
 - A file that equals an older upload of the same client ID still returns `status=duplicate`, but its cases are applied again when a later upload had changed them. Taking back a change in the mod therefore reaches the server.
 - Do not include the same `caseId` multiple times in one file. Only the last line of that case counts.
+
+Training bundles are built from the stored cases, not from the uploaded files:
+
+- Every `caseId` occurs once, in its current version. Rejected and deleted cases are left out. Cases that nobody has reviewed yet are included.
+- When an admin corrected the label, `caseData.label` and `supervision.contextStage.targetLabel` have the corrected label. `supervision.fixedStageCalibrations` is empty for these cases, because the hints followed from the old label.
+- All other cases are written exactly as they are stored.
+- A case that an admin deleted comes back as a new case with the next changed file that still contains it. Cases removed with "Delete Rejected" do not come back.
 
 If you want stable duplicate behavior, serialize JSON deterministically and keep line ordering stable.
 

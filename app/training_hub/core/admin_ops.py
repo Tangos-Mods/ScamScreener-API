@@ -17,6 +17,8 @@ _ADMIN_CASE_DISPLAY_RE = re.compile(
 )
 _SCAMSCREENER_USER_AGENT_RE = re.compile(r"^ScamScreener/(?P<mod>[^+\s]+)\+(?P<mc>[^\s]+)$", re.IGNORECASE)
 _ADMIN_CASE_FILTER_TOKEN_RE = re.compile(r"(?i)\b(?P<key>status|label):(?P<value>[^\s]+)")
+# The labels an admin can give a case.
+CORRECTED_CASE_LABELS = frozenset({"safe", "risk"})
 _ADMIN_CASE_SORT_COLUMNS = {
     "id": "c.id",
     "case_id": "LOWER(c.case_id)",
@@ -548,7 +550,7 @@ def _update_training_case_label(
     label: str,
 ) -> dict[str, Any] | None:
     normalized_label = str(label or "").strip().lower()
-    if normalized_label not in {"safe", "risk"}:
+    if normalized_label not in CORRECTED_CASE_LABELS:
         raise ValueError(f"Unsupported case label: {label}")
 
     def _update(connection) -> dict[str, Any] | None:

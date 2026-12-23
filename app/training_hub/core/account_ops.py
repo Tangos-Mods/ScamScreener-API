@@ -11,11 +11,14 @@ from ..infra import db as sqlite3
 from .common import _is_path_within, _now_utc_iso
 from .stored_files import _delete_unreferenced_payload_files
 from .training_data import (
+    _CASE_CONTENT_BATCH_SIZE,
     _case_id,
     _is_tombstoned_case,
+    _load_case,
     _lock_training_cases,
     _normalize_client_id,
     _parse_training_cases,
+    _review_of_new_version,
     _upsert_upload_case_entries,
 )
 
@@ -600,37 +603,33 @@ def _rebuild_training_cases(
 
 
 def _restore_case_content(connection, training_case_ids_by_entry: dict[int, int]) -> None:
-    """Give each case the content of its upload entry. A case whose content changes has to be reviewed again."""
-    # One case can have a megabyte, so load only a few at once.
-    for batch in _batched(training_case_ids_by_entry, 50):
+    """Give each case the content of its upload entry. A review only stays when it also fits that content."""
+    for batch in _batched(training_case_ids_by_entry, _CASE_CONTENT_BATCH_SIZE):
         case_ids = tuple(training_case_ids_by_entry[entry_id] for entry_id in batch)
         current = {
-            int(row["id"]): str(row["payload_json"])
+            int(row["id"]): row
             for row in connection.execute(
-                f"SELECT id, payload_json FROM training_cases WHERE id IN ({_placeholders(len(case_ids))})", case_ids
+                f"SELECT id, status, label, payload_json FROM training_cases WHERE id IN ({_placeholders(len(case_ids))})",
+                case_ids,
             ).fetchall()
         }
         entries = connection.execute(
-            f"SELECT id, label, outcome, tag_ids_json, payload_json FROM upload_cases WHERE id IN ({_placeholders(len(batch))})",
+            f"SELECT id, outcome, tag_ids_json, payload_json FROM upload_cases WHERE id IN ({_placeholders(len(batch))})",
             tuple(batch),
         ).fetchall()
         for entry in entries:
             row_id = training_case_ids_by_entry[int(entry["id"])]
-            if str(entry["payload_json"]) == current[row_id]:
+            case, payload_json = current[row_id], str(entry["payload_json"])
+            if payload_json == str(case["payload_json"]):
                 continue
+            status, label = _review_of_new_version(case, str(case["payload_json"]), _load_case(payload_json))
             connection.execute(
                 """
                 UPDATE training_cases
-                SET status = 'submitted', label = ?, outcome = ?, tag_ids_json = ?, payload_json = ?
+                SET status = ?, label = ?, outcome = ?, tag_ids_json = ?, payload_json = ?
                 WHERE id = ?
                 """,
-                (
-                    str(entry["label"]),
-                    str(entry["outcome"]),
-                    str(entry["tag_ids_json"]),
-                    str(entry["payload_json"]),
-                    row_id,
-                ),
+                (status, label, str(entry["outcome"]), str(entry["tag_ids_json"]), payload_json, row_id),
             )
 
 
