@@ -394,7 +394,8 @@ done
 
 Expected:
 
-- `/`, `/market/`, and `/api/v2/lowestbin` return `200`, `/hub` redirects to the login
+- `/market/` and `/api/v2/lowestbin` return `200`, `/hub` redirects to the login
+- `/` returns `200`, or `303` in releases without a start page
 - `/api/v1/ready` returns `200`, or `206` or `503` during the first minute
 - `/api/v1/health` and `/api/v1/metrics` return `403`. They only answer clients on the Docker network that ask Caddy directly, without the edge proxy
 - `/docs` returns `404` unless you explicitly enabled docs
