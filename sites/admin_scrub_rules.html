@@ -1,110 +1,94 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
+{% import "_ui.html" as ui %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Training Hub Admin Scrubbing{% endblock %}
-{% block page_eyebrow %}Admin Scrubbing{% endblock %}
-{% block page_title %}Content Scrubbing Rules{% endblock %}
-{% block page_intro %}Define phrases or regexes that should quarantine matching cases from future uploads before they enter normal case storage or training bundles. Quarantined raw cases remain available as a bundled admin download for mod tuning.{% endblock %}
-{% block page_actions %}
-    <a class="btn btn-outline-secondary" href="/admin">Back to Overview</a>
-{% endblock %}
+{% block title %}Training Hub Content filter{% endblock %}
+{% block page_title %}Content filter{% endblock %}
+{% block page_intro %}Holds back uploaded cases that should not end up in the training data.{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
+<div class="columns">
+    <section class="card card-stack main-column" aria-labelledby="add-title">
+        <h2 id="add-title">Add a rule</h2>
+        <p>Every new upload is checked against all rules, and every text in a case counts, not only the chat. If a rule matches, the whole case is held back. The other cases of the upload go through.</p>
+        {% if content_scrub_rules|length < content_scrub_rule_max_count %}
+            <form method="post" action="/admin/scrub-rules" class="form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <div class="rule-fields">
+                    <div>
+                        <label class="field">Text to look for
+                            <input id="pattern_text" class="input" type="text" name="pattern_text" maxlength="{{ content_scrub_pattern_max_length }}" autocomplete="off" spellcheck="false" aria-describedby="pattern-hint" required>
+                        </label>
+                        <p class="hint" id="pattern-hint">Upper and lower case matter, and so do spaces.</p>
+                    </div>
+                    <label class="field">Kind of match
+                        <select id="match_mode" class="input" name="match_mode" required>
+                            {% for mode in content_scrub_match_modes %}
+                                <option value="{{ mode }}"{% if mode == "contains" %} selected{% endif %}>{{ mode|replace("_", " ")|capitalize }}</option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                </div>
+                <div>
+                    <label class="check"><input type="checkbox" name="use_regex" value="1" aria-describedby="regex-hint">This is a regular expression</label>
+                    <p class="hint" id="regex-hint">The kind of match still counts. With “Exact”, for example, the expression has to cover a whole text, such as a complete chat message.</p>
+                </div>
+                <div class="form-actions"><button type="submit" class="btn btn-gold">Add rule</button></div>
+            </form>
+        {% else %}
+            <p class="empty">You have reached the limit of {{ content_scrub_rule_max_count }} rules. Delete one to add another.</p>
         {% endif %}
     </section>
-{% endif %}
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">New rule</p>
-            <h2>Create scrub rule</h2>
-        </div>
+    <section class="card card-stack" aria-labelledby="held-title">
+        <h2 id="held-title">Held back</h2>
+        <dl class="figures">
+            <div><dt>{{ "case" if quarantine_summary.case_count == 1 else "cases" }}</dt><dd>{{ quarantine_summary.case_count|int_grouped }}</dd></div>
+            <div><dt>{{ "file" if quarantine_summary.file_count == 1 else "files" }}</dt><dd>{{ quarantine_summary.file_count|int_grouped }}</dd></div>
+        </dl>
+        {% if quarantine_summary.file_count %}
+            <p>They are not in the case list and not in any training bundle. Deleting a rule does not bring them back.</p>
+            <a class="btn btn-soft" href="/admin/quarantine/bundle">{{ ui.icon("down") }}Download cases</a>
+        {% else %}
+            <p>Nothing is held back right now.</p>
+        {% endif %}
+    </section>
+</div>
+<section class="card" aria-labelledby="rules-title">
+    <div class="card-head">
+        <h2 id="rules-title">Rules</h2>
+        <p class="muted">{{ content_scrub_rules|length }} of {{ content_scrub_rule_max_count }} rules</p>
     </div>
-    <p class="muted">Rules are evaluated in creation order against future uploads only. If a rule hits anywhere in a case payload, that entire case is quarantined instead of being ingested.</p>
-    <form method="post" action="/admin/scrub-rules" class="surface-form">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <div class="form-row">
-            <label for="pattern_text">Phrase or regex</label>
-            <input
-                id="pattern_text"
-                class="form-control"
-                type="text"
-                name="pattern_text"
-                maxlength="{{ content_scrub_pattern_max_length }}"
-                required
-            >
-        </div>
-        <div class="form-row">
-            <label for="match_mode">Match mode</label>
-            <select id="match_mode" class="form-select" name="match_mode" required>
-                <option value="exact">Exact</option>
-                <option value="starts_with">Starts With</option>
-                <option value="contains" selected>Contains</option>
-                <option value="ends_with">Ends With</option>
-            </select>
-        </div>
-        <label class="admin-action-check">
-            <input type="checkbox" name="use_regex" value="1">
-            <span>Treat the pattern as regex.</span>
-        </label>
-        <div class="table-actions">
-            <button type="submit" class="btn btn-outline-primary btn-sm">Create Rule</button>
-            <span class="muted">{{ content_scrub_rules|length }} / {{ content_scrub_rule_max_count }} rules configured.</span>
-        </div>
-    </form>
-</section>
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Configured rules</p>
-            <h2>Active scrub rules</h2>
-        </div>
-    </div>
-    <div class="table-shell">
-        <table class="table align-middle mb-0">
+    {% if content_scrub_rules %}
+        <table class="list rules">
             <thead>
             <tr>
-                <th>ID</th>
-                <th>Mode</th>
-                <th>Regex</th>
-                <th>Pattern</th>
-                <th>Hits</th>
-                <th>Created</th>
-                <th>Action</th>
+                <th scope="col" class="wide-only">ID</th>
+                <th scope="col">Text</th>
+                <th scope="col" class="wide-only">Kind</th>
+                <th scope="col" class="num wide-only">Matches</th>
+                <th scope="col" class="wide-only">Created (UTC)</th>
+                <th scope="col" class="num">Delete</th>
             </tr>
             </thead>
             <tbody>
-            {% if content_scrub_rules %}
-                {% for row in content_scrub_rules %}
-                    <tr>
-                        <td>{{ row.id }}</td>
-                        <td>{{ row.match_mode_label }}</td>
-                        <td>{{ "Yes" if row.use_regex else "No" }}</td>
-                        <td><code>{{ row.pattern_text }}</code></td>
-                        <td>{{ row.match_count|int_grouped }}</td>
-                        <td>{{ row.created_at|datetime_utc }}</td>
-                        <td>
-                            <form method="post" action="/admin/scrub-rules/{{ row.id }}/delete" class="inline-form">
-                                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                                <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
-                            </form>
-                        </td>
-                    </tr>
-                {% endfor %}
-            {% else %}
-                <tr><td colspan="7" class="table-empty">No scrub rules configured.</td></tr>
-            {% endif %}
+            {% for row in content_scrub_rules %}
+                {% set kind = row.match_mode_label|capitalize %}
+                {% set type = "Regular expression" if row.use_regex else "Plain text" %}
+                <tr>
+                    <td class="wide-only muted">{{ row.id }}</td>
+                    <th scope="row"><code>{{ row.pattern_text }}</code>
+                        <span class="narrow-only sub">No. {{ row.id }}, {{ kind|lower }}, {{ type|lower }}</span>
+                        <span class="narrow-only sub">{{ row.match_count|int_grouped }} {{ "match" if row.match_count == 1 else "matches" }} since {{ (row.created_at|day_time).split(",")[0] }}</span>
+                    </th>
+                    <td class="wide-only nowrap">{{ kind }}<span class="sub">{{ type }}</span></td>
+                    <td class="num wide-only">{{ row.match_count|int_grouped }}</td>
+                    <td class="wide-only nowrap">{{ row.created_at|day_time }}</td>
+                    <td class="ask-cell">{{ ui.ask("Delete rule " ~ row.id, "/admin/scrub-rules/" ~ row.id ~ "/delete", csrf_token) }}</td>
+                </tr>
+            {% endfor %}
             </tbody>
         </table>
-    </div>
+    {% else %}
+        <p class="empty">No rules yet, so every new case goes straight to review.</p>
+    {% endif %}
 </section>
 {% endblock %}

@@ -1471,6 +1471,259 @@
     overflow-wrap: anywhere;
 }
 
+/* Users, content filter, system */
+
+.card-stack {
+    display: grid;
+    gap: 14px;
+}
+
+.card-stack > .btn {
+    justify-self: start;
+}
+
+.card-stack .ask[open] summary {
+    margin-bottom: 14px;
+}
+
+.halves {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    column-gap: 40px;
+}
+
+.switches {
+    row-gap: 14px;
+    margin-top: 12px;
+}
+
+.switches form {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+}
+
+.switch {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font-weight: 800;
+    cursor: pointer;
+}
+
+.switch::after {
+    content: "";
+    width: 52px;
+    height: 30px;
+    border-radius: 15px;
+    background: radial-gradient(circle at 15px, #fff 11px, transparent 12px) #5f7288;
+}
+
+.switch[aria-checked="true"]::after {
+    background: radial-gradient(circle at 37px, #fff 11px, transparent 12px) #2c7a22;
+}
+
+.tight-only {
+    display: none;
+}
+
+:is(.users, .log) tbody > tr > * {
+    vertical-align: baseline;
+}
+
+.users .chip {
+    vertical-align: middle;
+}
+
+.users .ask-cell {
+    text-align: left;
+}
+
+.users td > .sub {
+    width: 196px;
+}
+
+.users .ask {
+    display: block;
+}
+
+.users .ask summary {
+    display: inline-flex;
+    min-width: 144px;
+    margin-right: 52px;
+}
+
+.users .ask + .ask summary {
+    position: absolute;
+    top: 7px;
+    right: 0;
+    min-width: 0;
+    margin: 0;
+    padding: 0 12px;
+}
+
+.users .form {
+    width: 512px;
+    margin: 10px 0 6px calc(100% - 512px);
+    padding: 16px 18px;
+    border-radius: 18px;
+    background: #fff;
+    box-shadow: 0 4px 18px rgba(16, 72, 122, 0.28);
+    text-align: left;
+    overflow-wrap: anywhere;
+}
+
+.rule-fields {
+    display: grid;
+    grid-template-columns: 1fr 200px;
+    align-items: start;
+    gap: 14px;
+}
+
+.field + .hint {
+    margin-top: 6px;
+}
+
+.check + .hint {
+    margin: -8px 0 0 34px;
+}
+
+/* Spaces belong to the text of a rule, so they have to be visible */
+.rules code {
+    padding: 3px 7px;
+    border-radius: 7px;
+    background: #edf7ff;
+    box-decoration-break: clone;
+    line-height: 1.7;
+    white-space: break-spaces;
+}
+
+.input[type="file"] {
+    padding: 4px;
+}
+
+.input::file-selector-button {
+    height: 36px;
+    margin-right: 12px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: 10px;
+    background: var(--sky);
+    color: var(--deep);
+    font: inherit;
+    font-weight: 800;
+    cursor: pointer;
+}
+
+.form-actions > .ask[open] {
+    flex-basis: 100%;
+    margin-top: 8px;
+}
+
+.backup-actions {
+    align-items: center;
+}
+
+.log td {
+    line-height: 1.35;
+}
+
+.log-who,
+.log-target {
+    width: 112px;
+}
+
+.log-ip {
+    width: 124px;
+}
+
+.log-details {
+    display: block;
+    color: var(--text);
+    font-size: 15px;
+    font-weight: 500;
+}
+
+@container (max-width: 860px) {
+    .tight-only {
+        display: block;
+    }
+}
+
+@container (max-width: 700px) {
+    .halves {
+        grid-template-columns: 1fr;
+    }
+
+    .users td.ask-cell {
+        position: relative;
+    }
+}
+
+/* Too narrow for columns: the role moves to the right of the name, the buttons below */
+@container (max-width: 560px) {
+    .rule-fields {
+        grid-template-columns: 1fr;
+    }
+
+    .users thead {
+        position: absolute;
+        clip-path: inset(50%);
+    }
+
+    .users tbody tr {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        border-bottom: 1px solid var(--line);
+    }
+
+    .users tbody tr:last-child {
+        border: 0;
+    }
+
+    .users tbody tr > * {
+        grid-column: 1 / 3;
+        height: auto;
+        padding: 7px 0;
+        border: 0;
+    }
+
+    .users tbody th {
+        grid-row: 1;
+    }
+
+    .users tbody th::before {
+        content: "";
+        float: right;
+        width: 106px;
+        height: 20px;
+    }
+
+    .users tbody th + td {
+        grid-area: 1 / 2;
+    }
+
+    .users .chip {
+        padding-block: 1px;
+    }
+
+    .users .ask {
+        text-align: right;
+    }
+
+    .users td > .sub,
+    .users .form {
+        width: auto;
+        margin-left: 0;
+    }
+}
+
 /* Narrow columns, on phones and next to the menu on small screens */
 
 @container (max-width: 860px) {

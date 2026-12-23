@@ -27,11 +27,11 @@ logger = logging.getLogger(__name__)
 
 
 def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
-    def _policy_label(policy_key: str) -> str:
+    def _policy_message(policy_key: str, enabled: bool) -> str:
         if policy_key == ACCESS_POLICY_DISABLE_LOGIN_NON_ADMIN:
-            return "Disable Login"
+            return "Members can no longer sign in." if enabled else "Members can sign in again."
         if policy_key == ACCESS_POLICY_DISABLE_SIGNUP:
-            return "Disable Signup"
+            return "New accounts can no longer be created." if enabled else "New accounts can be created again."
         raise ValueError(f"Unsupported policy key: {policy_key}")
 
     @app.post("/admin/users/{target_user_id}/admin", response_class=HTMLResponse)
@@ -201,8 +201,8 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
             )
 
         source_ip, user_agent = _request_meta(request, settings)
-        policy_name = _policy_label(str(result["policy_key"]))
         enabled_now = bool(result["enabled"])
+        policy_message = _policy_message(str(result["policy_key"]), enabled_now)
         audit_action = (
             "access.login.disable"
             if str(result["policy_key"]) == ACCESS_POLICY_DISABLE_LOGIN_NON_ADMIN and enabled_now
@@ -219,7 +219,7 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
             action=audit_action,
             target_type="system",
             target_id=None,
-            details=f"{policy_name} set to {'enabled' if enabled_now else 'disabled'}.",
+            details=policy_message,
             source_ip=source_ip,
             user_agent=user_agent,
         )
@@ -229,7 +229,7 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
             templates=app.state.templates,
             settings=settings,
             user=user,
-            notice=f"{policy_name} {'enabled' if enabled_now else 'disabled'}.",
+            notice=policy_message,
             page="users",
         )
 
