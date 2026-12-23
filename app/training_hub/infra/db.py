@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import sqlite3 as _sqlite3
+import ssl
 import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -125,23 +126,34 @@ def _mariadb_params_from_dsn(dsn: str) -> dict[str, object]:
         "charset": "utf8mb4",
         "autocommit": False,
     }
-    query = parse_qs(parsed.query, keep_blank_values=True)
-    ssl_mode = _query_first(query, "ssl_mode").lower()
-    if ssl_mode in {"required", "verify-ca", "verify-full"}:
-        ssl_params: dict[str, object] = {}
-        ssl_ca = unquote(_query_first(query, "ssl_ca"))
-        ssl_cert = unquote(_query_first(query, "ssl_cert"))
-        ssl_key = unquote(_query_first(query, "ssl_key"))
-        if ssl_ca:
-            ssl_params["ca"] = ssl_ca
-        if ssl_cert:
-            ssl_params["cert"] = ssl_cert
-        if ssl_key:
-            ssl_params["key"] = ssl_key
-        if ssl_mode == "verify-full":
-            ssl_params["check_hostname"] = True
-        params["ssl"] = ssl_params
+    tls_context = _mariadb_tls_context(parse_qs(parsed.query, keep_blank_values=True))
+    if tls_context is not None:
+        params["ssl"] = tls_context
     return params
+
+
+def _mariadb_tls_context(query: dict[str, list[str]]) -> ssl.SSLContext | None:
+    """TLS settings of a DSN, or None for an unencrypted connection.
+
+    PyMySQL silently connects without encryption when it only gets an empty dictionary, and without checking the
+    certificate when no CA file is given. An explicit context cannot be misread.
+    """
+    mode = _query_first(query, "ssl_mode").lower()
+    if not mode and _query_first(query, "ssl").lower() in {"1", "true", "yes", "on", "required"}:
+        mode = "required"
+    if mode not in {"required", "verify-ca", "verify-full"}:
+        return None
+    ca_file = unquote(_query_first(query, "ssl_ca"))
+    context = ssl.create_default_context(cafile=ca_file or None)
+    # The certificates that MariaDB and MySQL create for themselves do not pass the strict RFC 5280 checks.
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    context.check_hostname = mode == "verify-full"
+    if mode == "required" and not ca_file:
+        context.verify_mode = ssl.CERT_NONE
+    certificate = unquote(_query_first(query, "ssl_cert"))
+    if certificate:
+        context.load_cert_chain(certificate, keyfile=unquote(_query_first(query, "ssl_key")) or None)
+    return context
 
 
 class _ConnectionWrapper:

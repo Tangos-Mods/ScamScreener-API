@@ -34,6 +34,8 @@ MARIADB_URL_ENV = "TRAINING_HUB_TEST_MARIADB_URL"
 _MARIADB_SERVER_URL = os.environ.get(MARIADB_URL_ENV, "").strip().rstrip("/")
 DATABASE_DRIVERS = ("sqlite", "mariadb") if _MARIADB_SERVER_URL else ("sqlite",)
 USER_AGENT = "testclient"
+# For behavior that SQLite does not have. Without a server, pytest reports these tests as skipped.
+mariadb_only = pytest.mark.parametrize("hub", [name for name in DATABASE_DRIVERS if name == "mariadb"], indirect=True)
 
 
 class Hub:
