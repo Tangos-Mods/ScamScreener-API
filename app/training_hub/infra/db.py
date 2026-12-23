@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+import random
 import sqlite3 as _sqlite3
+import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import TypeVar
 from urllib.parse import parse_qs, unquote, urlsplit
 
 try:
     import pymysql
 except ImportError:  # pragma: no cover - exercised only when MariaDB mode is used without dependency
     pymysql = None
+
+_T = TypeVar("_T")
+_MARIADB_DUPLICATE_KEY = 1062
+# Lock wait timeout, deadlock and "record has changed since last read": the transaction was rolled back
+# or must be rolled back, and running it again is the documented way to handle it.
+_MARIADB_TRANSIENT_ERRORS = frozenset({1020, 1205, 1213})
 
 
 class Row:
@@ -161,6 +171,9 @@ class _ConnectionWrapper:
             if normalized == "begin immediate":
                 return "START TRANSACTION"
             return statement.replace("?", "%s")
+        if normalized.endswith(" for update"):
+            # SQLite has no row locks. BEGIN IMMEDIATE already serializes writers there.
+            return statement.rstrip()[: -len(" for update")]
         return statement
 
     def execute(self, sql: str, params: tuple | list = ()):
@@ -170,6 +183,16 @@ class _ConnectionWrapper:
         cursor = self._connection.cursor()
         cursor.execute(rewritten, tuple(params or ()))
         return _CursorWrapper(cursor, self.row_factory)
+
+    def executemany(self, sql: str, rows: Iterable[tuple | list]) -> int:
+        """Run one statement for many rows. PyMySQL sends multi-row INSERTs instead of one round trip per row."""
+        batch = [tuple(row) for row in rows]
+        rewritten = self._rewrite_sql(sql)
+        if rewritten is None or not batch:
+            return 0
+        cursor = self._connection.cursor()
+        cursor.executemany(rewritten, batch)
+        return int(getattr(cursor, "rowcount", 0) or 0)
 
     def commit(self) -> None:
         self._connection.commit()
@@ -193,3 +216,51 @@ def connect(database_target):
     raw = _sqlite3.connect(database_target)
     return _ConnectionWrapper(raw, "sqlite")
 
+
+def _mariadb_error_code(exception: BaseException) -> int:
+    if pymysql is None or not isinstance(exception, pymysql.err.MySQLError):
+        return 0
+    code = exception.args[0] if exception.args else 0
+    return code if isinstance(code, int) else 0
+
+
+def is_unique_violation(exception: BaseException) -> bool:
+    if isinstance(exception, _sqlite3.IntegrityError):
+        return "unique constraint failed" in str(exception).lower()
+    return _mariadb_error_code(exception) == _MARIADB_DUPLICATE_KEY
+
+
+def is_transient_conflict(exception: BaseException) -> bool:
+    if isinstance(exception, _sqlite3.OperationalError):
+        message = str(exception).lower()
+        return "database is locked" in message or "database table is locked" in message
+    return _mariadb_error_code(exception) in _MARIADB_TRANSIENT_ERRORS
+
+
+def run_in_transaction(
+    database_target,
+    operation: Callable[[_ConnectionWrapper], _T],
+    *,
+    attempts: int = 5,
+    retry_unique_violations: bool = False,
+) -> _T:
+    """Run ``operation`` in one write transaction and commit it, or roll everything back.
+
+    Deadlocks and lock timeouts are retried, so ``operation`` must be safe to run more than once.
+    """
+    for attempt in range(1, max(1, int(attempts)) + 1):
+        try:
+            with connect(database_target) as connection:
+                connection.row_factory = Row
+                connection.execute("BEGIN IMMEDIATE")
+                result = operation(connection)
+                connection.commit()
+                return result
+        except Exception as exception:
+            retryable = is_transient_conflict(exception) or (
+                retry_unique_violations and is_unique_violation(exception)
+            )
+            if not retryable or attempt >= attempts:
+                raise
+            time.sleep(random.uniform(0.01, 0.05) * attempt)
+    raise AssertionError("unreachable")

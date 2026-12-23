@@ -598,23 +598,47 @@ def _create_audit_log(
     user_agent: str = "",
 ) -> None:
     with sqlite3.connect(database_path) as connection:
-        connection.execute(
-            """
-            INSERT INTO audit_logs (created_at, actor_user_id, action, target_type, target_id, details, source_ip, user_agent)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                _now_utc_iso(),
-                int(actor_user_id) if actor_user_id is not None else None,
-                (action or "").strip() or "unknown.action",
-                (target_type or "").strip(),
-                target_id,
-                (details or "").strip(),
-                (source_ip or "").strip()[:80],
-                (user_agent or "").strip()[:300],
-            ),
+        _insert_audit_log(
+            connection,
+            actor_user_id=actor_user_id,
+            action=action,
+            target_type=target_type,
+            target_id=target_id,
+            details=details,
+            source_ip=source_ip,
+            user_agent=user_agent,
         )
         connection.commit()
+
+
+def _insert_audit_log(
+    connection,
+    *,
+    actor_user_id: int | None,
+    action: str,
+    target_type: str = "",
+    target_id: int | None = None,
+    details: str = "",
+    source_ip: str = "",
+    user_agent: str = "",
+) -> None:
+    """Write an audit entry inside the caller's transaction."""
+    connection.execute(
+        """
+        INSERT INTO audit_logs (created_at, actor_user_id, action, target_type, target_id, details, source_ip, user_agent)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            _now_utc_iso(),
+            int(actor_user_id) if actor_user_id is not None else None,
+            (action or "").strip() or "unknown.action",
+            (target_type or "").strip(),
+            target_id,
+            (details or "").strip(),
+            (source_ip or "").strip()[:80],
+            (user_agent or "").strip()[:300],
+        ),
+    )
 
 
 def _admin_audit_logs(database_path: Path, limit: int = 200) -> list[sqlite3.Row]:
