@@ -133,6 +133,9 @@ def run_update(context: compose_ops.ComposeContext, args: argparse.Namespace) ->
             build_args.append("--pull")
         compose_ops.run_compose(context, build_args)
         compose_ops.run_compose(context, ["up", "-d", "--remove-orphans"])
+        # After an interrupted update, the first call only finishes the half replaced containers and leaves
+        # them stopped. Otherwise there is nothing left to do.
+        compose_ops.run_compose(context, ["up", "-d"])
         for service_name in healthchecked_services:
             compose_ops.wait_for_service_health(context, service_name, args.health_timeout)
         if _FORCE_RECREATE_SERVICES:
