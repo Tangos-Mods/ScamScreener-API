@@ -376,35 +376,22 @@ def test_security_page_says_why_the_admin_pages_are_locked(settings: TrainingHub
     assert 'id="admin-mfa-setup"' in page
 
 
-def test_confirm_page_names_the_client(settings: TrainingHubSettings, member: TestClient) -> None:
+def test_confirm_page_comes_before_the_provider(settings: TrainingHubSettings, member: TestClient) -> None:
     _link_client(settings, "7d0f8e2b-41c7-4c1d-9a52-3f2a9c147b1e")
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.execute(
-            """
-            INSERT INTO external_identities (created_at, updated_at, user_id, provider, issuer, subject, email, username)
-            VALUES ('', '', 1, 'authelia', 'https://auth.example.com', 'mia', 'mia@example.com', 'mia')
-            """
-        )
-        connection.commit()
-    two_providers = replace(
-        settings,
-        github_oauth_client_id="id",
-        github_oauth_client_secret="secret",
-        authelia_oidc_issuer_url="https://auth.example.com",
-        authelia_oidc_client_id="id",
-        authelia_oidc_client_secret="secret",
-    )
-    member = _restarted(member, two_providers)
+    member = _restarted(member, replace(settings, github_oauth_client_id="id", github_oauth_client_secret="secret"))
 
     question = _question(member.get("/account/clients").text, "/account/clients/1/unlink")
     assert "Unlink client 7d0f8e2b?" in question
     assert ">Unlink</button>" in question
 
+    # A form may not lead on to another site, form-action 'self' counts for its redirects too
     assert _post(member, "/account/clients/1/unlink").headers["location"] == "/account/confirm"
-    page = member.get("/account/confirm").text
-    assert "<h1>Unlink this client</h1>" in page
-    assert "Client ID: 7d0f8e2b-41c7-4c1d-9a52-3f2a9c147b1e" in page
-    assert 'href="/account/clients"' in page
+    page = member.get("/account/confirm")
+    assert page.status_code == 200
+    assert "<h1>Unlink this client</h1>" in page.text
+    assert "Client ID: 7d0f8e2b-41c7-4c1d-9a52-3f2a9c147b1e" in page.text
+    assert 'href="/account/confirm/external/github"' in page.text
+    assert '<a class="btn btn-soft" href="/account/clients">' in page.text
 
 
 @pytest.mark.parametrize(

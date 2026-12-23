@@ -86,12 +86,12 @@ def _account_action_metadata(action: str) -> dict[str, str]:
         "data-purge": {
             "page": "privacy",
             "title": "Delete your uploads and cases",
-            "description": "Every file you uploaded and the cases in it are deleted. There is no undo.",
+            "description": "Every file you uploaded is deleted, and every case that only you sent in. There is no undo.",
         },
         "account-delete": {
             "page": "privacy",
             "title": "Delete your account",
-            "description": "Your account, your uploads and the cases in them are deleted. There is no undo.",
+            "description": "Your account is deleted, with your uploads and every case that only you sent in. There is no undo.",
         },
     }
     return dict(metadata.get(str(action), {}))
@@ -592,9 +592,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             )
             _clear_account_confirm_cookie(response, settings)
             return response
-        if len(provider_options) == 1:
-            provider_name = str(provider_options[0].get("name", "")).strip().lower()
-            return RedirectResponse(url=f"/account/confirm/external/{provider_name}", status_code=303)
+        # No redirect to the provider here: this follows a form, and form-action 'self' blocks that
         return await _render_account_confirm(
             app=app,
             request=request,

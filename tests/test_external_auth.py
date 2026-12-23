@@ -301,8 +301,9 @@ def test_account_confirm_single_provider_starts_external_reauth(tmp_path: Path, 
 
     response = client.get("/account/confirm", follow_redirects=False)
 
-    assert response.status_code == 303
-    assert response.headers["location"] == "/account/confirm/external/github"
+    assert response.status_code == 200
+    assert response.text.count("/account/confirm/external/") == 1
+    assert 'href="/account/confirm/external/github"' in response.text
 
     launch = client.get("/account/confirm/external/github", follow_redirects=False)
     assert launch.status_code == 303
