@@ -144,8 +144,9 @@ def _admin_cases(
         conditions.append("LOWER(c.label) = ?")
         params.append(parsed_filter["label"])
     if parsed_filter["text"]:
-        conditions.append("LOWER(c.payload_json) LIKE ?")
-        params.append(f"%{parsed_filter['text'].lower()}%")
+        patterns = _case_text_search_patterns(parsed_filter["text"])
+        conditions.append("(" + " OR ".join("LOWER(c.payload_json) LIKE ? ESCAPE '!'" for _ in patterns) + ")")
+        params.extend(patterns)
 
     where_clause = " AND ".join(conditions)
     order_clause = f"{_ADMIN_CASE_SORT_COLUMNS[normalized_sort_by]} {normalized_sort_dir.upper()}, c.id {normalized_sort_dir.upper()}"
@@ -176,6 +177,19 @@ def _admin_cases(
         item["mod_version"] = _admin_case_mod_version(str(row["source_user_agent"] or ""))
         cases.append(item)
     return cases
+
+
+def _case_text_search_patterns(text: str) -> list[str]:
+    """Cases are stored as ASCII-only JSON, so the search text has to be escaped in the same way."""
+    patterns: list[str] = []
+    for variant in (text.lower(), text, text.upper()):
+        escaped = json.dumps(variant, ensure_ascii=True)[1:-1].lower()
+        for special in ("!", "%", "_"):
+            escaped = escaped.replace(special, f"!{special}")
+        pattern = f"%{escaped}%"
+        if pattern not in patterns:
+            patterns.append(pattern)
+    return patterns
 
 
 def _admin_case_detail(database_path: Path, case_db_id: int) -> dict[str, Any] | None:
@@ -368,7 +382,7 @@ def _normalize_int_list(value: Any) -> list[int]:
     for item in value:
         try:
             out.append(int(item))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     return out
 
@@ -433,18 +447,35 @@ def _admin_runs(database_path: Path) -> list[sqlite3.Row]:
 
 
 def _delete_training_case(database_path: Path, case_db_id: int) -> dict[str, Any] | None:
-    with sqlite3.connect(database_path) as connection:
-        connection.row_factory = sqlite3.Row
+    def _delete(connection) -> dict[str, Any] | None:
         row = connection.execute(
-            "SELECT id, case_id FROM training_cases WHERE id = ?",
+            "SELECT id, case_id FROM training_cases WHERE id = ? FOR UPDATE",
             (case_db_id,),
         ).fetchone()
         if row is None:
             return None
 
         connection.execute("DELETE FROM training_cases WHERE id = ?", (case_db_id,))
-        connection.commit()
+        case_id = str(row["case_id"])
+        upload_ids = [
+            int(upload["upload_id"])
+            for upload in connection.execute(
+                "SELECT upload_id FROM upload_cases WHERE case_id = ? ORDER BY upload_id", (case_id,)
+            ).fetchall()
+        ]
+        connection.execute("DELETE FROM upload_cases WHERE case_id = ?", (case_id,))
+        for upload_id in upload_ids:
+            # The stored file still has the case. A count of 0 keeps the backfill from indexing it again.
+            connection.execute(
+                """
+                UPDATE uploads SET case_count = 0
+                WHERE id = ? AND NOT EXISTS (SELECT 1 FROM upload_cases uc WHERE uc.upload_id = uploads.id)
+                """,
+                (upload_id,),
+            )
         return {"id": int(row["id"]), "case_id": str(row["case_id"])}
+
+    return sqlite3.run_in_transaction(database_path, _delete)
 
 
 def _update_training_case_status(
@@ -457,10 +488,9 @@ def _update_training_case_status(
     if normalized_status not in {"approved", "rejected"}:
         raise ValueError(f"Unsupported case status: {status}")
 
-    with sqlite3.connect(database_path) as connection:
-        connection.row_factory = sqlite3.Row
+    def _update(connection) -> dict[str, Any] | None:
         row = connection.execute(
-            "SELECT id, case_id, status FROM training_cases WHERE id = ?",
+            "SELECT id, case_id, status FROM training_cases WHERE id = ? AND content_deleted_at IS NULL FOR UPDATE",
             (case_db_id,),
         ).fetchone()
         if row is None:
@@ -491,7 +521,6 @@ def _update_training_case_status(
             "UPDATE training_cases SET status = ?, updated_at = ? WHERE id = ?",
             (normalized_status, _now_utc_iso(), case_db_id),
         )
-        connection.commit()
         return {
             "id": int(row["id"]),
             "case_id": case_id,
@@ -499,6 +528,8 @@ def _update_training_case_status(
             "changed": True,
             "notice": f"{normalized_status.capitalize()} case {case_id}.",
         }
+
+    return sqlite3.run_in_transaction(database_path, _update)
 
 
 def _update_training_case_label(
@@ -511,10 +542,9 @@ def _update_training_case_label(
     if normalized_label not in {"safe", "risk"}:
         raise ValueError(f"Unsupported case label: {label}")
 
-    with sqlite3.connect(database_path) as connection:
-        connection.row_factory = sqlite3.Row
+    def _update(connection) -> dict[str, Any] | None:
         row = connection.execute(
-            "SELECT id, case_id, label FROM training_cases WHERE id = ?",
+            "SELECT id, case_id, label FROM training_cases WHERE id = ? AND content_deleted_at IS NULL FOR UPDATE",
             (case_db_id,),
         ).fetchone()
         if row is None:
@@ -535,7 +565,6 @@ def _update_training_case_label(
             "UPDATE training_cases SET label = ?, updated_at = ? WHERE id = ?",
             (normalized_label, _now_utc_iso(), case_db_id),
         )
-        connection.commit()
         return {
             "id": int(row["id"]),
             "case_id": case_id,
@@ -543,6 +572,8 @@ def _update_training_case_label(
             "changed": True,
             "notice": f"Marked case {case_id} as {normalized_label}.",
         }
+
+    return sqlite3.run_in_transaction(database_path, _update)
 
 
 def _delete_rejected_training_case_content(database_path: Path) -> dict[str, Any]:

@@ -36,7 +36,7 @@ def _accept(hub: Hub, client_id: str, payload: bytes) -> dict:
         (b"[" * 200_000, "Invalid JSON on line 1"),
         (b'{"format":"training_case_v2","schemaVersion":2,"caseId":"a","x":' + b"[" * 100_000 + b"]" * 100_000 + b"}", "Invalid JSON on line 1"),
         (b'{"format":"training_case_v2","schemaVersion":Infinity,"caseId":"a"}', "Invalid JSON on line 1"),
-        (b'{"format":"training_case_v2","schemaVersion":1e999,"caseId":"a"}', "invalid schemaVersion"),
+        (b'{"format":"training_case_v2","schemaVersion":1e999,"caseId":"a"}', "Invalid JSON on line 1"),
         (b'{"format":"training_case_v2","schemaVersion":2,"caseId":"a","score":NaN}', "Invalid JSON on line 1"),
         (b'{"format":"training_case_v2","schemaVersion":' + b"9" * 5000 + b',"caseId":"a"}', "Invalid JSON on line 1"),
         (b'{"format":"training_case_v2","schemaVersion":2,"caseId":"\\ud800"}', "caseId"),

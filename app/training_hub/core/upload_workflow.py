@@ -10,7 +10,7 @@ from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
 from .admin_ops import _insert_audit_log
 from .common import _now_utc_iso
-from .content_scrubbing import _apply_content_scrub_rules_to_cases
+from .content_scrubbing import _apply_content_scrub_rules_to_cases, _count_content_scrub_rule_matches
 from .training_data import (
     _ingest_cases_from_upload,
     _json_dumps,
@@ -86,7 +86,13 @@ def _accept_training_upload(
             quarantined_case_count,
         )
 
+    attempts = 0
+
     def _store_upload(connection) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        # Writing the cases together has failed twice, so write them one by one.
+        ingest_options = {"batch_size": 1} if attempts > 2 else {}
         client_identity_id: int | None = None
         linked_user_id: int | None = None
         if normalized_client_id:
@@ -98,25 +104,6 @@ def _accept_training_upload(
             account = connection.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (int(user_id),)).fetchone()
             if account is None:
                 raise HTTPException(status_code=401, detail="Your account no longer exists.")
-
-        quota_error = _upload_quota_violation(
-            connection,
-            settings,
-            int(user_id) if user_id is not None else None,
-            client_identity_id,
-            source_ip,
-            len(payload),
-            submitted_case_count,
-        )
-        if quota_error:
-            raise _UploadQuotaExceeded(quota_error)
-
-        # Written before the commit so that a committed upload never points to a missing file. Names are
-        # content hashes, which makes this safe to repeat when the transaction is retried.
-        if quarantine_payload:
-            _write_payload(quarantine_path, quarantine_payload)
-        if accepted_cases:
-            _write_payload(stored_path, upload_payload)
 
         owner_column, owner_id = ("user_id", user_id) if user_id is not None else ("client_identity_id", client_identity_id)
         own_existing = connection.execute(
@@ -134,6 +121,8 @@ def _accept_training_upload(
                 (owning_upload_id, quarantine_payload_sha),
             ).fetchone()
             if linked is None:
+                _write_payload(quarantine_path, quarantine_payload)
+                _count_content_scrub_rule_matches(connection, scrub_summary["rule_matches"])
                 connection.execute(
                     """
                     INSERT INTO upload_quarantine_files (
@@ -152,6 +141,18 @@ def _accept_training_upload(
 
         if own_existing is not None:
             _link_quarantined_cases(int(own_existing["id"]))
+            latest = connection.execute(f"SELECT MAX(id) FROM uploads WHERE {owner_column} = ?", (owner_id,)).fetchone()
+            if accepted_cases and int(latest[0]) != int(own_existing["id"]):
+                # Somebody took a change back, so the file equals an older one. Apply it again.
+                _ingest_cases_from_upload(
+                    connection,
+                    user_id=int(user_id) if user_id is not None else None,
+                    client_identity_id=client_identity_id,
+                    linked_user_id=linked_user_id,
+                    upload_id=int(own_existing["id"]),
+                    parsed_cases=accepted_cases,
+                    **ingest_options,
+                )
             return {
                 "status": "duplicate",
                 "upload_id": int(own_existing["id"]),
@@ -161,6 +162,21 @@ def _accept_training_upload(
                 "payload_sha256": upload_payload_sha,
             }
 
+        quota_error = _upload_quota_violation(
+            connection,
+            settings,
+            int(user_id) if user_id is not None else None,
+            client_identity_id,
+            source_ip,
+            len(payload),
+            submitted_case_count,
+        )
+        if quota_error:
+            raise _UploadQuotaExceeded(quota_error)
+
+        # Written before the commit so that a committed upload never points to a missing file. Names are
+        # content hashes, which makes this safe to repeat when the transaction is retried.
+        _write_payload(stored_path, upload_payload)
         duplicate_row = connection.execute(
             "SELECT id FROM uploads WHERE payload_sha256 = ? ORDER BY id ASC LIMIT 1",
             (upload_payload_sha,),
@@ -198,13 +214,17 @@ def _accept_training_upload(
             ),
         ).lastrowid
         _link_quarantined_cases(upload_id)
+        if not accepted_cases:
+            _count_content_scrub_rule_matches(connection, scrub_summary["rule_matches"])
 
         inserted_cases, updated_cases, skipped_rejected_cases = _ingest_cases_from_upload(
             connection,
             user_id=int(user_id) if user_id is not None else None,
             client_identity_id=client_identity_id,
+            linked_user_id=linked_user_id,
             upload_id=upload_id,
             parsed_cases=accepted_cases,
+            **ingest_options,
         )
 
         details_suffix = audit_details_suffix

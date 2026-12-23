@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -27,6 +28,10 @@ CLIENT_ID_MAX_LENGTH = 128
 CASE_ID_MAX_LENGTH = 128
 _CASE_LABEL_MAX_LENGTH = 128
 _CASE_OUTCOME_MAX_LENGTH = 64
+# Real cases have a few thousand characters. Escaped as JSON and SQL, a character takes up to 14 bytes, and
+# MariaDB refuses statements above 16 MB by default.
+CASE_MAX_LENGTH = 1_000_000
+_CASE_BATCH_SIZE = 200
 # JSON strings may contain U+0085, U+2028 and similar characters unescaped, so str.splitlines() would cut
 # through the middle of a case. Only real line breaks separate cases.
 _CASE_LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
@@ -161,68 +166,161 @@ def _ingest_cases_from_upload(
     client_identity_id: int | None,
     upload_id: int,
     parsed_cases: list[dict[str, Any]],
+    linked_user_id: int | None = None,
+    batch_size: int = _CASE_BATCH_SIZE,
 ) -> tuple[int, int, int]:
-    inserted_ids: set[int] = set()
-    updated_ids: set[int] = set()
-    skipped_rejected = 0
+    """Index the cases of an upload and bring the reviewed cases up to date.
+
+    The mod always sends its complete file, so most cases are already known. Unchanged ones keep their review,
+    including a label an admin corrected. New content for a known caseId needs a new review. It is ignored
+    when it comes from somebody else, who must not be able to replace a case they did not submit.
+
+    Returns the number of new, already known and skipped (deleted by an admin) cases.
+    """
+    account_id = user_id if user_id is not None else linked_user_id
+    owned_client_ids = {client_identity_id} if client_identity_id is not None else set()
+    if account_id is not None:
+        owned_client_ids.update(
+            int(row["id"])
+            for row in connection.execute(
+                "SELECT id FROM client_identities WHERE linked_user_id = ?", (int(account_id),)
+            ).fetchall()
+        )
+
+    def _may_replace(row: sqlite3.Row) -> bool:
+        owner_user_id, owner_client_id = row["created_by_user_id"], row["created_by_client_identity_id"]
+        if owner_user_id is None and owner_client_id is None:
+            return True
+        return (account_id is not None and owner_user_id == account_id) or owner_client_id in owned_client_ids
+
     now = _now_utc_iso()
-    # A file may repeat a caseId. The last version wins, as it does across uploads.
-    latest_by_case_id = {_case_id(payload): payload for payload in parsed_cases}
-    for case_id, payload in latest_by_case_id.items():
-        existing = connection.execute(
-            "SELECT id, status, content_deleted_at FROM training_cases WHERE case_id = ?",
-            (case_id,),
-        ).fetchone()
-        if existing is not None and _is_tombstoned_case(existing):
-            skipped_rejected += 1
-            continue
+    inserted = 0
+    known = 0
+    skipped_rejected = 0
 
-        _upsert_upload_case_entries(connection, int(upload_id), [payload])
-        label, outcome, tags = _extract_case_fields(payload)
-        if existing is None:
-            cursor = connection.execute(
-                """
-                INSERT INTO training_cases (
-                    case_id,
-                    created_at,
-                    updated_at,
-                    created_by_user_id,
-                    created_by_client_identity_id,
-                    source_upload_id,
-                    status,
-                    label,
-                    outcome,
-                    tag_ids_json,
-                    payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    case_id,
-                    now,
-                    now,
-                    user_id,
-                    client_identity_id,
-                    upload_id,
-                    "submitted",
-                    label,
-                    outcome,
-                    _json_dumps(tags),
-                    _json_dumps(payload),
-                ),
-            )
-            inserted_ids.add(cursor.lastrowid)
-            continue
+    def _ingest_batch(batch: dict[str, dict[str, Any]]) -> None:
+        nonlocal inserted, known, skipped_rejected
+        rows_by_case_id = _lock_training_cases(connection, list(batch))
+        if len(batch) == 1:
+            rows_by_case_id = dict(zip(batch, rows_by_case_id.values()))
+        elif any(case_id not in batch for case_id in rows_by_case_id):
+            # The query returned other IDs than asked for. One by one, each ID gets its own answer.
+            for case_id, payload in batch.items():
+                _ingest_batch({case_id: payload})
+            return
 
-        connection.execute(
+        accepted: dict[str, dict[str, Any]] = {}
+        new_rows: list[tuple[Any, ...]] = []
+        changed_rows: list[tuple[Any, ...]] = []
+        unchanged_ids: list[int] = []
+        for case_id, payload in batch.items():
+            existing = rows_by_case_id.get(case_id)
+            if existing is not None and _is_tombstoned_case(existing):
+                skipped_rejected += 1
+                continue
+            accepted[case_id] = payload
+            label, outcome, tags = _extract_case_fields(payload)
+            payload_json = _json_dumps(payload)
+            if existing is None:
+                new_rows.append(
+                    (
+                        case_id,
+                        now,
+                        now,
+                        user_id,
+                        client_identity_id,
+                        upload_id,
+                        "submitted",
+                        label,
+                        outcome,
+                        _json_dumps(tags),
+                        payload_json,
+                    )
+                )
+                continue
+            known += 1
+            if not _may_replace(existing):
+                continue
+            if str(existing["payload_json"]) == payload_json:
+                unchanged_ids.append(int(existing["id"]))
+            else:
+                changed_rows.append(
+                    (now, "submitted", label, outcome, _json_dumps(tags), upload_id, payload_json, int(existing["id"]))
+                )
+
+        _upsert_upload_case_entries(connection, int(upload_id), list(accepted.values()))
+        inserted += len(new_rows)
+        connection.executemany(
+            """
+            INSERT INTO training_cases (
+                case_id,
+                created_at,
+                updated_at,
+                created_by_user_id,
+                created_by_client_identity_id,
+                source_upload_id,
+                status,
+                label,
+                outcome,
+                tag_ids_json,
+                payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            new_rows,
+        )
+        connection.executemany(
             """
             UPDATE training_cases
-            SET updated_at = ?, label = ?, outcome = ?, tag_ids_json = ?, source_upload_id = ?, payload_json = ?
+            SET updated_at = ?, status = ?, label = ?, outcome = ?, tag_ids_json = ?, source_upload_id = ?, payload_json = ?
             WHERE id = ?
             """,
-            (now, label, outcome, _json_dumps(tags), upload_id, _json_dumps(payload), int(existing["id"])),
+            changed_rows,
         )
-        updated_ids.add(int(existing["id"]))
-    return len(inserted_ids), len(updated_ids - inserted_ids), skipped_rejected
+        if unchanged_ids:
+            connection.execute(
+                f"""
+                UPDATE training_cases SET updated_at = ?, source_upload_id = ?
+                WHERE id IN ({", ".join("?" for _ in unchanged_ids)})
+                """,
+                (now, upload_id, *unchanged_ids),
+            )
+
+    # A file may repeat a caseId. The last version wins, as it does across uploads.
+    latest_by_case_id = {_case_id(payload): payload for payload in parsed_cases}
+    for batch in _batches(list(latest_by_case_id.items()), batch_size):
+        _ingest_batch(dict(batch))
+    return inserted, known, skipped_rejected
+
+
+def _lock_training_cases(connection, case_ids: list[str]) -> dict[str, sqlite3.Row]:
+    """Read cases and keep others from changing them until the transaction ends.
+
+    The IDs are resolved without a lock first. Locking a caseId that does not exist yet would block the gap
+    where other uploads insert theirs, and end in deadlocks.
+    """
+    ids = [
+        int(row["id"])
+        for row in connection.execute(
+            f"SELECT id FROM training_cases WHERE case_id IN ({', '.join('?' for _ in case_ids)})", tuple(case_ids)
+        ).fetchall()
+    ]
+    if not ids:
+        return {}
+    rows = connection.execute(
+        f"""
+        SELECT id, case_id, status, payload_json, content_deleted_at, created_by_user_id, created_by_client_identity_id
+        FROM training_cases
+        WHERE id IN ({", ".join("?" for _ in ids)})
+        ORDER BY id
+        FOR UPDATE
+        """,
+        tuple(ids),
+    ).fetchall()
+    return {str(row["case_id"]): row for row in rows}
+
+
+def _batches(values: list[Any], size: int) -> list[list[Any]]:
+    return [values[start : start + size] for start in range(0, len(values), max(1, int(size)))]
 
 
 def _is_tombstoned_case(row: sqlite3.Row) -> bool:
@@ -235,49 +333,24 @@ def _upsert_upload_case_entries(
     upload_id: int,
     parsed_cases: list[dict[str, Any]],
 ) -> None:
-    for payload in parsed_cases:
-        case_id = _case_id(payload)
-        label, outcome, tags = _extract_case_fields(payload)
-        existing = connection.execute(
-            "SELECT id FROM upload_cases WHERE upload_id = ? AND case_id = ?",
-            (int(upload_id), case_id),
-        ).fetchone()
-        if existing is None:
-            connection.execute(
-                """
-                INSERT INTO upload_cases (
-                    upload_id,
-                    case_id,
-                    label,
-                    outcome,
-                    tag_ids_json,
-                    payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    int(upload_id),
-                    case_id,
-                    label,
-                    outcome,
-                    _json_dumps(tags),
-                    _json_dumps(payload),
-                ),
-            )
-            continue
-
+    """Remember what an upload contained. The last entry wins when a caseId occurs more than once."""
+    latest_by_case_id = {_case_id(payload): payload for payload in parsed_cases}
+    for batch in _batches(list(latest_by_case_id.items()), _CASE_BATCH_SIZE):
+        case_ids = [case_id for case_id, _ in batch]
         connection.execute(
+            f"DELETE FROM upload_cases WHERE upload_id = ? AND case_id IN ({', '.join('?' for _ in case_ids)})",
+            (int(upload_id), *case_ids),
+        )
+        rows = []
+        for case_id, payload in batch:
+            label, outcome, tags = _extract_case_fields(payload)
+            rows.append((int(upload_id), case_id, label, outcome, _json_dumps(tags), _json_dumps(payload)))
+        connection.executemany(
             """
-            UPDATE upload_cases
-            SET label = ?, outcome = ?, tag_ids_json = ?, payload_json = ?
-            WHERE id = ?
+            INSERT INTO upload_cases (upload_id, case_id, label, outcome, tag_ids_json, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (
-                label,
-                outcome,
-                _json_dumps(tags),
-                _json_dumps(payload),
-                int(existing["id"]),
-            ),
+            rows,
         )
 
 
@@ -351,6 +424,11 @@ def _parse_training_cases(payload_text: str) -> list[dict[str, Any]]:
         if not line:
             continue
 
+        if len(line) > CASE_MAX_LENGTH:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Line {line_number} is longer than {CASE_MAX_LENGTH} characters.",
+            )
         payload = _parse_case_json(line, line_number)
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail=f"Line {line_number} must be a JSON object.")
@@ -385,7 +463,7 @@ def _parse_training_cases(payload_text: str) -> list[dict[str, Any]]:
 
 def _parse_case_json(line: str, line_number: int) -> Any:
     try:
-        return json.loads(line, parse_constant=_reject_json_constant)
+        return json.loads(line, parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
     except json.JSONDecodeError as exception:
         raise HTTPException(status_code=400, detail=f"Invalid JSON on line {line_number}: {exception.msg}") from exception
     except RecursionError as exception:
@@ -397,6 +475,13 @@ def _parse_case_json(line: str, line_number: int) -> Any:
 
 def _reject_json_constant(name: str) -> None:
     raise ValueError(f"{name} is not valid JSON")
+
+
+def _parse_finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"{text} is out of range")
+    return value
 
 
 def _case_id(payload: dict[str, Any]) -> str:

@@ -1,26 +1,14 @@
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
-import os
-import re
 import secrets
-import shutil
-import tarfile
-import tempfile
-import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import HTTPException, Request
-from fastapi.responses import RedirectResponse
-from fastapi.templating import Jinja2Templates
-
 from ..infra import db as sqlite3
-from ..config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TRAINING_FORMAT, TRAINING_SCHEMA_VERSION, TrainingHubSettings
+from ..config.settings import TrainingHubSettings
 
+from .account_ops import _backfill_upload_case_index
 from .common import _now_utc_iso
 
 
@@ -46,43 +34,37 @@ def _run_training_pipeline(
         if included_cases <= 0:
             return {"status": "failed", "message": "Dataset bundle is empty.", "run_id": None, "output_log": ""}
     else:
+        _backfill_upload_case_index(settings)
         with sqlite3.connect(settings.database_path) as connection:
-            connection.row_factory = sqlite3.Row
-            upload_rows = connection.execute(
-                """
-                SELECT stored_path, case_count
-                FROM uploads
-                WHERE status = 'accepted'
-                ORDER BY created_at ASC
-                """
-            ).fetchall()
+            upload_ids = [
+                int(row[0])
+                for row in connection.execute(
+                    "SELECT id FROM uploads WHERE status = 'accepted' ORDER BY created_at ASC, id ASC"
+                ).fetchall()
+            ]
+            if not upload_ids:
+                return {"status": "failed", "message": "No accepted uploads available for training.", "run_id": None, "output_log": ""}
 
-        if not upload_rows:
-            return {"status": "failed", "message": "No accepted uploads available for training.", "run_id": None, "output_log": ""}
-
-        bundle_timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        bundle_path = settings.bundles_dir / f"training-bundle-{bundle_timestamp}-{secrets.token_hex(4)}.jsonl"
-        partial_path = bundle_path.with_name(f".{bundle_path.name}.tmp")
-
-        try:
-            with partial_path.open("wb") as target:
-                for row in upload_rows:
-                    try:
-                        payload = Path(str(row["stored_path"])).read_bytes().strip()
-                    except FileNotFoundError:
-                        continue
-                    if not payload:
-                        continue
-
-                    if included_uploads > 0:
-                        target.write(b"\n")
-                    target.write(payload)
-                    included_uploads += 1
-                    included_cases += int(row["case_count"])
-            if included_uploads > 0:
-                partial_path.replace(bundle_path)
-        finally:
-            partial_path.unlink(missing_ok=True)
+            bundle_timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            bundle_path = settings.bundles_dir / f"training-bundle-{bundle_timestamp}-{secrets.token_hex(4)}.jsonl"
+            partial_path = bundle_path.with_name(f".{bundle_path.name}.tmp")
+            try:
+                with partial_path.open("w", encoding="utf-8", newline="\n") as target:
+                    for upload_id in upload_ids:
+                        # The index instead of the uploaded file: cases an admin deleted are gone from it.
+                        case_rows = connection.execute(
+                            "SELECT payload_json FROM upload_cases WHERE upload_id = ? ORDER BY id ASC", (upload_id,)
+                        ).fetchall()
+                        for case_row in case_rows:
+                            if included_cases > 0:
+                                target.write("\n")
+                            target.write(str(case_row[0]))
+                            included_cases += 1
+                        included_uploads += 1 if case_rows else 0
+                if included_uploads > 0:
+                    partial_path.replace(bundle_path)
+            finally:
+                partial_path.unlink(missing_ok=True)
 
         if included_uploads == 0:
             return {"status": "failed", "message": "No readable upload files found on disk.", "run_id": None, "output_log": ""}

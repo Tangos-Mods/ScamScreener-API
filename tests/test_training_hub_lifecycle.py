@@ -352,7 +352,9 @@ def test_training_bundles_built_in_the_same_second_are_separate_files(hub: Hub) 
 def test_a_failed_training_run_leaves_no_bundle_behind(hub: Hub) -> None:
     owner = hub.add_user("owner", admin=True)
     upload_id = _upload(hub, case_payload("case-1"), client_id="client-1")["upload_id"]
+    # An upload from before the case index whose file is gone.
     _stored_path(hub, upload_id).unlink()
+    hub.execute("DELETE FROM upload_cases")
 
     assert _run_training_pipeline(hub.settings, owner)["status"] == "failed"
     assert _names(hub.settings.bundles_dir) == []

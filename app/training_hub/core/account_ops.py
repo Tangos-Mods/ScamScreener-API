@@ -381,6 +381,7 @@ def _backfill_upload_case_index(settings: TrainingHubSettings) -> dict[str, int]
             SELECT up.id, up.stored_path
             FROM uploads up
             WHERE up.status = 'accepted'
+              AND up.case_count > 0
               AND NOT EXISTS (SELECT 1 FROM upload_cases uc WHERE uc.upload_id = up.id)
             ORDER BY up.created_at ASC, up.id ASC
             """
@@ -535,8 +536,8 @@ def _repoint_duplicate_upload_references(connection, upload_ids: list[int]) -> N
 def _rebuild_training_cases(connection, affected_case_ids: set[str]) -> dict[str, int]:
     """Bring cases back in line with the uploads that still contain them.
 
-    Cases without a remaining upload are deleted. The others keep their review and are attributed to the
-    first remaining upload. Tombstones of rejected cases stay: they hold no content and block its return.
+    Cases without a remaining upload are deleted. The others are attributed to the first remaining upload and
+    keep their review, unless their content changes with it. Tombstones of rejected cases stay: they hold no content and block its return.
     """
     now = _now_utc_iso()
     updated = 0
@@ -582,7 +583,11 @@ def _rebuild_training_cases(connection, affected_case_ids: set[str]) -> dict[str
             ).fetchone()
             if str(content["payload_json"]) != str(row["payload_json"]):
                 connection.execute(
-                    "UPDATE training_cases SET label = ?, outcome = ?, tag_ids_json = ?, payload_json = ? WHERE id = ?",
+                    """
+                    UPDATE training_cases
+                    SET status = 'submitted', label = ?, outcome = ?, tag_ids_json = ?, payload_json = ?
+                    WHERE id = ?
+                    """,
                     (
                         str(content["label"]),
                         str(content["outcome"]),
