@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.training_hub.core import upload_workflow
@@ -256,4 +257,19 @@ def test_web_upload_form_rejects_malformed_files_without_a_server_error(hub: Hub
     )
 
     assert response.status_code == 400
+    assert hub.scalar("SELECT COUNT(*) FROM uploads") == 0
+
+
+def test_upload_of_an_account_deleted_in_the_meantime_is_refused(hub: Hub) -> None:
+    with pytest.raises(HTTPException) as caught:
+        _accept_training_upload(
+            hub.settings,
+            user_id=4711,
+            payload=encode_cases(case_payload("case-1")),
+            original_name="cases.jsonl",
+            source_ip="203.0.113.7",
+            user_agent="agent",
+        )
+
+    assert caught.value.status_code == 401
     assert hub.scalar("SELECT COUNT(*) FROM uploads") == 0

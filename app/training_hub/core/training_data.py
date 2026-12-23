@@ -411,21 +411,6 @@ def _replace_surrogates(value: str) -> str:
     return value.encode("utf-8", errors="replace").decode("utf-8")
 
 
-def _write_payload(target_path: Path, payload: bytes) -> None:
-    """Store content-addressed bytes. Safe when several uploads write the same file at once."""
-    try:
-        if target_path.stat().st_size == len(payload):
-            return
-    except FileNotFoundError:
-        pass
-    temp_path = target_path.with_name(f".{target_path.name}.{secrets.token_hex(8)}.tmp")
-    try:
-        temp_path.write_bytes(payload)
-        temp_path.replace(target_path)
-    finally:
-        temp_path.unlink(missing_ok=True)
-
-
 def _safe_file_name(file_name: str | None) -> str:
     name = Path(_replace_surrogates(file_name or "").replace("\x00", "").strip()).name
     return name or "training-cases-v2.jsonl"

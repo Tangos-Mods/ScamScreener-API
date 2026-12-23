@@ -177,6 +177,20 @@ def _init_database_sqlite(database_path: Path | str) -> None:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS upload_quarantine_files (
+                upload_id INTEGER NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                case_count INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                source_ip TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (upload_id, payload_sha256),
+                FOREIGN KEY (upload_id) REFERENCES uploads(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS audit_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at TEXT NOT NULL,
@@ -367,6 +381,12 @@ def _init_database_sqlite(database_path: Path | str) -> None:
         )
         connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_cases_upload_case ON upload_cases(upload_id, case_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_upload_cases_case_id ON upload_cases(case_id)")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_upload_quarantine_files_sha ON upload_quarantine_files(payload_sha256)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_upload_quarantine_files_created_at ON upload_quarantine_files(created_at)"
+        )
         connection.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_auth_flow_tokens_user ON auth_flow_tokens(user_id)")

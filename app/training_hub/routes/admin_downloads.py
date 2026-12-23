@@ -36,17 +36,12 @@ def register_admin_download_routes(app: FastAPI, settings: TrainingHubSettings) 
             case_count = 0
             try:
                 with bundle_path.open("wb") as output_handle:
-                    wrote_any = False
                     for file_path in files:
                         with file_path.open("rb") as input_handle:
                             for raw_line in input_handle:
                                 if not raw_line.strip():
                                     continue
-                                if wrote_any and not raw_line.endswith(b"\n"):
-                                    output_handle.write(raw_line + b"\n")
-                                else:
-                                    output_handle.write(raw_line)
-                                wrote_any = True
+                                output_handle.write(raw_line if raw_line.endswith(b"\n") else raw_line + b"\n")
                                 case_count += 1
                 if case_count <= 0:
                     bundle_path.unlink(missing_ok=True)

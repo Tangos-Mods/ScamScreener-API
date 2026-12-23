@@ -124,6 +124,5 @@ from .training_data import (
     _upsert_upload_case_entries,
     _upload_quota_violation,
     _user_uploads,
-    _write_payload,
 )
 

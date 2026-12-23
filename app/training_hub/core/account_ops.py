@@ -10,9 +10,28 @@ from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
 from .common import _now_utc_iso
 from .session_auth_password import _verify_password
-from .training_data import _normalize_client_id, _parse_training_cases, _upsert_upload_case_entries
+from .stored_files import _delete_unreferenced_payload_files
+from .training_data import (
+    _case_id,
+    _is_tombstoned_case,
+    _normalize_client_id,
+    _parse_training_cases,
+    _upsert_upload_case_entries,
+)
 
 logger = logging.getLogger(__name__)
+
+_TABLES_OWNED_BY_USER = (
+    "sessions",
+    "password_reset_tokens",
+    "admin_mfa_challenges",
+    "auth_flow_tokens",
+    "user_totp_factors",
+    "user_passkeys",
+    "user_backup_codes",
+    "external_identities",
+    "data_export_requests",
+)
 
 
 def _verify_user_action_password(database_path: Path | str, user_id: int, current_password: str) -> dict[str, Any]:
@@ -188,11 +207,11 @@ def _unlink_client_identity_from_user(database_path: Path | str, user_id: int, c
 
 def _delete_user_upload(settings: TrainingHubSettings, user_id: int, upload_id: int) -> dict[str, Any]:
     _backfill_upload_case_index(settings)
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.row_factory = sqlite3.Row
+
+    def _delete(connection) -> dict[str, Any] | None:
         target_rows = connection.execute(
             """
-            SELECT id, user_id, client_identity_id, stored_path, payload_sha256, case_count
+            SELECT id, payload_sha256
             FROM uploads
             WHERE id = ?
               AND (
@@ -201,16 +220,19 @@ def _delete_user_upload(settings: TrainingHubSettings, user_id: int, upload_id: 
                         SELECT id FROM client_identities WHERE linked_user_id = ?
                     )
               )
+            FOR UPDATE
             """,
             (int(upload_id), int(user_id), int(user_id)),
         ).fetchall()
         if not target_rows:
-            return {"ok": False, "error": "Upload not found.", "status_code": 404}
+            return None
+        return _purge_uploads(connection, list(target_rows), _case_ids_in_uploads(connection, [int(upload_id)]))
 
-        summary = _purge_upload_rows_in_connection(connection, settings, int(user_id), list(target_rows))
-        connection.commit()
+    summary = sqlite3.run_in_transaction(settings.database_path, _delete)
+    if summary is None:
+        return {"ok": False, "error": "Upload not found.", "status_code": 404}
 
-    _delete_paths(summary["cleanup_paths"])
+    _delete_unreferenced_payload_files(settings, summary["payload_hashes"])
     return {
         "ok": True,
         "upload_id": int(upload_id),
@@ -222,25 +244,11 @@ def _delete_user_upload(settings: TrainingHubSettings, user_id: int, upload_id: 
 
 def _purge_user_uploads(settings: TrainingHubSettings, user_id: int) -> dict[str, Any]:
     _backfill_upload_case_index(settings)
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.row_factory = sqlite3.Row
-        upload_rows = connection.execute(
-            """
-            SELECT id, user_id, client_identity_id, stored_path, payload_sha256, case_count
-            FROM uploads
-            WHERE
-                user_id = ?
-                OR client_identity_id IN (
-                    SELECT id FROM client_identities WHERE linked_user_id = ?
-                )
-            ORDER BY created_at ASC, id ASC
-            """,
-            (int(user_id), int(user_id)),
-        ).fetchall()
-        summary = _purge_upload_rows_in_connection(connection, settings, int(user_id), list(upload_rows))
-        connection.commit()
-
-    _delete_paths(summary["cleanup_paths"])
+    summary = sqlite3.run_in_transaction(
+        settings.database_path,
+        lambda connection: _purge_all_uploads_of_user(connection, int(user_id)),
+    )
+    _delete_unreferenced_payload_files(settings, summary["payload_hashes"])
     return {
         "ok": True,
         "deleted_uploads": int(summary["deleted_uploads"]),
@@ -251,109 +259,90 @@ def _purge_user_uploads(settings: TrainingHubSettings, user_id: int) -> dict[str
 
 def _delete_user_account(settings: TrainingHubSettings, user_id: int) -> dict[str, Any]:
     _backfill_upload_case_index(settings)
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.row_factory = sqlite3.Row
-        user_row = connection.execute(
-            "SELECT id, username, email, is_admin FROM users WHERE id = ?",
-            (int(user_id),),
-        ).fetchone()
-        if user_row is None:
-            return {"ok": False, "error": "Account not found.", "status_code": 404}
+    result = sqlite3.run_in_transaction(
+        settings.database_path,
+        lambda connection: _delete_user_account_rows(connection, settings, int(user_id)),
+    )
+    if not result["ok"]:
+        return result
 
-        if int(user_row["is_admin"]) == 1:
-            admin_count_row = connection.execute("SELECT COUNT(*) FROM users WHERE is_admin = 1").fetchone()
-            admin_count = int(admin_count_row[0] if admin_count_row is not None else 0)
-            if admin_count <= 1:
-                return {
-                    "ok": False,
-                    "error": "Deleting the last remaining admin account is disabled.",
-                    "status_code": 400,
-                }
-
-        pending_export = connection.execute(
-            """
-            SELECT id
-            FROM data_export_requests
-            WHERE user_id = ? AND status IN ('pending', 'processing')
-            LIMIT 1
-            """,
-            (int(user_id),),
-        ).fetchone()
-        if pending_export is not None:
-            return {
-                "ok": False,
-                "error": "Wait until your pending data export request finishes before deleting the account.",
-                "status_code": 409,
-            }
-
-        upload_rows = connection.execute(
-            """
-            SELECT id, user_id, client_identity_id, stored_path, payload_sha256, case_count
-            FROM uploads
-            WHERE
-                user_id = ?
-                OR client_identity_id IN (
-                    SELECT id FROM client_identities WHERE linked_user_id = ?
-                )
-            ORDER BY created_at ASC, id ASC
-            """,
-            (int(user_id), int(user_id)),
-        ).fetchall()
-        purge_summary = _purge_upload_rows_in_connection(connection, settings, int(user_id), list(upload_rows))
-
-        session_rows = connection.execute("SELECT id FROM sessions WHERE user_id = ?", (int(user_id),)).fetchall()
-        session_ids = [int(row["id"]) for row in session_rows]
-
-        run_rows = connection.execute(
-            "SELECT id, bundle_path FROM training_runs WHERE started_by_user_id = ?",
-            (int(user_id),),
-        ).fetchall()
-        run_ids = [int(row["id"]) for row in run_rows]
-        bundle_cleanup_paths = _collect_unreferenced_bundle_paths(settings, list(run_rows))
-
-        export_rows = connection.execute(
-            "SELECT id FROM data_export_requests WHERE user_id = ?",
-            (int(user_id),),
-        ).fetchall()
-        export_request_ids = [int(row["id"]) for row in export_rows]
-
-        if run_ids:
-            _delete_rows_for_ids(connection, "training_runs", "id", run_ids)
-        if session_ids:
-            _delete_rows_for_ids(connection, "sessions", "id", session_ids)
-        connection.execute("DELETE FROM password_reset_tokens WHERE user_id = ?", (int(user_id),))
-        connection.execute("DELETE FROM admin_mfa_challenges WHERE user_id = ?", (int(user_id),))
-        connection.execute("DELETE FROM auth_flow_tokens WHERE user_id = ?", (int(user_id),))
-        connection.execute("DELETE FROM user_totp_factors WHERE user_id = ?", (int(user_id),))
-        connection.execute("DELETE FROM user_passkeys WHERE user_id = ?", (int(user_id),))
-        connection.execute("DELETE FROM user_backup_codes WHERE user_id = ?", (int(user_id),))
-        if export_request_ids:
-            _delete_rows_for_ids(connection, "data_export_requests", "id", export_request_ids)
-        connection.execute(
-            "UPDATE client_identities SET linked_user_id = NULL, linked_at = NULL WHERE linked_user_id = ?",
-            (int(user_id),),
-        )
-
-        _delete_audit_logs_for_user_resources(
-            connection,
-            int(user_id),
-            purge_summary["deleted_upload_ids"],
-            session_ids,
-            run_ids,
-            export_request_ids,
-        )
-
-        connection.execute("DELETE FROM users WHERE id = ?", (int(user_id),))
-        connection.commit()
-
-    _delete_paths(purge_summary["cleanup_paths"] + bundle_cleanup_paths)
+    _delete_unreferenced_payload_files(settings, result.pop("payload_hashes"))
+    _delete_paths(result.pop("bundle_paths"))
     logger.info(
         "Deleted user account user_id=%s uploads=%s deleted_cases=%s rebuilt_cases=%s.",
         int(user_id),
-        purge_summary["deleted_uploads"],
-        purge_summary["deleted_cases"],
-        purge_summary["rebuilt_cases"],
+        result["deleted_uploads"],
+        result["deleted_cases"],
+        result["rebuilt_cases"],
     )
+    return result
+
+
+def _delete_user_account_rows(connection, settings: TrainingHubSettings, user_id: int) -> dict[str, Any]:
+    # Locks all admins first. Two of them leaving at the same moment could otherwise both see the other one
+    # and leave the hub without any admin.
+    admin_ids = {
+        int(row["id"])
+        for row in connection.execute("SELECT id FROM users WHERE is_admin = 1 ORDER BY id FOR UPDATE").fetchall()
+    }
+    user_row = connection.execute(
+        "SELECT id, username, email FROM users WHERE id = ? FOR UPDATE",
+        (user_id,),
+    ).fetchone()
+    if user_row is None:
+        return {"ok": False, "error": "Account not found.", "status_code": 404}
+    if admin_ids == {user_id}:
+        return {
+            "ok": False,
+            "error": "Deleting the last remaining admin account is disabled.",
+            "status_code": 400,
+        }
+
+    pending_export = connection.execute(
+        """
+        SELECT id
+        FROM data_export_requests
+        WHERE user_id = ? AND status IN ('pending', 'processing')
+        LIMIT 1
+        """,
+        (user_id,),
+    ).fetchone()
+    if pending_export is not None:
+        return {
+            "ok": False,
+            "error": "Wait until your pending data export request finishes before deleting the account.",
+            "status_code": 409,
+        }
+
+    purge_summary = _purge_all_uploads_of_user(connection, user_id)
+
+    session_ids = _ids_owned_by_user(connection, "sessions", "user_id", user_id)
+    export_request_ids = _ids_owned_by_user(connection, "data_export_requests", "user_id", user_id)
+    run_rows = connection.execute(
+        "SELECT id, bundle_path FROM training_runs WHERE started_by_user_id = ?",
+        (user_id,),
+    ).fetchall()
+    run_ids = [int(row["id"]) for row in run_rows]
+
+    _delete_audit_logs_for_user_resources(
+        connection,
+        user_id,
+        purge_summary["deleted_upload_ids"],
+        session_ids,
+        run_ids,
+        export_request_ids,
+    )
+    connection.execute("DELETE FROM training_runs WHERE started_by_user_id = ?", (user_id,))
+    for table in _TABLES_OWNED_BY_USER:
+        connection.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
+    connection.execute(
+        "UPDATE client_identities SET linked_user_id = NULL, linked_at = NULL WHERE linked_user_id = ?",
+        (user_id,),
+    )
+    connection.execute("UPDATE access_policies SET updated_by_user_id = NULL WHERE updated_by_user_id = ?", (user_id,))
+    _hand_over_content_scrub_rules(connection, user_id, admin_ids - {user_id})
+    connection.execute("DELETE FROM users WHERE id = ?", (user_id,))
+
     return {
         "ok": True,
         "username": str(user_row["username"]),
@@ -361,19 +350,38 @@ def _delete_user_account(settings: TrainingHubSettings, user_id: int) -> dict[st
         "deleted_uploads": int(purge_summary["deleted_uploads"]),
         "deleted_cases": int(purge_summary["deleted_cases"]),
         "rebuilt_cases": int(purge_summary["rebuilt_cases"]),
+        "payload_hashes": purge_summary["payload_hashes"],
+        "bundle_paths": _unreferenced_bundle_paths(connection, settings, [str(row["bundle_path"] or "") for row in run_rows]),
     }
 
 
+def _hand_over_content_scrub_rules(connection, user_id: int, remaining_admin_ids: set[int]) -> None:
+    """Scrub rules protect the data of all users, so they stay when the admin who created them leaves."""
+    if remaining_admin_ids:
+        connection.execute(
+            "UPDATE content_scrub_rules SET created_by_user_id = ? WHERE created_by_user_id = ?",
+            (min(remaining_admin_ids), user_id),
+        )
+        return
+    # Without an admin nobody could manage the rules, and the column requires an existing account.
+    connection.execute("DELETE FROM content_scrub_rules WHERE created_by_user_id = ?", (user_id,))
+
+
+def _ids_owned_by_user(connection, table_name: str, column_name: str, user_id: int) -> list[int]:
+    rows = connection.execute(f"SELECT id FROM {table_name} WHERE {column_name} = ?", (user_id,)).fetchall()
+    return [int(row["id"]) for row in rows]
+
+
 def _backfill_upload_case_index(settings: TrainingHubSettings) -> dict[str, int]:
+    """Index accepted uploads that are older than the upload_cases table."""
     with sqlite3.connect(settings.database_path) as connection:
         connection.row_factory = sqlite3.Row
         upload_rows = connection.execute(
             """
             SELECT up.id, up.stored_path
             FROM uploads up
-            LEFT JOIN upload_cases uc ON uc.upload_id = up.id
-            GROUP BY up.id, up.stored_path
-            HAVING COUNT(uc.id) = 0
+            WHERE up.status = 'accepted'
+              AND NOT EXISTS (SELECT 1 FROM upload_cases uc WHERE uc.upload_id = up.id)
             ORDER BY up.created_at ASC, up.id ASC
             """
         ).fetchall()
@@ -388,58 +396,96 @@ def _backfill_upload_case_index(settings: TrainingHubSettings) -> dict[str, int]
                 continue
 
             try:
-                payload_text = upload_path.read_text(encoding="utf-8")
-                parsed_cases = _parse_training_cases(payload_text)
-                _upsert_upload_case_entries(connection, int(row["id"]), parsed_cases)
+                parsed_cases = _parse_training_cases(upload_path.read_text(encoding="utf-8"))
+                # Deleted rejected content must stay deleted, even though the original file still has it.
+                tombstoned = _tombstoned_case_ids(connection, {_case_id(payload) for payload in parsed_cases})
+                remaining_cases = [payload for payload in parsed_cases if _case_id(payload) not in tombstoned]
+                if not remaining_cases:
+                    skipped += 1
+                    continue
+                _upsert_upload_case_entries(connection, int(row["id"]), remaining_cases)
+                connection.commit()
                 indexed += 1
             except Exception:
+                connection.rollback()
                 failed += 1
                 logger.exception("Upload-case index backfill failed for upload_id=%s.", int(row["id"]))
-        if indexed:
-            connection.commit()
     return {"indexed": indexed, "skipped": skipped, "failed": failed}
 
 
-def _purge_upload_rows_in_connection(
-    connection,
-    settings: TrainingHubSettings,
-    user_id: int,
-    upload_rows: list[Any],
-) -> dict[str, Any]:
-    if not upload_rows:
-        affected_case_ids = _case_ids_created_by_user(connection, int(user_id))
-        rebuild_summary = _rebuild_training_cases(connection, affected_case_ids)
-        return {
-            "deleted_uploads": 0,
-            "deleted_cases": int(rebuild_summary["deleted"]),
-            "rebuilt_cases": int(rebuild_summary["inserted"] + rebuild_summary["updated"]),
-            "deleted_upload_ids": [],
-            "cleanup_paths": [],
-        }
+def _tombstoned_case_ids(connection, case_ids: set[str]) -> set[str]:
+    tombstoned: set[str] = set()
+    for batch in _batched(sorted(case_ids), 200):
+        rows = connection.execute(
+            f"""
+            SELECT case_id FROM training_cases
+            WHERE status = 'rejected' AND content_deleted_at IS NOT NULL AND case_id IN ({_placeholders(len(batch))})
+            """,
+            tuple(batch),
+        ).fetchall()
+        tombstoned.update(str(row["case_id"]) for row in rows)
+    return tombstoned
 
-    target_upload_ids = [int(row["id"]) for row in upload_rows]
-    affected_case_ids = _collect_affected_case_ids(connection, int(user_id), target_upload_ids)
 
-    _null_training_case_sources(connection, target_upload_ids)
-    _repoint_duplicate_upload_references(connection, upload_rows, set(target_upload_ids))
-    _delete_rows_for_ids(connection, "upload_cases", "upload_id", target_upload_ids)
-    _delete_rows_for_ids(connection, "uploads", "id", target_upload_ids)
+def _purge_all_uploads_of_user(connection, user_id: int) -> dict[str, Any]:
+    upload_rows = connection.execute(
+        """
+        SELECT id, payload_sha256
+        FROM uploads
+        WHERE
+            user_id = ?
+            OR client_identity_id IN (
+                SELECT id FROM client_identities WHERE linked_user_id = ?
+            )
+        ORDER BY id ASC
+        FOR UPDATE
+        """,
+        (user_id, user_id),
+    ).fetchall()
+    affected_case_ids = _case_ids_created_by_user(connection, user_id)
+    affected_case_ids |= _case_ids_in_uploads(connection, [int(row["id"]) for row in upload_rows])
+    return _purge_uploads(connection, list(upload_rows), affected_case_ids)
 
+
+def _purge_uploads(connection, upload_rows: list[Any], affected_case_ids: set[str]) -> dict[str, Any]:
+    payload_hashes = _delete_upload_rows(connection, upload_rows)
     rebuild_summary = _rebuild_training_cases(connection, affected_case_ids)
-    cleanup_paths = _collect_unreferenced_upload_paths(connection, settings, upload_rows)
     return {
-        "deleted_uploads": len(target_upload_ids),
+        "deleted_uploads": len(upload_rows),
         "deleted_cases": int(rebuild_summary["deleted"]),
-        "rebuilt_cases": int(rebuild_summary["inserted"] + rebuild_summary["updated"]),
-        "deleted_upload_ids": target_upload_ids,
-        "cleanup_paths": cleanup_paths,
+        "rebuilt_cases": int(rebuild_summary["updated"]),
+        "deleted_upload_ids": [int(row["id"]) for row in upload_rows],
+        "payload_hashes": payload_hashes,
     }
+
+
+def _delete_upload_rows(connection, upload_rows: list[Any]) -> set[str]:
+    """Delete uploads and everything that points to them. Returns the hashes whose files may now be unused."""
+    upload_ids = [int(row["id"]) for row in upload_rows]
+    payload_hashes = {str(row["payload_sha256"] or "") for row in upload_rows}
+    _repoint_duplicate_upload_references(connection, upload_ids)
+    for batch in _batched(upload_ids, 200):
+        placeholders = _placeholders(len(batch))
+        values = tuple(batch)
+        payload_hashes.update(
+            str(row["payload_sha256"])
+            for row in connection.execute(
+                f"SELECT payload_sha256 FROM upload_quarantine_files WHERE upload_id IN ({placeholders})", values
+            ).fetchall()
+        )
+        connection.execute(
+            f"UPDATE training_cases SET source_upload_id = NULL WHERE source_upload_id IN ({placeholders})", values
+        )
+        connection.execute(f"DELETE FROM upload_cases WHERE upload_id IN ({placeholders})", values)
+        connection.execute(f"DELETE FROM upload_quarantine_files WHERE upload_id IN ({placeholders})", values)
+        connection.execute(f"DELETE FROM uploads WHERE id IN ({placeholders})", values)
+    return payload_hashes
 
 
 def _case_ids_created_by_user(connection, user_id: int) -> set[str]:
     rows = connection.execute(
         """
-        SELECT DISTINCT case_id
+        SELECT case_id
         FROM training_cases
         WHERE
             created_by_user_id = ?
@@ -447,237 +493,140 @@ def _case_ids_created_by_user(connection, user_id: int) -> set[str]:
                 SELECT id FROM client_identities WHERE linked_user_id = ?
             )
         """,
-        (int(user_id), int(user_id)),
+        (user_id, user_id),
     ).fetchall()
-    return {str(row["case_id"] or "").strip() for row in rows if str(row["case_id"] or "").strip()}
+    return {str(row["case_id"]) for row in rows}
 
 
-def _collect_affected_case_ids(connection, user_id: int, upload_ids: list[int]) -> set[str]:
+def _case_ids_in_uploads(connection, upload_ids: list[int]) -> set[str]:
     case_ids: set[str] = set()
     for batch in _batched(upload_ids, 200):
-        case_rows = connection.execute(
-            f"SELECT DISTINCT case_id FROM upload_cases WHERE upload_id IN ({_placeholders(len(batch))})",
-            tuple(batch),
-        ).fetchall()
-        for row in case_rows:
-            case_id = str(row["case_id"] or "").strip()
-            if case_id:
-                case_ids.add(case_id)
-
-        training_rows = connection.execute(
-            (
-                "SELECT DISTINCT case_id FROM training_cases "
-                "WHERE (created_by_user_id = ? "
-                "OR created_by_client_identity_id IN (SELECT id FROM client_identities WHERE linked_user_id = ?)) "
-                f"OR source_upload_id IN ({_placeholders(len(batch))})"
-            ),
-            (int(user_id), int(user_id), *batch),
-        ).fetchall()
-        for row in training_rows:
-            case_id = str(row["case_id"] or "").strip()
-            if case_id:
-                case_ids.add(case_id)
+        for table, column in (("upload_cases", "upload_id"), ("training_cases", "source_upload_id")):
+            rows = connection.execute(
+                f"SELECT DISTINCT case_id FROM {table} WHERE {column} IN ({_placeholders(len(batch))})",
+                tuple(batch),
+            ).fetchall()
+            case_ids.update(str(row["case_id"]) for row in rows)
     return case_ids
 
 
-def _null_training_case_sources(connection, upload_ids: list[int]) -> None:
+def _repoint_duplicate_upload_references(connection, upload_ids: list[int]) -> None:
+    """Point duplicates of the given uploads to the oldest remaining upload with the same content."""
+    leaving = set(upload_ids)
     for batch in _batched(upload_ids, 200):
-        connection.execute(
-            f"UPDATE training_cases SET source_upload_id = NULL WHERE source_upload_id IN ({_placeholders(len(batch))})",
+        duplicate_rows = connection.execute(
+            f"SELECT id, payload_sha256 FROM uploads WHERE duplicate_of_upload_id IN ({_placeholders(len(batch))})",
             tuple(batch),
-        )
-
-
-def _repoint_duplicate_upload_references(connection, upload_rows: list[Any], excluded_upload_ids: set[int]) -> None:
-    excluded = sorted(excluded_upload_ids)
-    excluded_sql = _placeholders(len(excluded))
-    replacements: dict[str, int | None] = {}
-
-    for row in upload_rows:
-        payload_sha = str(row["payload_sha256"] or "")
-        if payload_sha in replacements:
-            replacement_id = replacements[payload_sha]
-        elif excluded:
-            replacement_row = connection.execute(
-                (
-                    "SELECT id FROM uploads "
-                    f"WHERE payload_sha256 = ? AND id NOT IN ({excluded_sql}) "
-                    "ORDER BY id ASC LIMIT 1"
-                ),
-                (payload_sha, *excluded),
-            ).fetchone()
-            replacement_id = int(replacement_row["id"]) if replacement_row is not None else None
-            replacements[payload_sha] = replacement_id
-        else:
+        ).fetchall()
+        for row in duplicate_rows:
             replacement_id = None
-
-        connection.execute(
-            "UPDATE uploads SET duplicate_of_upload_id = ? WHERE duplicate_of_upload_id = ?",
-            (replacement_id, int(row["id"])),
-        )
+            if int(row["id"]) not in leaving:
+                older_rows = connection.execute(
+                    "SELECT id FROM uploads WHERE payload_sha256 = ? AND id < ? ORDER BY id ASC",
+                    (str(row["payload_sha256"]), int(row["id"])),
+                ).fetchall()
+                replacement_id = next((int(older["id"]) for older in older_rows if int(older["id"]) not in leaving), None)
+            connection.execute(
+                "UPDATE uploads SET duplicate_of_upload_id = ? WHERE id = ?",
+                (replacement_id, int(row["id"])),
+            )
 
 
 def _rebuild_training_cases(connection, affected_case_ids: set[str]) -> dict[str, int]:
-    if not affected_case_ids:
-        return {"inserted": 0, "updated": 0, "deleted": 0}
+    """Bring cases back in line with the uploads that still contain them.
 
+    Cases without a remaining upload are deleted. The others keep their review and are attributed to the
+    first remaining upload. Tombstones of rejected cases stay: they hold no content and block its return.
+    """
     now = _now_utc_iso()
-    inserted = 0
     updated = 0
     deleted = 0
-    case_versions = _remaining_case_versions(connection, affected_case_ids)
-
-    for case_id in sorted(affected_case_ids):
-        version = case_versions.get(case_id)
-        if version is None:
-            cursor = connection.execute("DELETE FROM training_cases WHERE case_id = ?", (case_id,))
-            deleted += int(cursor.rowcount or 0)
-            continue
-
-        existing = connection.execute("SELECT id FROM training_cases WHERE case_id = ?", (case_id,)).fetchone()
-        if existing is None:
-            connection.execute(
-                """
-                INSERT INTO training_cases (
-                    case_id,
-                    created_at,
-                    updated_at,
-                    created_by_user_id,
-                    created_by_client_identity_id,
-                    source_upload_id,
-                    status,
-                    label,
-                    outcome,
-                    tag_ids_json,
-                    payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    case_id,
-                    str(version["first_created_at"]),
-                    now,
-                    int(version["first_user_id"]) if version["first_user_id"] is not None else None,
-                    int(version["first_client_identity_id"]) if version["first_client_identity_id"] is not None else None,
-                    int(version["latest_upload_id"]),
-                    "submitted",
-                    str(version["latest_label"]),
-                    str(version["latest_outcome"]),
-                    str(version["latest_tags_json"]),
-                    str(version["latest_payload_json"]),
-                ),
-            )
-            inserted += 1
-            continue
-
-        connection.execute(
-            """
-            UPDATE training_cases
-            SET created_at = ?, updated_at = ?, created_by_user_id = ?, created_by_client_identity_id = ?, source_upload_id = ?,
-                status = ?, label = ?, outcome = ?, tag_ids_json = ?, payload_json = ?
-            WHERE case_id = ?
-            """,
-            (
-                str(version["first_created_at"]),
-                now,
-                int(version["first_user_id"]) if version["first_user_id"] is not None else None,
-                int(version["first_client_identity_id"]) if version["first_client_identity_id"] is not None else None,
-                int(version["latest_upload_id"]),
-                "submitted",
-                str(version["latest_label"]),
-                str(version["latest_outcome"]),
-                str(version["latest_tags_json"]),
-                str(version["latest_payload_json"]),
-                case_id,
-            ),
-        )
-        updated += 1
-    return {"inserted": inserted, "updated": updated, "deleted": deleted}
-
-
-def _remaining_case_versions(connection, affected_case_ids: set[str]) -> dict[str, dict[str, Any]]:
-    versions: dict[str, dict[str, Any]] = {}
     for batch in _batched(sorted(affected_case_ids), 200):
-        rows = connection.execute(
-            """
-            SELECT
-                uc.case_id,
-                uc.label,
-                uc.outcome,
-                uc.tag_ids_json,
-                uc.payload_json,
-                up.id AS upload_id,
-                up.created_at AS upload_created_at,
-                up.user_id AS upload_user_id,
-                up.client_identity_id AS upload_client_identity_id
-            FROM upload_cases uc
-            JOIN uploads up ON up.id = uc.upload_id
-            """
-            + f" WHERE uc.case_id IN ({_placeholders(len(batch))})"
-            + " ORDER BY uc.case_id ASC, up.created_at ASC, up.id ASC",
+        case_rows = connection.execute(
+            f"""
+            SELECT id, case_id, status, content_deleted_at, payload_json
+            FROM training_cases
+            WHERE case_id IN ({_placeholders(len(batch))})
+            """,
             tuple(batch),
         ).fetchall()
-        for row in rows:
-            case_id = str(row["case_id"])
-            payload = {
-                "label": str(row["label"] or ""),
-                "outcome": str(row["outcome"] or ""),
-                "tags_json": str(row["tag_ids_json"] or "[]"),
-                "payload_json": str(row["payload_json"] or "{}"),
-                "upload_id": int(row["upload_id"]),
-                "upload_created_at": str(row["upload_created_at"]),
-                "upload_user_id": int(row["upload_user_id"]) if row["upload_user_id"] is not None else None,
-                "upload_client_identity_id": (
-                    int(row["upload_client_identity_id"]) if row["upload_client_identity_id"] is not None else None
-                ),
-            }
-            current = versions.get(case_id)
-            if current is None:
-                current = {
-                    "first_created_at": payload["upload_created_at"],
-                    "first_user_id": payload["upload_user_id"],
-                    "first_client_identity_id": payload["upload_client_identity_id"],
-                    "latest_upload_id": payload["upload_id"],
-                    "latest_label": payload["label"],
-                    "latest_outcome": payload["outcome"],
-                    "latest_tags_json": payload["tags_json"],
-                    "latest_payload_json": payload["payload_json"],
-                }
-                versions[case_id] = current
+        live_rows = [row for row in case_rows if not _is_tombstoned_case(row)]
+        versions = _remaining_case_versions(connection, [str(row["case_id"]) for row in live_rows])
+        for row in live_rows:
+            version = versions.get(str(row["case_id"]))
+            if version is None:
+                connection.execute("DELETE FROM training_cases WHERE id = ?", (int(row["id"]),))
+                deleted += 1
                 continue
 
-            current["latest_upload_id"] = payload["upload_id"]
-            current["latest_label"] = payload["label"]
-            current["latest_outcome"] = payload["outcome"]
-            current["latest_tags_json"] = payload["tags_json"]
-            current["latest_payload_json"] = payload["payload_json"]
+            first, latest = version
+            connection.execute(
+                """
+                UPDATE training_cases
+                SET created_at = ?, updated_at = ?, created_by_user_id = ?, created_by_client_identity_id = ?,
+                    source_upload_id = ?
+                WHERE id = ?
+                """,
+                (
+                    str(first["created_at"]),
+                    now,
+                    first["user_id"],
+                    first["client_identity_id"],
+                    int(latest["upload_id"]),
+                    int(row["id"]),
+                ),
+            )
+            content = connection.execute(
+                "SELECT label, outcome, tag_ids_json, payload_json FROM upload_cases WHERE id = ?",
+                (int(latest["id"]),),
+            ).fetchone()
+            if str(content["payload_json"]) != str(row["payload_json"]):
+                connection.execute(
+                    "UPDATE training_cases SET label = ?, outcome = ?, tag_ids_json = ?, payload_json = ? WHERE id = ?",
+                    (
+                        str(content["label"]),
+                        str(content["outcome"]),
+                        str(content["tag_ids_json"]),
+                        str(content["payload_json"]),
+                        int(row["id"]),
+                    ),
+                )
+            updated += 1
+    return {"updated": updated, "deleted": deleted}
+
+
+def _remaining_case_versions(connection, case_ids: list[str]) -> dict[str, tuple[Any, Any]]:
+    """Return the first and the latest remaining upload entry of each case, without loading their content."""
+    if not case_ids:
+        return {}
+    rows = connection.execute(
+        f"""
+        SELECT uc.id, uc.case_id, up.id AS upload_id, up.created_at, up.user_id, up.client_identity_id
+        FROM upload_cases uc
+        JOIN uploads up ON up.id = uc.upload_id
+        WHERE uc.case_id IN ({_placeholders(len(case_ids))})
+        ORDER BY up.created_at ASC, up.id ASC
+        """,
+        tuple(case_ids),
+    ).fetchall()
+    versions: dict[str, tuple[Any, Any]] = {}
+    for row in rows:
+        case_id = str(row["case_id"])
+        first, _ = versions.get(case_id, (row, row))
+        versions[case_id] = (first, row)
     return versions
 
 
-def _collect_unreferenced_upload_paths(connection, settings: TrainingHubSettings, upload_rows: list[Any]) -> list[Path]:
+def _unreferenced_bundle_paths(connection, settings: TrainingHubSettings, bundle_paths: list[str]) -> list[Path]:
     cleanup_paths: list[Path] = []
-    seen: set[str] = set()
-    for row in upload_rows:
-        path_text = str(row["stored_path"] or "")
-        if not path_text or path_text in seen:
+    for path_text in sorted({path_text for path_text in bundle_paths if path_text}):
+        if not _path_is_safe(settings.bundles_dir, Path(path_text)):
             continue
-        seen.add(path_text)
-        remaining = connection.execute("SELECT COUNT(*) FROM uploads WHERE stored_path = ?", (path_text,)).fetchone()
-        remaining_count = int(remaining[0] if remaining is not None else 0)
-        file_path = Path(path_text)
-        if remaining_count == 0 and _path_is_safe(settings.uploads_dir, file_path):
-            cleanup_paths.append(file_path)
-    return cleanup_paths
-
-
-def _collect_unreferenced_bundle_paths(settings: TrainingHubSettings, run_rows: list[Any]) -> list[Path]:
-    cleanup_paths: list[Path] = []
-    for row in run_rows:
-        path_text = str(row["bundle_path"] or "")
-        if not path_text:
-            continue
-        file_path = Path(path_text)
-        if _path_is_safe(settings.bundles_dir, file_path):
-            cleanup_paths.append(file_path)
+        still_used = connection.execute(
+            "SELECT id FROM training_runs WHERE bundle_path = ? LIMIT 1", (path_text,)
+        ).fetchone()
+        if still_used is None:
+            cleanup_paths.append(Path(path_text))
     return cleanup_paths
 
 
@@ -714,21 +663,12 @@ def _delete_audit_logs_for_targets(connection, target_type: str, target_ids: lis
         )
 
 
-def _delete_rows_for_ids(connection, table_name: str, column_name: str, ids: list[int]) -> None:
-    for batch in _batched(ids, 200):
-        connection.execute(
-            f"DELETE FROM {table_name} WHERE {column_name} IN ({_placeholders(len(batch))})",
-            tuple(batch),
-        )
-
-
 def _delete_paths(paths: list[Path]) -> None:
     for file_path in paths:
         try:
-            if file_path.exists():
-                file_path.unlink()
+            file_path.unlink(missing_ok=True)
         except OSError:
-            logger.exception("Failed to delete file path=%s during account cleanup.", file_path)
+            logger.exception("Failed to delete file path=%s during cleanup.", file_path)
 
 
 def _path_is_safe(base_dir: Path, candidate: Path) -> bool:

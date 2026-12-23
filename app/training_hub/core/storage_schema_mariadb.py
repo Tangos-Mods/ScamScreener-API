@@ -188,6 +188,23 @@ def _init_database_mariadb(database_path: Path | str) -> None:
             )
             """
         )
+        # ON DELETE CASCADE lets releases that do not know this table keep deleting uploads after a rollback.
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS upload_quarantine_files (
+                upload_id BIGINT NOT NULL,
+                payload_sha256 CHAR(64) NOT NULL,
+                created_at VARCHAR(40) NOT NULL,
+                case_count INT NOT NULL,
+                size_bytes BIGINT NOT NULL,
+                source_ip VARCHAR(80) NOT NULL DEFAULT '',
+                PRIMARY KEY (upload_id, payload_sha256),
+                FOREIGN KEY (upload_id) REFERENCES uploads(id) ON DELETE CASCADE,
+                KEY idx_upload_quarantine_files_sha (payload_sha256),
+                KEY idx_upload_quarantine_files_created_at (created_at)
+            )
+            """
+        )
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS audit_logs (

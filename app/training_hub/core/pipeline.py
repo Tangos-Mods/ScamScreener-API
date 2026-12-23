@@ -61,23 +61,28 @@ def _run_training_pipeline(
             return {"status": "failed", "message": "No accepted uploads available for training.", "run_id": None, "output_log": ""}
 
         bundle_timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        bundle_path = settings.bundles_dir / f"training-bundle-{bundle_timestamp}.jsonl"
+        bundle_path = settings.bundles_dir / f"training-bundle-{bundle_timestamp}-{secrets.token_hex(4)}.jsonl"
+        partial_path = bundle_path.with_name(f".{bundle_path.name}.tmp")
 
-        with bundle_path.open("wb") as target:
-            for row in upload_rows:
-                source_path = Path(str(row["stored_path"]))
-                if not source_path.exists():
-                    continue
+        try:
+            with partial_path.open("wb") as target:
+                for row in upload_rows:
+                    try:
+                        payload = Path(str(row["stored_path"])).read_bytes().strip()
+                    except FileNotFoundError:
+                        continue
+                    if not payload:
+                        continue
 
-                payload = source_path.read_bytes().strip()
-                if not payload:
-                    continue
-
-                if included_uploads > 0:
-                    target.write(b"\n")
-                target.write(payload)
-                included_uploads += 1
-                included_cases += int(row["case_count"])
+                    if included_uploads > 0:
+                        target.write(b"\n")
+                    target.write(payload)
+                    included_uploads += 1
+                    included_cases += int(row["case_count"])
+            if included_uploads > 0:
+                partial_path.replace(bundle_path)
+        finally:
+            partial_path.unlink(missing_ok=True)
 
         if included_uploads == 0:
             return {"status": "failed", "message": "No readable upload files found on disk.", "run_id": None, "output_log": ""}

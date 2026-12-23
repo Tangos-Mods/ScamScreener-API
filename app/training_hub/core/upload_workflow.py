@@ -19,8 +19,8 @@ from .training_data import (
     _parse_training_cases,
     _safe_file_name,
     _upload_quota_violation,
-    _write_payload,
 )
+from .stored_files import _payload_file_path, _write_payload
 
 
 class _UploadQuotaExceeded(Exception):
@@ -70,15 +70,16 @@ def _accept_training_upload(
     normalized_name = _safe_file_name(original_name)
     normalized_client_id = _normalize_client_id(client_id) if client_id is not None and client_id.strip() else ""
 
+    quarantine_path = _payload_file_path(settings.quarantine_dir, quarantine_payload_sha)
     if accepted_cases:
         audit_action = "upload.accepted"
         upload_status = "accepted"
-        stored_path = settings.uploads_dir / f"{stored_payload_sha}.jsonl"
+        stored_path = _payload_file_path(settings.uploads_dir, stored_payload_sha)
         upload_payload, upload_payload_sha, upload_case_count = stored_payload, stored_payload_sha, accepted_case_count
     else:
         audit_action = "upload.quarantined"
         upload_status = "quarantined"
-        stored_path = settings.quarantine_dir / f"{quarantine_payload_sha}.jsonl"
+        stored_path = quarantine_path
         upload_payload, upload_payload_sha, upload_case_count = (
             quarantine_payload,
             quarantine_payload_sha,
@@ -94,7 +95,9 @@ def _accept_training_upload(
             if client_identity["linked_user_id"] is not None:
                 linked_user_id = int(client_identity["linked_user_id"])
         if user_id is not None:
-            connection.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (int(user_id),)).fetchone()
+            account = connection.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (int(user_id),)).fetchone()
+            if account is None:
+                raise HTTPException(status_code=401, detail="Your account no longer exists.")
 
         quota_error = _upload_quota_violation(
             connection,
@@ -111,7 +114,7 @@ def _accept_training_upload(
         # Written before the commit so that a committed upload never points to a missing file. Names are
         # content hashes, which makes this safe to repeat when the transaction is retried.
         if quarantine_payload:
-            _write_payload(settings.quarantine_dir / f"{quarantine_payload_sha}.jsonl", quarantine_payload)
+            _write_payload(quarantine_path, quarantine_payload)
         if accepted_cases:
             _write_payload(stored_path, upload_payload)
 
@@ -120,7 +123,35 @@ def _accept_training_upload(
             f"SELECT id FROM uploads WHERE {owner_column} = ? AND payload_sha256 = ?",
             (owner_id, upload_payload_sha),
         ).fetchone()
+        now = _now_utc_iso()
+
+        def _link_quarantined_cases(owning_upload_id: int) -> None:
+            # An upload whose cases were all quarantined already points to the quarantine file itself.
+            if not accepted_cases or not quarantine_payload:
+                return
+            linked = connection.execute(
+                "SELECT upload_id FROM upload_quarantine_files WHERE upload_id = ? AND payload_sha256 = ?",
+                (owning_upload_id, quarantine_payload_sha),
+            ).fetchone()
+            if linked is None:
+                connection.execute(
+                    """
+                    INSERT INTO upload_quarantine_files (
+                        upload_id, payload_sha256, created_at, case_count, size_bytes, source_ip
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        owning_upload_id,
+                        quarantine_payload_sha,
+                        now,
+                        quarantined_case_count,
+                        len(quarantine_payload),
+                        (source_ip or "").strip()[:80],
+                    ),
+                )
+
         if own_existing is not None:
+            _link_quarantined_cases(int(own_existing["id"]))
             return {
                 "status": "duplicate",
                 "upload_id": int(own_existing["id"]),
@@ -152,7 +183,7 @@ def _accept_training_upload(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                _now_utc_iso(),
+                now,
                 int(user_id) if user_id is not None else None,
                 client_identity_id,
                 normalized_name,
@@ -166,6 +197,7 @@ def _accept_training_upload(
                 (user_agent or "").strip()[:300],
             ),
         ).lastrowid
+        _link_quarantined_cases(upload_id)
 
         inserted_cases, updated_cases, skipped_rejected_cases = _ingest_cases_from_upload(
             connection,
@@ -232,6 +264,8 @@ def _accept_training_upload(
 
     # Deleting another upload with the same content may have removed the shared file in the meantime.
     _write_payload(stored_path, upload_payload)
+    if quarantine_payload:
+        _write_payload(quarantine_path, quarantine_payload)
     return result
 
 

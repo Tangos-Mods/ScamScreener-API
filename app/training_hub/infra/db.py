@@ -171,9 +171,9 @@ class _ConnectionWrapper:
             if normalized == "begin immediate":
                 return "START TRANSACTION"
             return statement.replace("?", "%s")
-        if normalized.endswith(" for update"):
+        if normalized.endswith("for update"):
             # SQLite has no row locks. BEGIN IMMEDIATE already serializes writers there.
-            return statement.rstrip()[: -len(" for update")]
+            return statement.rstrip()[: -len("for update")]
         return statement
 
     def execute(self, sql: str, params: tuple | list = ()):

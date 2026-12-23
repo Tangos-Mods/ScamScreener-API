@@ -30,6 +30,7 @@ from .core.hub_core import (
     _run_retention_cleanup,
 )
 from .core.common import _format_integer_grouped, _format_utc_timestamp
+from .core.data_exports import _fail_interrupted_data_export_requests
 from .core.mfa import _user_requires_admin_mfa_setup
 from .routes import register_admin_routes, register_public_routes
 from .config.settings import CSRF_COOKIE_NAME, TrainingHubSettings
@@ -108,6 +109,12 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
 
         async def _data_export_worker() -> None:
             app.state.data_export_wake.set()
+            try:
+                interrupted = await run_in_threadpool(_fail_interrupted_data_export_requests, settings.database_path)
+                if interrupted:
+                    logger.warning("Marked %s interrupted account data export requests as failed.", interrupted)
+            except Exception:
+                logger.exception("Interrupted account data export requests could not be closed.")
             while True:
                 try:
                     processed = await run_in_threadpool(_process_next_data_export_request, settings)

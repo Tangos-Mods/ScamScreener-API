@@ -387,7 +387,7 @@ def _normalize_str_list(value: Any) -> list[str]:
 def _coerce_int(value: Any) -> int | None:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -546,25 +546,22 @@ def _update_training_case_label(
 
 
 def _delete_rejected_training_case_content(database_path: Path) -> dict[str, Any]:
-    deleted_at = _now_utc_iso()
-    with sqlite3.connect(database_path) as connection:
-        connection.row_factory = sqlite3.Row
+    def _delete(connection) -> list[str]:
         rows = connection.execute(
             """
             SELECT id, case_id
             FROM training_cases
             WHERE status = 'rejected' AND content_deleted_at IS NULL
             ORDER BY updated_at ASC, id ASC
+            FOR UPDATE
             """
         ).fetchall()
-        if not rows:
-            return {"deleted_cases": 0, "case_ids": []}
-
-        case_ids = [str(row["case_id"]) for row in rows if str(row["case_id"] or "").strip()]
-        case_db_ids = [int(row["id"]) for row in rows]
-        for case_db_id in case_db_ids:
+        deleted_at = _now_utc_iso()
+        for start in range(0, len(rows), 200):
+            batch = rows[start : start + 200]
+            placeholders = ", ".join("?" for _ in batch)
             connection.execute(
-                """
+                f"""
                 UPDATE training_cases
                 SET
                     updated_at = ?,
@@ -574,17 +571,20 @@ def _delete_rejected_training_case_content(database_path: Path) -> dict[str, Any
                     label = '',
                     outcome = '',
                     tag_ids_json = '[]',
-                    payload_json = '{}',
+                    payload_json = '{{}}',
                     content_deleted_at = ?
-                WHERE id = ?
+                WHERE id IN ({placeholders})
                 """,
-                (deleted_at, deleted_at, case_db_id),
+                (deleted_at, deleted_at, *(int(row["id"]) for row in batch)),
             )
-        if case_ids:
-            placeholders = ",".join("?" for _ in case_ids)
-            connection.execute(f"DELETE FROM upload_cases WHERE case_id IN ({placeholders})", tuple(case_ids))
-        connection.commit()
-        return {"deleted_cases": len(case_db_ids), "case_ids": case_ids}
+            connection.execute(
+                f"DELETE FROM upload_cases WHERE case_id IN ({placeholders})",
+                tuple(str(row["case_id"]) for row in batch),
+            )
+        return [str(row["case_id"]) for row in rows]
+
+    case_ids = sqlite3.run_in_transaction(database_path, _delete)
+    return {"deleted_cases": len(case_ids), "case_ids": case_ids}
 
 
 def _create_audit_log(

@@ -228,6 +228,25 @@ def _process_next_data_export_request(settings: TrainingHubSettings) -> bool:
     return True
 
 
+def _fail_interrupted_data_export_requests(database_path: Path | str) -> int:
+    """Close requests that a previous process left unfinished. Call it before the worker starts.
+
+    They are not repeated automatically. The user can ask for the export again.
+    """
+    def _fail(connection) -> int:
+        cursor = connection.execute(
+            """
+            UPDATE data_export_requests
+            SET status = 'failed', failed_at = ?, delivery_error = ?
+            WHERE status = 'processing'
+            """,
+            (_now_utc_iso(), "Interrupted by a server restart. Please request the export again."),
+        )
+        return int(cursor.rowcount or 0)
+
+    return sqlite3.run_in_transaction(database_path, _fail)
+
+
 def _claim_next_data_export_request(database_path: Path | str) -> dict[str, Any] | None:
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
