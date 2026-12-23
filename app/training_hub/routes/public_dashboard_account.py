@@ -32,7 +32,7 @@ from ..core.mfa import (
     _create_auth_flow,
     _load_auth_flow,
 )
-from .public_utils import RowId, request_meta as _request_meta
+from .public_utils import RowId, request_meta as _request_meta, same_site_redirect
 
 ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
 ACCOUNT_CONFIRM_TTL_MINUTES = 10
@@ -663,7 +663,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 url=f"/account/{_account_action_page(dict(flow.get('payload', {})))}?error={quote_plus(str(redirect_result.get('error', 'External confirmation could not be started.')))}",
                 status_code=303,
             )
-        return RedirectResponse(url=str(redirect_result["redirect_url"]), status_code=303)
+        return same_site_redirect(str(redirect_result["redirect_url"]))
 
     @app.get("/account/confirm/complete", response_class=HTMLResponse)
     async def account_confirm_complete(request: Request):

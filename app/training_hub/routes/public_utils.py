@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import html
 import logging
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from fastapi import HTTPException, Path as PathParameter, Request, UploadFile
-from fastapi.responses import RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ..config.settings import TrainingHubSettings
 from ..core.common import _request_client_ip
@@ -13,6 +15,21 @@ logger = logging.getLogger(__name__)
 
 # A larger number does not fit into the database and would end in a server error.
 RowId = Annotated[int, PathParameter(ge=1, le=2**63 - 1)]
+
+
+def same_site_redirect(url: str) -> HTMLResponse:
+    """Go on to ``url`` from a page of this site instead of with a redirect.
+
+    Browsers judge a whole chain of redirects by where it began. After a visit to a login provider they
+    leave out the SameSite=Strict session cookie, and after a submitted form ``form-action 'self'`` blocks
+    the way to the provider. A page in between starts a new navigation from this site.
+    """
+    target = html.escape(quote(url, safe=":/%#?=@[]!$&'()*+,;"), quote=True)
+    return HTMLResponse(
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        f'<meta http-equiv="refresh" content="0;url={target}"><title>Redirecting</title></head>'
+        f'<body><a href="{target}">Continue</a></body></html>'
+    )
 
 
 def require_admin(request: Request) -> tuple[Any, RedirectResponse | None]:

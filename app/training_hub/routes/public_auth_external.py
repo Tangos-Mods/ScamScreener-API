@@ -25,7 +25,7 @@ from ..core.hub_core import (
     _validate_csrf_token,
 )
 from ..core.mfa import _consume_auth_flow_by_id, _create_auth_flow, _load_auth_flow
-from .public_utils import logger, request_meta as _request_meta
+from .public_utils import logger, request_meta as _request_meta, same_site_redirect
 
 _ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
 _ACCOUNT_CONFIRM_TTL_MINUTES = 10
@@ -76,7 +76,7 @@ def _account_confirm_completion_response(
     method: str,
     source_ip: str,
     user_agent: str,
-) -> RedirectResponse:
+) -> HTMLResponse:
     completed_flow = _create_auth_flow(
         settings,
         user_id=int(user_id),
@@ -86,7 +86,7 @@ def _account_confirm_completion_response(
         source_ip=source_ip,
         user_agent=user_agent,
     )
-    response = RedirectResponse(url="/account/confirm/complete", status_code=303)
+    response = same_site_redirect("/account/confirm/complete")
     _set_account_confirm_cookie(response, settings, str(completed_flow["token"]))
     return response
 
@@ -186,7 +186,7 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
                 user_agent=user_agent,
             )
             if not bool(flow.get("ok")):
-                return RedirectResponse(url="/account/security?error=External+confirmation+expired", status_code=303)
+                return same_site_redirect("/account/security?error=External+confirmation+expired")
 
             profile = callback_result["profile"]
             linked_result = await run_in_threadpool(lookup_external_identity_user, settings, profile)
@@ -205,9 +205,8 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
                     source_ip=source_ip,
                     user_agent=user_agent,
                 )
-                return RedirectResponse(
-                    url=f"/account/{target_page}?error=External+confirmation+did+not+match+this+account",
-                    status_code=303,
+                return same_site_redirect(
+                    f"/account/{target_page}?error=External+confirmation+did+not+match+this+account"
                 )
             if int(linked_result["user_id"]) != target_user_id:
                 await run_in_threadpool(
@@ -224,9 +223,8 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
                     source_ip=source_ip,
                     user_agent=user_agent,
                 )
-                return RedirectResponse(
-                    url=f"/account/{target_page}?error=External+confirmation+did+not+match+this+account",
-                    status_code=303,
+                return same_site_redirect(
+                    f"/account/{target_page}?error=External+confirmation+did+not+match+this+account"
                 )
 
             await run_in_threadpool(_consume_auth_flow_by_id, settings, int(flow["id"]))
@@ -280,7 +278,7 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
             )
             return RedirectResponse(url="/login?error=Login+is+currently+disabled+for+non-admin+accounts", status_code=303)
 
-        response = RedirectResponse(url=redirect_path, status_code=303)
+        response = same_site_redirect(redirect_path)
         _set_session_cookie(response, settings, user_id, request)
         label = external_auth_provider_display_name(provider)
         details = f"Signed in with {label}."
