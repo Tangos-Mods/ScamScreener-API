@@ -19,7 +19,7 @@ import random
 from typing import Protocol
 
 from .config import MarketGuardSettings
-from .exceptions import HypixelUpstreamError, MarketGuardStorageError
+from .exceptions import HypixelUpstreamError, MarketGuardStorageError, bounded_retry_after
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,8 @@ class MarketSnapshotRefresher:
         self._sleep = sleep
         self._task: asyncio.Task[None] | None = None
         self._first_refresh_done = asyncio.Event()
+        # Pause that Hypixel asked for with its last answer.
+        self._requested_pause_seconds = 0.0
 
     @property
     def name(self) -> str:
@@ -111,6 +113,7 @@ class MarketSnapshotRefresher:
             await self._sleep(self._next_delay_seconds(succeeded))
 
     async def _refresh_once(self) -> bool:
+        self._requested_pause_seconds = 0.0
         try:
             await self._service.refresh()
         except asyncio.CancelledError:
@@ -118,6 +121,7 @@ class MarketSnapshotRefresher:
         except (HypixelUpstreamError, MarketGuardStorageError) as exc:
             # Expected upstream/storage trouble: the stored snapshot is still
             # served (as stale) and the next tick retries sooner.
+            self._requested_pause_seconds = bounded_retry_after(getattr(exc, "retry_after_seconds", None))
             logger.warning("MarketGuard %s background refresh failed: %s", self._name, exc)
             return False
         except Exception:
@@ -132,7 +136,7 @@ class MarketSnapshotRefresher:
 
     def _next_delay_seconds(self, succeeded: bool) -> float:
         if not succeeded:
-            return float(self._settings.background_refresh_retry_seconds)
+            return max(float(self._settings.background_refresh_retry_seconds), self._requested_pause_seconds)
         interval = float(self._settings.effective_background_refresh_interval_seconds)
         return interval + random.uniform(0, interval * _INTERVAL_JITTER_RATIO)
 

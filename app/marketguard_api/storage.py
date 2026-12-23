@@ -29,6 +29,7 @@ class StoredLowestBinSnapshot:
     auctioneer_uuids: dict[str, str]
     item_names: dict[str, str]
     stack_counts: dict[str, int] = field(default_factory=dict)
+    averages: dict[str, LowestBinAverageWindow] = field(default_factory=dict)
 
     @property
     def generated_at(self) -> datetime:

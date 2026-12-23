@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
@@ -10,9 +11,15 @@ from typing import Any, Generic, TypeVar
 
 from .client import HypixelAuctionClient, HypixelBazaarClient
 from .config import MarketGuardSettings
-from .exceptions import HypixelUpstreamError, MarketGuardStorageError
+from .exceptions import (
+    HypixelRateLimitError,
+    HypixelUpstreamError,
+    MarketGuardStorageError,
+    bounded_retry_after,
+)
 from .item_keys import resolve_auction_item
 from .models import BazaarSnapshot, LowestBinSnapshot, LowestBinV2Entry, LowestBinV2Snapshot
+from .single_flight import SingleFlight
 from .storage import (
     MarketGuardStorage,
     StoredLowestBinSnapshot,
@@ -23,6 +30,16 @@ from .storage import (
 logger = logging.getLogger(__name__)
 
 SnapshotT = TypeVar("SnapshotT", StoredLowestBinSnapshot, BazaarSnapshot)
+
+# Keys of the calls that concurrent requests share.
+_READ = "read"
+_REFRESH = "refresh"
+# How long a failed refresh answers for the requests that come after it.
+_FAILURE_PAUSE_SECONDS = 5.0
+# How often MariaDB is asked for a newer snapshot while the one in memory is no longer fresh.
+_STORAGE_CHECK_INTERVAL_SECONDS = 5.0
+# Room for the interval jitter and the refresh itself before scheduled data counts as stale.
+_REFRESH_LEEWAY = 1.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +206,13 @@ class _SnapshotService(Generic[SnapshotT]):
         self._client = client
         self._clock = clock or _utc_epoch_seconds
         self._storage = storage or MarketGuardStorage(settings.database_url, settings.history_retention_days)
-        self._lock = asyncio.Lock()
+        self._flights: SingleFlight[Any] = SingleFlight()
+        # Served from memory: MariaDB is only needed right after a start and for the history.
+        self._current: SnapshotT | None = None
+        self._storage_checked_at = -math.inf
+        # Set while the last refresh attempt is a failed one.
+        self._failure: HypixelUpstreamError | MarketGuardStorageError | None = None
+        self._failed_at = 0.0
         # Flipped on by the background refresher. While it owns the upstream
         # fetch, a request must never trigger one itself: a Hypixel refresh
         # costs tens of seconds, and paying it inside a request is what turned
@@ -201,7 +224,8 @@ class _SnapshotService(Generic[SnapshotT]):
     def _read(self) -> SnapshotT | None:
         raise NotImplementedError
 
-    def _write(self, snapshot: SnapshotT) -> None:
+    def _write(self, snapshot: SnapshotT) -> SnapshotT:
+        """Persist ``snapshot`` and return it with everything a response needs."""
         raise NotImplementedError
 
     async def _fetch(self) -> SnapshotT:
@@ -222,73 +246,114 @@ class _SnapshotService(Generic[SnapshotT]):
         self._inline_refresh_enabled = True
 
     async def aclose(self) -> None:
+        await self._flights.aclose()
         await self._client.aclose()
 
     async def _refresh(self) -> SnapshotT:
-        """Fetch a fresh snapshot from Hypixel and persist it.
+        """Fetch a new snapshot from Hypixel, joining a refresh that is already running.
 
-        Entry point for the background refresher. Serialized against inline
-        refreshes by the same lock so only one upstream fetch is ever in flight.
+        Entry point for the background refresher and, without one, for requests.
         """
-        async with self._lock:
-            return await self._fetch_and_persist()
+        return await self._flights.run(_REFRESH, self._fetch_and_persist)
 
     async def _load(self) -> SnapshotT:
-        """Serve the current snapshot, refreshing inline only when unavoidable.
-
-        The read path deliberately takes no lock: a stored snapshot is served
-        straight from MariaDB even while a refresh is running, so a slow Hypixel
-        fetch can never queue up client requests behind it.
-        """
+        """Serve the current snapshot, waiting for Hypixel only when nothing else is left."""
+        current = await self._current_snapshot()
         now = self._clock()
-        stored = await asyncio.to_thread(self._read)
-        if stored is not None:
-            if _is_snapshot_fresh(stored, now, self._settings.cache_ttl_seconds):
-                return stored
-            if not self._inline_refresh_enabled and _can_serve_snapshot_stale(
-                stored,
-                now,
-                self._settings.stale_if_error_seconds,
-            ):
-                # The refresher is behind (Hypixel slow or down). Serving the
-                # last good snapshot beats making the caller wait for upstream.
-                return self._as_stale(stored)
+        if current is not None and self._is_fresh(current, now):
+            return current
 
-        async with self._lock:
-            # Another caller may have refreshed while we waited for the lock.
-            recheck_now = self._clock()
-            recheck = await asyncio.to_thread(self._read)
-            if recheck is not None and _is_snapshot_fresh(recheck, recheck_now, self._settings.cache_ttl_seconds):
-                return recheck
+        servable = current is not None and _age_seconds(current, now) < self._settings.stale_if_error_seconds
+        recent_failure = self._recent_failure(now)
+        if servable and (
+            not self._inline_refresh_enabled or self._flights.is_running(_REFRESH) or recent_failure is not None
+        ):
+            # Somebody is on it, or Hypixel just failed. The last good snapshot
+            # beats making the caller wait for upstream.
+            return self._as_stale(current)
+        if recent_failure is not None:
+            raise recent_failure
 
-            fallback = recheck if recheck is not None else stored
-            try:
-                return await self._fetch_and_persist()
-            except HypixelUpstreamError:
-                if fallback is None or not _can_serve_snapshot_stale(
-                    fallback,
-                    recheck_now,
-                    self._settings.stale_if_error_seconds,
-                ):
-                    raise
-                logger.warning(
-                    "Serving stale MarketGuard %s data from MariaDB after Hypixel refresh failure.",
-                    self._dataset,
-                )
-                return self._as_stale(fallback)
+        try:
+            return await self._refresh()
+        except (HypixelUpstreamError, MarketGuardStorageError):
+            if not servable:
+                raise
+            logger.warning("Serving stale MarketGuard %s data after a failed refresh.", self._dataset)
+            return self._as_stale(current)
+
+    async def _current_snapshot(self) -> SnapshotT | None:
+        """The snapshot in memory, or a newer one from MariaDB once that one is no longer fresh."""
+        if self._current is not None and self._is_fresh(self._current, self._clock()):
+            return self._current
+        if abs(self._clock() - self._storage_checked_at) >= _STORAGE_CHECK_INTERVAL_SECONDS:
+            await self._flights.run(_READ, self._read_stored)
+        return self._current
+
+    async def _read_stored(self) -> None:
+        # MariaDB is ahead of the memory right after a start, or when another process refreshes the same database.
+        try:
+            stored = await asyncio.to_thread(self._read)
+        except MarketGuardStorageError:
+            if self._current is None:
+                raise
+            logger.warning("Could not check MariaDB for a newer MarketGuard %s snapshot.", self._dataset)
+            stored = None
+        self._storage_checked_at = self._clock()
+        if stored is not None and (self._current is None or stored.generated_at > self._current.generated_at):
+            self._current = stored
 
     async def _fetch_and_persist(self) -> SnapshotT:
-        snapshot = await self._fetch()
         try:
-            await asyncio.to_thread(self._write, snapshot)
-        except MarketGuardStorageError:
-            logger.exception(
-                "Failed to persist MarketGuard %s snapshot %s.",
-                self._dataset,
-                snapshot.snapshot_last_updated,
-            )
+            snapshot = await asyncio.to_thread(self._write, await self._fetch())
+        except HypixelUpstreamError as exc:
+            self._remember_failure(exc)
             raise
+        except MarketGuardStorageError as exc:
+            logger.exception("Failed to persist a MarketGuard %s snapshot.", self._dataset)
+            self._remember_failure(exc)
+            raise
+        except Exception as exc:
+            # A defect in here must not turn into HTTP 500 while the last good snapshot can be served.
+            logger.exception("Unexpected error during a MarketGuard %s refresh.", self._dataset)
+            failure = HypixelUpstreamError(f"The MarketGuard {self._dataset} refresh failed unexpectedly.")
+            self._remember_failure(failure)
+            raise failure from exc
+        self._current = snapshot
+        self._failure = None
         return snapshot
+
+    def _is_fresh(self, snapshot: SnapshotT, now: float) -> bool:
+        limit = float(self._settings.cache_ttl_seconds)
+        if not self._inline_refresh_enabled and self._failure is None:
+            # The refresher only starts once the interval is over and then has to
+            # wait for Hypixel. Up to that point nothing is wrong with the data.
+            limit = max(limit, self._settings.effective_background_refresh_interval_seconds) * _REFRESH_LEEWAY
+        # abs(): after the clock was set back, a snapshot from the future must not count as fresh until it caught up.
+        return abs(_age_seconds(snapshot, now)) < limit
+
+    def _remember_failure(self, failure: HypixelUpstreamError | MarketGuardStorageError) -> None:
+        self._failure = failure
+        self._failed_at = self._clock()
+
+    def _recent_failure(self, now: float) -> HypixelUpstreamError | MarketGuardStorageError | None:
+        """The last failure while it is too early for another attempt.
+
+        Without this pause every waiting request would start the next attempt and
+        wait for the same timeout again.
+        """
+        failure = self._failure
+        if failure is None:
+            return None
+        requested_pause = failure.retry_after_seconds if isinstance(failure, HypixelRateLimitError) else None
+        pause = max(_FAILURE_PAUSE_SECONDS, bounded_retry_after(requested_pause))
+        remaining = self._failed_at + pause - now
+        if not 0 < remaining <= pause:
+            return None
+        if requested_pause is not None:
+            return HypixelRateLimitError(str(failure), retry_after_seconds=math.ceil(remaining))
+        # The same object is raised again and again; each time would add to its traceback.
+        return failure.with_traceback(None)
 
 
 class LowestBinService(_SnapshotService[StoredLowestBinSnapshot]):
@@ -312,11 +377,6 @@ class LowestBinService(_SnapshotService[StoredLowestBinSnapshot]):
     async def get_lowest_bins_v2(self) -> LowestBinV2Snapshot:
         stored = await self._load()
         snapshot = stored.snapshot
-        averages = await asyncio.to_thread(
-            self._storage.get_averages,
-            list(snapshot.items.keys()),
-            anchor_day=snapshot_day_from_last_updated(snapshot.snapshot_last_updated),
-        )
         items: dict[str, LowestBinV2Entry] = {}
 
         for item_key, price in snapshot.items.items():
@@ -324,7 +384,7 @@ class LowestBinService(_SnapshotService[StoredLowestBinSnapshot]):
             if not auctioneer_uuid:
                 logger.warning("Missing auctioneer UUID for Lowest BIN key %s at price %s.", item_key, price)
                 continue
-            average_window = averages.get(item_key)
+            average_window = stored.averages.get(item_key)
             items[item_key] = LowestBinV2Entry(
                 price=price,
                 auctioneer_uuid=auctioneer_uuid,
@@ -345,15 +405,24 @@ class LowestBinService(_SnapshotService[StoredLowestBinSnapshot]):
         )
 
     def _read(self) -> StoredLowestBinSnapshot | None:
-        return self._storage.read_lowestbin_snapshot()
+        stored = self._storage.read_lowestbin_snapshot()
+        return None if stored is None else self._with_averages(stored)
 
-    def _write(self, snapshot: StoredLowestBinSnapshot) -> None:
+    def _write(self, snapshot: StoredLowestBinSnapshot) -> StoredLowestBinSnapshot:
         self._storage.write_lowestbin_snapshot(
             snapshot.snapshot,
             auctioneer_uuids=snapshot.auctioneer_uuids,
             item_names=snapshot.item_names,
             stack_counts=snapshot.stack_counts,
         )
+        return self._with_averages(snapshot)
+
+    def _with_averages(self, stored: StoredLowestBinSnapshot) -> StoredLowestBinSnapshot:
+        averages = self._storage.get_averages(
+            list(stored.snapshot.items),
+            anchor_day=snapshot_day_from_last_updated(stored.snapshot_last_updated),
+        )
+        return replace(stored, averages=averages)
 
     @staticmethod
     def _as_stale(snapshot: StoredLowestBinSnapshot) -> StoredLowestBinSnapshot:
@@ -407,8 +476,9 @@ class BazaarService(_SnapshotService[BazaarSnapshot]):
     def _read(self) -> BazaarSnapshot | None:
         return self._storage.read_bazaar_snapshot()
 
-    def _write(self, snapshot: BazaarSnapshot) -> None:
+    def _write(self, snapshot: BazaarSnapshot) -> BazaarSnapshot:
         self._storage.write_bazaar_snapshot(snapshot)
+        return snapshot
 
     @staticmethod
     def _as_stale(snapshot: BazaarSnapshot) -> BazaarSnapshot:
@@ -500,17 +570,5 @@ def _clock_datetime(clock_value: float) -> datetime:
     return datetime.fromtimestamp(float(clock_value), tz=timezone.utc)
 
 
-def _is_snapshot_fresh(
-    snapshot: StoredLowestBinSnapshot | BazaarSnapshot,
-    now_epoch_seconds: float,
-    ttl_seconds: int,
-) -> bool:
-    return (now_epoch_seconds - snapshot.generated_at.timestamp()) < ttl_seconds
-
-
-def _can_serve_snapshot_stale(
-    snapshot: StoredLowestBinSnapshot | BazaarSnapshot,
-    now_epoch_seconds: float,
-    stale_if_error_seconds: int,
-) -> bool:
-    return (now_epoch_seconds - snapshot.generated_at.timestamp()) < stale_if_error_seconds
+def _age_seconds(snapshot: StoredLowestBinSnapshot | BazaarSnapshot, now: float) -> float:
+    return now - snapshot.generated_at.timestamp()
