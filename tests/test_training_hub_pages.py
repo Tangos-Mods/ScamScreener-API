@@ -277,3 +277,46 @@ def test_numbers_dates_and_sizes_are_easy_to_read() -> None:
     assert common._format_file_size(512) == "512 B"
     assert common._format_file_size(829_440) == "810 KB"
     assert common._format_file_size(1_258_291) == "1.2 MB"
+
+
+@pytest.mark.parametrize("path", ["/legal-notice", "/privacy"])
+def test_legal_pages_keep_the_outside_look_when_signed_in(path: str, visitor: TestClient, member: TestClient) -> None:
+    for client in (visitor, member):
+        page = client.get(path)
+        assert page.status_code == 200
+        assert '<div class="outside">' in page.text
+        assert page.text.count("<h1") == 1
+
+
+def test_legal_pages_warn_while_operator_details_are_missing(settings: TrainingHubSettings, visitor: TestClient) -> None:
+    filled_in = replace(
+        settings,
+        site_operator_name="Example Operator",
+        site_postal_address="Example Street 1",
+        site_contact_channel="contact@example.com",
+    )
+    complete = TestClient(create_training_hub_app(filled_in))
+
+    for path in ("/legal-notice", "/privacy"):
+        assert "No operator name is configured." in visitor.get(path).text
+        assert "Compliance Warning" not in complete.get(path).text
+        assert "Example Operator" in complete.get(path).text
+
+
+def test_privacy_notice_lists_every_section_in_its_contents(visitor: TestClient) -> None:
+    page = visitor.get("/privacy").text
+
+    contents = re.findall(r'<li><a href="#([^"]+)">([^<]+)</a></li>', page)
+
+    assert contents
+    assert contents == re.findall(r'<h2(?: id="([^"]+)")?>([^<]+)</h2>', page)
+
+
+def test_privacy_notice_says_whether_emails_are_sent(settings: TrainingHubSettings, visitor: TestClient) -> None:
+    with_mail = replace(settings, smtp_host="smtp.example.com", smtp_from_email="hub@example.com")
+    page = TestClient(create_training_hub_app(with_mail)).get("/privacy").text
+
+    assert "smtp.example.com" in page
+    assert "Authenticated users can request an email export of their account data from the dashboard." in page
+    assert "Transactional email delivery is not enabled in this configuration." not in page
+    assert "Transactional email delivery is not enabled in this configuration." in visitor.get("/privacy").text
