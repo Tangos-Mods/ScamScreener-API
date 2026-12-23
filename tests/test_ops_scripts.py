@@ -369,7 +369,9 @@ def test_update_allows_runtime_probe_mismatch_when_external_marker_exists(
 def test_caddyfile_routes_marketguard_hub() -> None:
     caddyfile = (Path(__file__).resolve().parents[1] / "Caddyfile").read_text(encoding="utf-8")
 
-    assert "handle_path /market*" in caddyfile
+    # Not /market*, which takes /marketplace and the like as well.
+    assert "@market path /market /market/*" in caddyfile
+    assert "uri strip_prefix /market" in caddyfile
     assert "import backend marketguard-hub:8082" in caddyfile
     assert "/api/v1/ready" in caddyfile
 
@@ -401,7 +403,7 @@ def test_caddyfile_blocks_internal_routes_before_it_routes_anything() -> None:
     }
     # `respond` outside of a `handle` is sorted behind every `handle` and never runs.
     assert caddyfile.index("handle @internal {") < caddyfile.index('respond @public "Forbidden" 403')
-    assert caddyfile.index('respond @public "Forbidden" 403') < caddyfile.index("handle_path /market*")
+    assert caddyfile.index('respond @public "Forbidden" 403') < caddyfile.index("handle @market {")
 
 
 def _compose_services() -> dict[str, dict]:

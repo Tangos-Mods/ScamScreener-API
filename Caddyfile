@@ -47,7 +47,9 @@
 		import backend scamscreener-hub:8080
 	}
 
-	handle_path /market* {
+	@market path /market /market/*
+	handle @market {
+		uri strip_prefix /market
 		import backend marketguard-hub:8082
 	}
 
