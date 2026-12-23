@@ -77,7 +77,6 @@ def create_external_auth_redirect(
     *,
     provider: str,
     next_path: str,
-    reauth: bool = False,
     source_ip: str = "",
     user_agent: str = "",
 ) -> dict[str, Any]:
@@ -106,7 +105,6 @@ def create_external_auth_redirect(
         state=state,
         code_verifier=code_verifier,
         nonce=nonce,
-        reauth=reauth,
     )
     return {"ok": True, "redirect_url": authorization_url}
 
@@ -200,7 +198,6 @@ def _authorization_url_for_provider(
     state: str,
     code_verifier: str,
     nonce: str,
-    reauth: bool = False,
 ) -> str:
     redirect_uri = _callback_url(settings, provider)
     challenge = _pkce_code_challenge(code_verifier)
@@ -229,9 +226,6 @@ def _authorization_url_for_provider(
             "code_challenge": challenge,
             "code_challenge_method": "S256",
         }
-        if reauth:
-            params["prompt"] = "login"
-            params["max_age"] = "0"
         return str(discovery["authorization_endpoint"]) + "?" + urlencode(params)
 
     raise ValueError(f"Unsupported external auth provider: {provider}")

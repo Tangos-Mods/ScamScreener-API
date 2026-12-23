@@ -137,7 +137,6 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
                 settings,
                 provider=provider,
                 next_path=next,
-                reauth=False,
                 source_ip=source_ip,
                 user_agent=user_agent,
             )

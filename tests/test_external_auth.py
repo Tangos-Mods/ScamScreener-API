@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import re
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 
@@ -172,10 +173,9 @@ def test_login_page_lists_external_providers(tmp_path: Path) -> None:
 def test_external_auth_start_redirects_to_provider(tmp_path: Path, monkeypatch) -> None:
     client = TestClient(create_training_hub_app(_settings(tmp_path)))
 
-    def _fake_start(_settings, *, provider: str, next_path: str, reauth: bool, source_ip: str = "", user_agent: str = ""):
+    def _fake_start(_settings, *, provider: str, next_path: str, source_ip: str = "", user_agent: str = ""):
         assert provider == "github"
         assert next_path == "/dashboard"
-        assert reauth is False
         return {"ok": True, "redirect_url": "https://github.com/login/oauth/authorize?client_id=test"}
 
     monkeypatch.setattr("app.training_hub.routes.public_auth_external.create_external_auth_redirect", _fake_start)
@@ -299,9 +299,8 @@ def test_account_confirm_single_provider_starts_external_reauth(tmp_path: Path, 
     _login_client(client, settings, user_id=user_id)
     confirm_token = _set_confirm_flow_cookie(client, settings, user_id=user_id, page="privacy", action="data-purge")
 
-    def _fake_start(_settings, *, provider: str, next_path: str, reauth: bool, source_ip: str = "", user_agent: str = ""):
+    def _fake_start(_settings, *, provider: str, next_path: str, source_ip: str = "", user_agent: str = ""):
         assert provider == "github"
-        assert reauth is True
         assert confirm_token in next_path
         return {"ok": True, "redirect_url": "https://github.com/login/oauth/authorize?stepup=1&state=x"}
 
@@ -315,6 +314,35 @@ def test_account_confirm_single_provider_starts_external_reauth(tmp_path: Path, 
     launch = client.get("/account/confirm/external/github", follow_redirects=False)
     assert launch.status_code == 200
     assert _next_page(launch) == "https://github.com/login/oauth/authorize?stepup=1&state=x"
+
+
+def test_account_confirm_with_authelia_starts_like_a_sign_in(tmp_path: Path, monkeypatch) -> None:
+    settings = _settings(tmp_path)
+    user_id = _create_user(settings, username="owner", email="owner@example.com")
+    _link_identity(
+        settings,
+        user_id=user_id,
+        provider="authelia",
+        issuer="https://auth.example.com",
+        subject="authelia-owner",
+        username="owner",
+        email="owner@example.com",
+    )
+    client = TestClient(create_training_hub_app(settings))
+    _login_client(client, settings, user_id=user_id)
+    _set_confirm_flow_cookie(client, settings, user_id=user_id, page="privacy", action="data-purge")
+    monkeypatch.setattr(
+        "app.training_hub.core.external_auth._oidc_discovery_document",
+        lambda _issuer: {"authorization_endpoint": "https://auth.example.com/authorize"},
+    )
+
+    launch = client.get("/account/confirm/external/authelia", follow_redirects=False)
+
+    assert launch.status_code == 200
+    address = urlsplit(_next_page(launch))
+    assert address.netloc == "auth.example.com"
+    # Told to ask for the password again, Authelia 4.39 asks without end and 4.38 sends people back with an error.
+    assert not {"prompt", "max_age"} & parse_qs(address.query).keys()
 
 
 def test_external_step_up_callback_executes_confirmed_action_for_same_user(tmp_path: Path, monkeypatch) -> None:
