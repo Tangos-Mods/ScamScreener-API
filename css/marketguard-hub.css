@@ -212,7 +212,8 @@
     width: 4em;
 }
 
-.list th .ghost:empty::after {
+.list th > .ghost:empty::after,
+.item-id > .ghost:empty::after {
     width: 9em;
 }
 
@@ -336,7 +337,7 @@
         justify-content: space-between;
         order: 1;
         gap: 0 10px;
-        min-height: 0;
+        min-height: 1.4em;
     }
 
     .market .list th:nth-child(1) {
