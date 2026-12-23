@@ -796,7 +796,8 @@ def test_player_finance_returns_teapot_when_museum_rejects_server_key(tmp_path: 
     assert response.json() == {"detail": "Hypixel API key is missing or invalid."}
 
 
-def test_player_finance_preserves_museum_rate_limit_retry_after(tmp_path: Path) -> None:
+def test_player_finance_preserves_museum_rate_limit_retry_after(monkeypatch) -> None:
+    monkeypatch.setattr("app.marketguard_api.client._HYPIXEL_KEY_RATE_LIMITER", _HypixelKeyRateLimiter())
     player_uuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     profile_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 

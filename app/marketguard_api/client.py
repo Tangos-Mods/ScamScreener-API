@@ -20,6 +20,7 @@ from .exceptions import (
     HypixelUpstreamError,
     MarketGuardError,
     MojangUpstreamError,
+    bounded_retry_after,
 )
 from .models import AuctionPage, AuctionSnapshot, AuctionSnapshotSummary, BazaarProductSnapshot
 from .storage import is_storable_key
@@ -34,6 +35,8 @@ _TOTAL_TIMEOUT_FACTOR = 3
 # Attempts that one snapshot may spend on pages that failed once.
 _MAX_PAGE_RETRIES = 3
 _PAGE_RETRY_PAUSE_SECONDS = 1.0
+# Pause of all player lookups after Hypixel answered HTTP 429, unless it asks for a longer one.
+_RATE_LIMIT_PAUSE_SECONDS = 10.0
 # What the Lowest BIN index reads from an auction.
 _AUCTION_FIELDS = ("auctioneer", "bin", "item_bytes", "item_name", "starting_bid")
 
@@ -53,6 +56,10 @@ class _HypixelKeyRateLimiter:
         self._clock = clock
         self._lock = asyncio.Lock()
         self._requests: deque[float] = deque()
+        self._paused_until = -math.inf
+
+    def pause(self, seconds: float) -> None:
+        self._paused_until = self._clock() + seconds
 
     async def acquire(self, count: int = 1) -> None:
         now = self._clock()
@@ -61,12 +68,14 @@ class _HypixelKeyRateLimiter:
             while self._requests and self._requests[0] <= cutoff:
                 self._requests.popleft()
 
+            wait = self._paused_until - now
             missing = len(self._requests) + count - self._max_requests
             if missing > 0:
-                retry_after = max(1, math.ceil(self._requests[missing - 1] + self._window_seconds - now))
+                wait = max(wait, self._requests[missing - 1] + self._window_seconds - now)
+            if wait > 0:
                 raise HypixelRateLimitError(
                     "Configured Hypixel API key request limit reached.",
-                    retry_after_seconds=retry_after,
+                    retry_after_seconds=math.ceil(wait),
                 )
 
             # Count attempts, including requests that later time out, because they may still
@@ -487,6 +496,11 @@ class HypixelPlayerClient(_JsonApiClient):
             raise HypixelUpstreamError("Hypixel player API is not configured.")
 
         answer = await self._get(path, params=params, headers={"API-Key": api_key}, resource="Hypixel player data")
+        if answer.status_code == 429:
+            # Happens although the limit is kept here, for example after a restart. Clients that try
+            # again would use up the limit with refused requests and then wait even longer.
+            pause = max(_RATE_LIMIT_PAUSE_SECONDS, bounded_retry_after(answer.retry_after_seconds))
+            _HYPIXEL_KEY_RATE_LIMITER.pause(pause)
         return self._parse_success_payload(answer, resource="player data")
 
     @staticmethod

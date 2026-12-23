@@ -67,7 +67,8 @@ class PlayerService:
             *(self._resolve_identity(query.player) for query in unique_queries.values()), return_exceptions=True
         )
         found = sum(isinstance(identity, _PlayerIdentity) for identity in identities)
-        await self._hypixel_client.reserve_requests(2 * found)  # /player and /skyblock/profiles
+        if found:
+            await self._hypixel_client.reserve_requests(2 * found)  # /player and /skyblock/profiles
 
         async def _lookup(
             key: tuple[str, str],

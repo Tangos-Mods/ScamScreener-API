@@ -422,6 +422,7 @@ class _HypixelPlayers:
 
     def __init__(self) -> None:
         self.sent: list[str] = []
+        self.rate_limited: dict[str, str] | None = None  # headers of HTTP 429 answers
         self.answers: dict[str, dict[str, Any]] = {
             "/v2/resources/skyblock/skills": {"skills": {}},
             "/v2/player": {"player": {"displayname": "Tester"}},
@@ -433,6 +434,9 @@ class _HypixelPlayers:
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         if "API-Key" in request.headers:
             self.sent.append(request.url.path)
+            if self.rate_limited is not None:
+                cause = {"success": False, "cause": "Key throttle", "throttle": True}
+                return httpx.Response(429, headers=self.rate_limited, json=cause)
         return httpx.Response(200, json={"success": True, **self.answers[request.url.path]})
 
 
@@ -480,23 +484,23 @@ def test_player_lookup_reports_an_exhausted_hypixel_key_as_temporary_failure(mon
     assert _look_up(app, "b" * 32).json()["players"][0]["name"] == "Tester"
 
 
-def test_player_lookup_passes_on_how_long_hypixel_itself_asks_to_wait() -> None:
-    hypixel = _Hypixel()
-    hypixel.status_code = 429
-    hypixel.headers = {"Retry-After": "17"}
+def test_player_lookup_passes_on_how_long_hypixel_itself_asks_to_wait(monkeypatch) -> None:
+    _limit_hypixel_key(monkeypatch, max_requests=300)
+    hypixel = _HypixelPlayers()
+    hypixel.rate_limited = {"Retry-After": "17"}
 
     refused = _look_up(_player_api(hypixel), "a" * 32)
 
     assert (refused.status_code, refused.headers.get("Retry-After")) == (503, "17")
 
 
-@pytest.mark.parametrize(
-    ("path", "payload"),
-    [
-        ("/api/v1/players", {"players": [{"player": "b" * 32}]}),
-        ("/api/v1/player-finance", {"playerUuid": "b" * 32, "profileId": "c" * 32}),
-    ],
-)
+_LOOKUPS = [
+    ("/api/v1/players", {"players": [{"player": "b" * 32}]}),
+    ("/api/v1/player-finance", {"playerUuid": "b" * 32, "profileId": "c" * 32}),
+]
+
+
+@pytest.mark.parametrize(("path", "payload"), _LOOKUPS)
 def test_lookup_is_not_started_if_the_hypixel_key_does_not_last_for_all_of_it(monkeypatch, path, payload) -> None:
     """Half a lookup spends the key without an answer. Clients that try again would then keep a busy key used up."""
     now = _limit_hypixel_key(monkeypatch, max_requests=3)
@@ -539,3 +543,47 @@ def test_name_without_a_player_costs_neither_hypixel_requests_nor_the_other_answ
 
     assert [player["status"] for player in answer.json()["players"]] == [expected_status, "profile_not_found"]
     assert len(hypixel.sent) == 2
+
+
+@pytest.mark.parametrize(("headers", "pause"), [({}, 10.0), ({"Retry-After": "45"}, 45.0)])
+def test_lookups_pause_after_hypixel_answered_that_the_limit_is_reached(monkeypatch, headers, pause) -> None:
+    """Refused requests count against the key as well. Clients that try again used it up with them,
+    so that lookups kept failing for minutes after Hypixel was back."""
+    now = _limit_hypixel_key(monkeypatch, max_requests=300)
+    hypixel = _HypixelPlayers()
+    hypixel.rate_limited = headers
+    app = _player_api(hypixel)
+    assert _look_up(app, "a" * 32).status_code == 503
+    hypixel.rate_limited = None
+    hypixel.sent.clear()
+
+    now[0] = pause - 4.5
+    for path, payload in _LOOKUPS:
+        waiting = _request_without_lifespan(app, "QUERY", path, payload)
+        assert (waiting.status_code, waiting.headers.get("Retry-After"), hypixel.sent) == (503, "5", [])
+
+    now[0] = pause
+    for path, payload in _LOOKUPS:
+        assert _request_without_lifespan(app, "QUERY", path, payload).status_code == 200
+
+
+@pytest.mark.parametrize(("headers", "expected"), [({}, "299"), ({"Retry-After": "900"}, "899")])
+def test_retry_after_covers_both_the_pause_and_the_limit(monkeypatch, headers, expected) -> None:
+    now = _limit_hypixel_key(monkeypatch, max_requests=2)
+    hypixel = _HypixelPlayers()
+    hypixel.rate_limited = headers
+    app = _player_api(hypixel)
+    assert _look_up(app, "a" * 32).status_code == 503
+
+    now[0] = 1.0
+    assert _look_up(app, "b" * 32).headers.get("Retry-After") == expected
+
+
+def test_name_without_a_player_is_answered_during_the_pause(monkeypatch) -> None:
+    _limit_hypixel_key(monkeypatch, max_requests=300)
+    hypixel = _HypixelPlayers()
+    hypixel.rate_limited = {}
+    app = _player_api(hypixel)
+    assert _look_up(app, "a" * 32).status_code == 503
+
+    assert _look_up(app, "Somebody").json()["players"][0]["status"] == "not_found"
