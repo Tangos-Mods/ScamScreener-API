@@ -261,6 +261,7 @@ class HypixelAuctionClient(_JsonApiClient):
             # index, and two folds at once would corrupt it.
             consume_lock = asyncio.Lock()
             retries_left = _MAX_PAGE_RETRIES
+            aborted = False
 
             async def _fetch_with_retry(page_number: int) -> AuctionPage:
                 # One hiccup among ~50 pages should not cost the whole snapshot. The
@@ -271,11 +272,13 @@ class HypixelAuctionClient(_JsonApiClient):
                 except (HypixelRateLimitError, HypixelSnapshotDriftError):
                     raise
                 except HypixelUpstreamError as exc:
-                    if retries_left <= 0:
+                    if aborted or retries_left <= 0:
                         raise
                     retries_left -= 1
                     logger.warning("Asking again for Hypixel auction page %s: %s", page_number, exc)
-                await asyncio.sleep(_PAGE_RETRY_PAUSE_SECONDS)
+                    await asyncio.sleep(_PAGE_RETRY_PAUSE_SECONDS)
+                    if aborted:
+                        raise
                 return await self._fetch_page(page_number)
 
             async def _worker() -> None:
@@ -284,6 +287,8 @@ class HypixelAuctionClient(_JsonApiClient):
                 # workers on one thread and never preempts between the next()
                 # and the await that follows it.
                 for page_number in page_numbers:
+                    if aborted:
+                        return
                     page = await _fetch_with_retry(page_number)
                     if page.last_updated != last_updated:
                         raise HypixelSnapshotDriftError(
@@ -300,11 +305,11 @@ class HypixelAuctionClient(_JsonApiClient):
             try:
                 await asyncio.gather(*workers)
             finally:
-                # On drift (or any failure) the remaining workers would keep
-                # fetching pages nobody wants; stop them right away.
-                for worker in workers:
-                    if not worker.done():
-                        worker.cancel()
+                # On drift (or any failure) nobody wants the remaining pages. The
+                # requests that are already running still get to finish: httpx can
+                # lose the pool slot of a cancelled one for good. Only a cancel from
+                # outside, like a shutdown, reaches them, passed on by gather().
+                aborted = True
                 await asyncio.gather(*workers, return_exceptions=True)
 
         if total_auctions < announced_auctions * (1 - _MAX_MISSING_AUCTIONS_RATIO):

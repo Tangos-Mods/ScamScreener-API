@@ -128,6 +128,80 @@ def test_a_rate_limited_page_is_not_asked_for_again() -> None:
     assert requested.count(2) == 1
 
 
+class _RenewedHouse:
+    """Twenty pages. Page 1 reports a newer snapshot as soon as all eight workers are waiting for a page."""
+
+    def __init__(self, answer_after: float) -> None:
+        self.answer_after = answer_after
+        self.requested: list[int] = []
+        self.cancelled: list[int] = []
+        self.renewed = asyncio.Event()
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params["page"])
+        self.requested.append(page)
+        if page == 2:
+            return httpx.Response(502)  # pauses before it asks again
+        if len(self.requested) == 9:
+            self.renewed.set()
+        try:
+            if page > 0:
+                await self.renewed.wait()
+            if page > 1:
+                await asyncio.sleep(self.answer_after)
+        except asyncio.CancelledError:
+            self.cancelled.append(page)
+            raise
+        if page == 3:
+            return httpx.Response(502)
+        return httpx.Response(
+            200,
+            json={"success": True, "totalPages": 20, "lastUpdated": _LAST_UPDATED + (page == 1), "auctions": []},
+        )
+
+
+def test_an_aborted_walk_lets_its_running_requests_finish(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A request that is cancelled at a bad moment keeps its slot in the connection pool for ever."""
+    monkeypatch.setattr(client_module, "_PAGE_RETRY_PAUSE_SECONDS", 0.05)
+
+    async def _exercise() -> _RenewedHouse:
+        house = _RenewedHouse(answer_after=0.02)
+        service = _marketguard_service(replace(_marketguard_settings(), snapshot_retries=1), house)
+        with pytest.raises(HypixelUpstreamError, match="consistent"):
+            await service.refresh()
+        await service.aclose()
+        return house
+
+    house = asyncio.run(_exercise())
+    assert house.cancelled == []
+    assert sorted(house.requested) == list(range(9))
+
+
+@pytest.mark.parametrize("after_the_abort", [False, True])
+def test_shutdown_does_not_wait_for_the_running_requests(
+    after_the_abort: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client_module, "_PAGE_RETRY_PAUSE_SECONDS", 0.01)
+
+    async def _exercise() -> _RenewedHouse:
+        house = _RenewedHouse(answer_after=60)
+        service = _marketguard_service(_marketguard_settings(), house)
+        refresh = asyncio.create_task(service.refresh())
+        if after_the_abort:
+            await house.renewed.wait()
+            await asyncio.sleep(0.05)
+        else:
+            while len(house.requested) < 5:
+                await asyncio.sleep(0)
+        async with asyncio.timeout(2):
+            await service.aclose()
+        with pytest.raises(asyncio.CancelledError):
+            await refresh
+        return house
+
+    assert asyncio.run(_exercise()).cancelled
+
+
 def test_a_snapshot_from_the_future_does_not_delete_the_price_history() -> None:
     today = date(2026, 3, 31)
 
