@@ -369,9 +369,14 @@ def test_caddyfile_names_the_client_itself() -> None:
     """The first entry of X-Forwarded-For comes from the visitor, who can put anything there."""
     caddyfile = (_ROOT / "Caddyfile").read_text(encoding="utf-8")
 
-    assert "header_up X-Forwarded-For {client_ip}" in caddyfile
-    assert "{http.request.header.X-Forwarded-For}" not in caddyfile
+    assert "request_header @known_client X-Forwarded-For {client_ip}" in caddyfile
     assert "trusted_proxies_strict" in caddyfile
+    # If the edge proxy only names Cloudflare, that has to do, or all visitors would share one rate limit.
+    # Only the last entry: the visitor cannot put anything behind what the edge proxy appends.
+    assert "@known_client not client_ip private_ranges" in caddyfile
+    assert "vars_regexp last {http.request.header.X-Forwarded-For} ([^,\\s]+)\\s*$" in caddyfile
+    assert "request_header @hidden_client X-Forwarded-For {re.last.1}" in caddyfile
+    assert "header_up X-Forwarded-For {http.request.header.X-Forwarded-For}" in caddyfile
 
 
 def test_caddyfile_blocks_internal_routes_before_it_routes_anything() -> None:

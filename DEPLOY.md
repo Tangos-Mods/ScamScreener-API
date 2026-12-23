@@ -159,6 +159,19 @@ scamscreener.example.com {
 
 `X-Forwarded-For` decides which client a request counts for in the rate limits. Private addresses and the published Cloudflare ranges are accepted as proxies. If any other public proxy or CDN sits in front of the server, add its addresses to `CADDY_EXTRA_TRUSTED_PROXIES` (space-separated IPs or CIDR ranges); otherwise all of its visitors share one rate limit.
 
+Behind Cloudflare, the edge proxy also has to pass on the address that Cloudflare sends. Otherwise it only names the Cloudflare machine, and all players behind that machine share one rate limit. A Caddy does so once it trusts Cloudflare. Put this at the top of the edge proxy's own Caddyfile:
+
+```caddyfile
+{
+	servers {
+		trusted_proxies static CLOUDFLARE_RANGES
+		trusted_proxies_strict
+	}
+}
+```
+
+Replace `CLOUDFLARE_RANGES` with the ranges from the `trusted_proxies` line of the `Caddyfile` in this repository. `grep -o '173\.245\.48\.0/20.*' Caddyfile` prints them.
+
 Create the deployment directory:
 
 ```bash
@@ -518,7 +531,7 @@ Certificates and the ports `80` and `443` belong to the edge proxy, not to this 
 
 ### Visitors get `429` although they send few requests
 
-They probably share one address. Check that the edge proxy sets `X-Forwarded-For`, and that every public proxy in front of it is covered by `CADDY_EXTRA_TRUSTED_PROXIES`, see section 7.
+They probably share one address. Check that the edge proxy sets `X-Forwarded-For`, that it trusts Cloudflare if Cloudflare is in front of it, and that every other public proxy in front of it is covered by `CADDY_EXTRA_TRUSTED_PROXIES`, see section 7.
 
 ### The app keeps redirecting to HTTPS
 
