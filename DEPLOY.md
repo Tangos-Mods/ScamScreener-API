@@ -414,7 +414,7 @@ If you rely on external sign-in, keep `TRAINING_HUB_ADMIN_USERNAMES` or `TRAININ
 
 ## 14) Regular Updates
 
-`update.py` rebuilds and restarts whatever is checked out; it does not fetch new commits (its `--pull` only refreshes the base image of the app). Keep `.env.production`, then run the commands below. They print the release that is running, so that you can go back to it, and only rebuild if the new one could be pulled:
+`update.py` rebuilds and restarts whatever is checked out; it does not fetch new commits (its `--pull` only refreshes the base image of the app). Keep `.env.production`, then run the commands below. They first print the release that is running. Note it, so that you can go back to it; a second run already prints the new one. They only rebuild if the new release could be pulled:
 
 ```bash
 cd /srv/scamscreener &&
@@ -431,6 +431,7 @@ If git says `not a git repository`, the files were uploaded, as this document us
 
 ```bash
 git clone --no-checkout https://github.com/Tangos-Mods/scamscreener-api.git ~/scamscreener-clone &&
+  git -C ~/scamscreener-clone config core.fileMode false &&
   git -C ~/scamscreener-clone reset --quiet e662263 &&
   mv ~/scamscreener-clone/.git /srv/scamscreener/
 ```
@@ -439,7 +440,7 @@ git clone --no-checkout https://github.com/Tangos-Mods/scamscreener-api.git ~/sc
 cd /srv/scamscreener && git status --short
 ```
 
-`e662263` is the last release that was meant to be uploaded. The list shows how your files differ from it, which should only be your own changes and the permissions in `scripts/`. If it shows far more, another release is running: run `git reset --quiet` in `/srv/scamscreener` with the commit of that one. Then update as above.
+`e662263` is the last release that was meant to be uploaded. The list shows how your files differ from it, which should only be your own changes. Permissions are ignored, because an upload does not keep them. If the list shows far more, another release is running: run `git reset --quiet` in `/srv/scamscreener` with the commit of that one. Then update as above.
 
 ## 15) Logs And Restarts
 
@@ -528,7 +529,9 @@ cd /srv/scamscreener &&
   python3 scripts/update.py
 ```
 
-This rebuilds the old release and keeps the data. `docker compose up -d` is not enough: it starts the image that was built last, which is the new release. If you changed `.env.production` for the new release, restore the old file first. Restore a database backup only if the data itself is damaged.
+If git complains about local changes, set these files aside as in section 14 and run the commands again.
+
+They rebuild the old release and keep the data. `docker compose up -d` is not enough: it starts the image that was built last, which is the new release. If you changed `.env.production` for the new release, restore the old file first. Restore a database backup only if the data itself is damaged.
 
 To return to the newest release later, run `git checkout main` and continue with section 14.
 
