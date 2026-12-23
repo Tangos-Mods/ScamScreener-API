@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -11,7 +12,9 @@ from fastapi.testclient import TestClient
 
 from app.training_hub.core import upload_workflow
 from app.training_hub.core.admin_ops import _delete_rejected_training_case_content
+from app.training_hub.core.content_scrubbing import _create_content_scrub_rule
 from app.training_hub.core.upload_workflow import _accept_training_upload
+from app.training_hub.infra import db as sqlite3
 from training_hub_support import Hub, anonymous_upload, case_payload, csrf_token, encode_cases, hub  # noqa: F401
 
 
@@ -54,6 +57,23 @@ def test_malformed_uploads_are_rejected_without_leaving_rows(hub: Hub, line: byt
     assert hub.scalar("SELECT COUNT(*) FROM uploads") == 0
     assert hub.scalar("SELECT COUNT(*) FROM client_identities") == 0
     assert list(hub.settings.uploads_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("with_rule", [False, True], ids=["no-rules", "scrub-rule"])
+def test_nesting_is_limited(hub: Hub, with_rule: bool) -> None:
+    owner = hub.add_user("owner", admin=True)
+    if with_rule:
+        _create_content_scrub_rule(
+            hub.settings.database_path, actor_user_id=owner, pattern_text="secret", match_mode="contains", use_regex=False
+        )
+    client = _client(hub)
+    case = b'{"format":"training_case_v2","schemaVersion":2,"caseId":"a","x":'
+
+    for depth in (100, 1_000, 9_994):
+        response = anonymous_upload(client, "client-1", case + b"[" * depth + b"]" * depth + b"}")
+        assert (response.status_code, response.json()["detail"]) == (400, "Invalid JSON on line 1: Nesting is too deep")
+    assert anonymous_upload(client, "client-1", case + b"[" * 99 + b"]" * 99 + b"}").status_code == 201
+    assert anonymous_upload(client, "client-1", case + b"[" + b"[]," * 5_000 + b"[]]}").status_code == 201
 
 
 def test_only_newlines_separate_cases(hub: Hub) -> None:
@@ -148,6 +168,25 @@ def test_same_new_client_uploading_twice_at_once_gets_one_upload(hub: Hub) -> No
     assert hub.scalar("SELECT COUNT(*) FROM uploads") == 1
     assert hub.scalar("SELECT COUNT(*) FROM client_identities") == 1
     assert hub.scalar("SELECT COUNT(*) FROM training_cases") == 40
+
+
+def test_upload_succeeds_while_the_same_content_of_somebody_else_is_deleted(hub: Hub) -> None:
+    payload = encode_cases(case_payload("case-1"))
+    first = _accept(hub, "client-1", payload)
+    with ThreadPoolExecutor(max_workers=1) as pool, sqlite3.connect(hub.settings.database_path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DELETE FROM upload_cases")
+        connection.execute("DELETE FROM training_cases")
+        connection.execute("DELETE FROM uploads")
+        second = pool.submit(_accept, hub, "client-2", payload)
+        time.sleep(0.5)
+        connection.commit()
+        result = second.result()
+
+    assert (result["status"], result["inserted_cases"]) == ("accepted", 1)
+    assert hub.rows("SELECT id, duplicate_of_upload_id FROM uploads WHERE id <> ?", (first["upload_id"],)) == [
+        {"id": result["upload_id"], "duplicate_of_upload_id": None}
+    ]
 
 
 def test_different_clients_with_the_same_cases_at_once_all_succeed(hub: Hub) -> None:

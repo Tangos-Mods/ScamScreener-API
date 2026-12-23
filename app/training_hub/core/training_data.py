@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,10 @@ _CASE_OUTCOME_MAX_LENGTH = 64
 # Real cases have a few thousand characters. Escaped as JSON and SQL, a character takes up to 14 bytes, and
 # MariaDB refuses statements above 16 MB by default.
 CASE_MAX_LENGTH = 1_000_000
+# One character can take twelve in the stored JSON, for example an emoji as \ud83d\ude00.
+_CASE_MAX_GROWTH = 12
+# Cases of the mod have about six levels. The JSON encoder and the scrub rules recurse.
+_CASE_MAX_NESTING = 100
 _CASE_BATCH_SIZE = 200
 # JSON strings may contain U+0085, U+2028 and similar characters unescaped, so str.splitlines() would cut
 # through the middle of a case. Only real line breaks separate cases.
@@ -149,6 +154,48 @@ def _lock_client_identity(connection, normalized_client_id: str) -> sqlite3.Row:
     ).fetchone()
 
 
+def _replaceable_cases(
+    connection, user_id: int | None, client_identity_id: int | None, linked_user_id: int | None
+) -> Callable[[sqlite3.Row], bool]:
+    """Return the check whether a case belongs to the uploader: the client itself, or the account with its clients."""
+    account_id = user_id if user_id is not None else linked_user_id
+    owned_client_ids = {client_identity_id} if client_identity_id is not None else set()
+    if account_id is not None:
+        owned_client_ids.update(
+            int(row["id"])
+            for row in connection.execute(
+                "SELECT id FROM client_identities WHERE linked_user_id = ?", (int(account_id),)
+            ).fetchall()
+        )
+
+    def _may_replace(row: sqlite3.Row) -> bool:
+        owner_user_id, owner_client_id = row["created_by_user_id"], row["created_by_client_identity_id"]
+        if owner_user_id is None and owner_client_id is None:
+            return True
+        return (account_id is not None and owner_user_id == account_id) or owner_client_id in owned_client_ids
+
+    return _may_replace
+
+
+def _is_upload_current(
+    connection, upload_id: int, *, user_id: int | None, client_identity_id: int | None, linked_user_id: int | None
+) -> bool:
+    """Whether the uploader's cases still have the content of this upload, or a later upload changed them."""
+    may_replace = _replaceable_cases(connection, user_id, client_identity_id, linked_user_id)
+    rows = connection.execute(
+        """
+        SELECT tc.id, tc.created_by_user_id, tc.created_by_client_identity_id
+        FROM upload_cases uc
+        LEFT JOIN training_cases tc ON tc.case_id = uc.case_id
+        WHERE uc.upload_id = ?
+          AND tc.content_deleted_at IS NULL
+          AND (tc.source_upload_id IS NULL OR tc.source_upload_id <> ?)
+        """,
+        (int(upload_id), int(upload_id)),
+    ).fetchall()
+    return not any(row["id"] is None or may_replace(row) for row in rows)
+
+
 def _ingest_cases_from_upload(
     connection,
     *,
@@ -166,22 +213,7 @@ def _ingest_cases_from_upload(
 
     Returns the number of new, already known and skipped (deleted by an admin) cases.
     """
-    account_id = user_id if user_id is not None else linked_user_id
-    owned_client_ids = {client_identity_id} if client_identity_id is not None else set()
-    if account_id is not None:
-        owned_client_ids.update(
-            int(row["id"])
-            for row in connection.execute(
-                "SELECT id FROM client_identities WHERE linked_user_id = ?", (int(account_id),)
-            ).fetchall()
-        )
-
-    def _may_replace(row: sqlite3.Row) -> bool:
-        owner_user_id, owner_client_id = row["created_by_user_id"], row["created_by_client_identity_id"]
-        if owner_user_id is None and owner_client_id is None:
-            return True
-        return (account_id is not None and owner_user_id == account_id) or owner_client_id in owned_client_ids
-
+    may_replace = _replaceable_cases(connection, user_id, client_identity_id, linked_user_id)
     now = _now_utc_iso()
     inserted = 0
     known = 0
@@ -191,6 +223,12 @@ def _ingest_cases_from_upload(
     latest_by_case_id = {_case_id(payload): payload for payload in parsed_cases}
     for batch in _batches(list(latest_by_case_id.items()), _CASE_BATCH_SIZE):
         rows_by_case_id = _lock_training_cases(connection, [case_id for case_id, _ in batch])
+        encoded = {case_id: _json_dumps(payload) for case_id, payload in batch}
+        # Load only content that can be equal. Otherwise a small upload could load 200 very large cases.
+        stored_payloads = _stored_payloads(
+            connection,
+            [int(row["id"]) for case_id, row in rows_by_case_id.items() if row["payload_length"] == len(encoded[case_id])],
+        )
         accepted: dict[str, dict[str, Any]] = {}
         new_rows: list[tuple[Any, ...]] = []
         changed_rows: list[tuple[Any, ...]] = []
@@ -202,7 +240,7 @@ def _ingest_cases_from_upload(
                 continue
             accepted[case_id] = payload
             label, outcome, tags = _extract_case_fields(payload)
-            payload_json = _json_dumps(payload)
+            payload_json = encoded[case_id]
             if existing is None:
                 new_rows.append(
                     (
@@ -221,9 +259,9 @@ def _ingest_cases_from_upload(
                 )
                 continue
             known += 1
-            if not _may_replace(existing):
+            if not may_replace(existing):
                 continue
-            if str(existing["payload_json"]) == payload_json:
+            if stored_payloads.get(int(existing["id"])) == payload_json:
                 unchanged_ids.append(int(existing["id"]))
             else:
                 changed_rows.append(
@@ -286,7 +324,8 @@ def _lock_training_cases(connection, case_ids: list[str]) -> dict[str, sqlite3.R
         return {}
     rows = connection.execute(
         f"""
-        SELECT id, case_id, status, payload_json, content_deleted_at, created_by_user_id, created_by_client_identity_id
+        SELECT id, case_id, created_at, content_deleted_at, created_by_user_id, created_by_client_identity_id,
+               source_upload_id, LENGTH(payload_json) AS payload_length
         FROM training_cases
         WHERE id IN ({", ".join("?" for _ in ids)})
         ORDER BY id
@@ -297,13 +336,22 @@ def _lock_training_cases(connection, case_ids: list[str]) -> dict[str, sqlite3.R
     return {str(row["case_id"]): row for row in rows}
 
 
+def _stored_payloads(connection, row_ids: list[int]) -> dict[int, str]:
+    if not row_ids:
+        return {}
+    rows = connection.execute(
+        f"SELECT id, payload_json FROM training_cases WHERE id IN ({', '.join('?' for _ in row_ids)})", tuple(row_ids)
+    ).fetchall()
+    return {int(row["id"]): str(row["payload_json"]) for row in rows}
+
+
 def _batches(values: list[Any], size: int) -> list[list[Any]]:
     return [values[start : start + size] for start in range(0, len(values), max(1, int(size)))]
 
 
 def _is_tombstoned_case(row: sqlite3.Row) -> bool:
     """Rejected cases whose content was deleted keep their caseId blocked."""
-    return str(row["status"] or "").strip().lower() == "rejected" and bool(str(row["content_deleted_at"] or "").strip())
+    return bool(row["content_deleted_at"])
 
 
 def _upsert_upload_case_entries(
@@ -410,11 +458,10 @@ def _parse_training_cases(payload_text: str) -> list[dict[str, Any]]:
             continue
 
         if len(line) > CASE_MAX_LENGTH:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Line {line_number} is longer than {CASE_MAX_LENGTH} characters.",
-            )
+            raise _case_too_long(line_number)
         payload = _parse_case_json(line, line_number)
+        if len(line) * _CASE_MAX_GROWTH > CASE_MAX_LENGTH and len(_json_dumps(payload)) > CASE_MAX_LENGTH:
+            raise _case_too_long(line_number)
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail=f"Line {line_number} must be a JSON object.")
         if str(payload.get("format", "")).strip().lower() != TRAINING_FORMAT:
@@ -446,9 +493,16 @@ def _parse_training_cases(payload_text: str) -> list[dict[str, Any]]:
     return parsed_cases
 
 
+def _case_too_long(line_number: int) -> HTTPException:
+    return HTTPException(status_code=400, detail=f"Line {line_number} is longer than {CASE_MAX_LENGTH} characters.")
+
+
 def _parse_case_json(line: str, line_number: int) -> Any:
     try:
-        return json.loads(line, parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
+        value = json.loads(line, parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
+        if line.count("[") + line.count("{") > _CASE_MAX_NESTING and _is_nested_deeper_than(value, _CASE_MAX_NESTING):
+            raise RecursionError
+        return value
     except json.JSONDecodeError as exception:
         raise HTTPException(status_code=400, detail=f"Invalid JSON on line {line_number}: {exception.msg}") from exception
     except RecursionError as exception:
@@ -456,6 +510,20 @@ def _parse_case_json(line: str, line_number: int) -> Any:
     except ValueError as exception:
         # Non-finite constants, and integers beyond Python's digit limit.
         raise HTTPException(status_code=400, detail=f"Invalid JSON on line {line_number}: Unsupported number") from exception
+
+
+def _is_nested_deeper_than(value: Any, levels: int) -> bool:
+    containers = [value]
+    for _ in range(levels):
+        containers = [
+            child
+            for container in containers
+            for child in (container.values() if isinstance(container, dict) else container)
+            if isinstance(child, (dict, list))
+        ]
+        if not containers:
+            return False
+    return True
 
 
 def _reject_json_constant(name: str) -> None:

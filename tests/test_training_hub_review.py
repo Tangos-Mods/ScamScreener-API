@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.training_hub.core import account_ops, upload_workflow
 from app.training_hub.core.account_ops import _delete_user_upload
 from app.training_hub.core.admin_ops import (
     _admin_case_detail,
@@ -22,6 +23,7 @@ from app.training_hub.core.admin_ops import (
 )
 from app.training_hub.core.content_scrubbing import _create_content_scrub_rule, _scrub_regex_value
 from app.training_hub.core.pipeline import _run_training_pipeline
+from app.training_hub.core.recovery_retention import _run_retention_cleanup
 from app.training_hub.core.upload_workflow import _accept_training_upload
 from training_hub_support import Hub, anonymous_upload, case_payload, encode_cases, hub  # noqa: F401
 
@@ -112,6 +114,167 @@ def test_taking_a_verdict_back_reaches_the_hub(hub: Hub) -> None:
 
     assert result["status"] == "duplicate"
     assert _case(hub, "case-1")["label"] == "risk"
+
+
+def test_changing_a_verdict_back_and_forth_always_keeps_the_last_one(hub: Hub) -> None:
+    for label in ("risk", "safe", "risk", "safe", "risk"):
+        _upload(hub, case_payload("case-1", label=label))
+        assert _case(hub, "case-1")["label"] == label
+
+
+def test_a_file_is_applied_when_its_client_was_linked_after_the_first_try(hub: Hub) -> None:
+    alice = hub.add_user("alice")
+    _upload(hub, case_payload("case-1", label="risk"), user_id=alice)
+    newer = case_payload("case-1", label="safe")
+    _upload(hub, newer, client_id="client-1")
+    assert _case(hub, "case-1")["label"] == "risk"
+    hub.execute("UPDATE client_identities SET linked_user_id = ? WHERE normalized_client_id = 'client-1'", (alice,))
+
+    assert _upload(hub, newer, client_id="client-1")["status"] == "duplicate"
+
+    assert _case(hub, "case-1")["label"] == "safe"
+
+
+def test_repeating_an_upload_with_cases_of_others_changes_nothing(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    _upload(hub, case_payload("case-1", "original chat"), client_id="client-1")
+    own = (case_payload("case-1", "other chat"), case_payload("case-2"))
+    _upload(hub, *own, client_id="client-2")
+    monkeypatch.setattr(upload_workflow, "_ingest_cases_from_upload", lambda *args, **kwargs: pytest.fail("applied again"))
+
+    assert _upload(hub, *own, client_id="client-2")["status"] == "duplicate"
+
+
+def test_deleting_an_upload_does_not_replace_a_case_of_somebody_else(hub: Hub) -> None:
+    alice, mallory = hub.add_user("alice"), hub.add_user("mallory")
+    _upload(hub, case_payload("case-1", "original chat"), user_id=alice)
+    _review(hub, "case-1", status="approved", label="safe")
+    first = _upload(hub, case_payload("case-1", "injected chat"), user_id=mallory)
+    _upload(hub, case_payload("case-1", "injected again"), user_id=mallory)
+
+    _delete_user_upload(hub.settings, mallory, int(first["upload_id"]))
+
+    case = _case(hub, "case-1")
+    assert (case["status"], case["label"], case["created_by_user_id"]) == ("approved", "safe", alice)
+    assert "original chat" in case["payload_json"]
+
+
+def test_deleting_an_old_upload_keeps_the_owner_of_its_cases(hub: Hub) -> None:
+    alice, mallory = hub.add_user("alice"), hub.add_user("mallory")
+    first = _upload(hub, case_payload("case-1", "version 1"), user_id=alice)
+    _upload(hub, case_payload("case-1", "injected chat"), user_id=mallory)
+    _upload(hub, case_payload("case-1", "version 2"), user_id=alice)
+
+    _delete_user_upload(hub.settings, alice, int(first["upload_id"]))
+    assert "version 2" in _case(hub, "case-1")["payload_json"]
+    _upload(hub, case_payload("case-1", "injected again"), user_id=mallory)
+    _upload(hub, case_payload("case-1", "version 3"), user_id=alice)
+
+    case = _case(hub, "case-1")
+    assert case["created_by_user_id"] == alice
+    assert "version 3" in case["payload_json"]
+
+
+def test_deleting_the_current_version_brings_back_the_one_before(hub: Hub) -> None:
+    alice, mallory = hub.add_user("alice"), hub.add_user("mallory")
+    _upload(hub, case_payload("case-1", "version 1"), user_id=alice)
+    current = _upload(hub, case_payload("case-1", "version 2"), user_id=alice)
+    _upload(hub, case_payload("case-1", "injected chat"), user_id=mallory)
+    _review(hub, "case-1", status="approved")
+
+    _delete_user_upload(hub.settings, alice, int(current["upload_id"]))
+
+    case = _case(hub, "case-1")
+    assert (case["status"], case["created_by_user_id"]) == ("submitted", alice)
+    assert "version 1" in case["payload_json"]
+
+
+def test_deleting_an_older_upload_keeps_a_verdict_that_was_taken_back(hub: Hub) -> None:
+    alice = hub.add_user("alice")
+    oldest = _upload(hub, case_payload("case-1", "draft"), user_id=alice)
+    risk = _upload(hub, case_payload("case-1", label="risk"), user_id=alice)
+    _upload(hub, case_payload("case-1", label="safe"), user_id=alice)
+    _upload(hub, case_payload("case-1", label="risk"), user_id=alice)
+    _review(hub, "case-1", status="approved")
+
+    _delete_user_upload(hub.settings, alice, int(oldest["upload_id"]))
+
+    case = _case(hub, "case-1")
+    assert (case["status"], case["label"], case["source_upload_id"]) == ("approved", "risk", risk["upload_id"])
+
+
+def test_cases_uploaded_while_another_upload_is_deleted_are_kept(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    alice, bob = hub.add_user("alice"), hub.add_user("bob")
+    shared = [case_payload(f"case-{number}") for number in range(5)]
+    own = _upload(hub, *shared, user_id=alice)
+    in_between = threading.Thread(target=lambda: _upload(hub, *shared, case_payload("only-bob"), user_id=bob))
+    original = account_ops._case_ids_in_uploads
+
+    def _then_upload(*args: object) -> set[str]:
+        case_ids = original(*args)
+        in_between.start()
+        in_between.join(timeout=1)  # SQLite makes the upload wait until the deletion is finished.
+        return case_ids
+
+    monkeypatch.setattr(account_ops, "_case_ids_in_uploads", _then_upload)
+    _delete_user_upload(hub.settings, alice, int(own["upload_id"]))
+    in_between.join()
+
+    rows = hub.rows("SELECT case_id, created_by_user_id FROM training_cases ORDER BY case_id")
+    assert [row["case_id"] for row in rows] == [*(f"case-{number}" for number in range(5)), "only-bob"]
+    assert {row["created_by_user_id"] for row in rows} == {bob}
+
+
+def test_content_deleted_while_an_upload_is_deleted_stays_deleted(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    alice, bob = hub.add_user("alice"), hub.add_user("bob")
+    own = _upload(hub, case_payload("case-1", "version 1"), user_id=alice)
+    _upload(hub, case_payload("case-1", "version 1"), case_payload("case-2"), user_id=bob)
+    _review(hub, "case-1", status="rejected")
+    in_between = threading.Thread(target=lambda: _delete_rejected_training_case_content(hub.settings.database_path))
+    original = account_ops._case_ids_in_uploads
+
+    def _then_delete(*args: object) -> set[str]:
+        case_ids = original(*args)
+        in_between.start()
+        in_between.join(timeout=1)
+        return case_ids
+
+    monkeypatch.setattr(account_ops, "_case_ids_in_uploads", _then_delete)
+    _delete_user_upload(hub.settings, alice, int(own["upload_id"]))
+    in_between.join()
+
+    assert (_case(hub, "case-1")["status"], _case(hub, "case-1")["payload_json"]) == ("rejected", "{}")
+    assert hub.rows("SELECT id FROM upload_cases WHERE case_id = 'case-1'") == []
+
+
+@pytest.mark.parametrize("trigger", ["training-run", "retention"])
+def test_deleted_content_that_an_older_version_brought_back_is_removed(hub: Hub, trigger: str) -> None:
+    alice = hub.add_user("alice", admin=True)
+    texts = {"in-index": "deleted text", "in-case": "deleted text", "kept": "hello"}
+    upload = _upload(hub, *(case_payload(case_id, text) for case_id, text in texts.items()), user_id=alice)
+    entries = hub.rows("SELECT * FROM upload_cases WHERE case_id <> 'kept'")
+    for case_id in ("in-index", "in-case"):
+        _review(hub, case_id, status="rejected")
+    _delete_rejected_training_case_content(hub.settings.database_path)
+    for entry in entries:
+        hub.execute(
+            "INSERT INTO upload_cases (upload_id, case_id, label, outcome, tag_ids_json, payload_json) VALUES (?, ?, ?, ?, ?, ?)",
+            tuple(entry[key] for key in ("upload_id", "case_id", "label", "outcome", "tag_ids_json", "payload_json")),
+        )
+    hub.execute(
+        "UPDATE training_cases SET status = 'submitted', payload_json = ?, source_upload_id = ? WHERE case_id = 'in-case'",
+        (entries[0]["payload_json"], upload["upload_id"]),
+    )
+
+    assert _upload(hub, case_payload("in-case", "deleted text"), user_id=alice)["skipped_rejected_cases"] == 1
+
+    if trigger == "training-run":
+        assert _bundled_cases(hub, alice) == ["kept"]
+    else:
+        assert _run_retention_cleanup(hub.settings)["restored_case_content"] == 2
+        assert _run_retention_cleanup(hub.settings)["restored_case_content"] == 0
+
+    assert "deleted text" not in str(hub.rows("SELECT * FROM training_cases") + hub.rows("SELECT * FROM upload_cases"))
+    assert (_case(hub, "in-case")["status"], _case(hub, "in-case")["label"]) == ("rejected", "")
 
 
 def test_deleting_an_upload_leaves_other_cases_alone(hub: Hub) -> None:
@@ -282,3 +445,18 @@ def test_a_single_case_has_a_size_limit(hub: Hub) -> None:
 
     assert response.status_code == 400
     assert "longer than 1000000 characters" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("field", ["messages", "caseSignalTagIds"])
+def test_the_size_limit_counts_what_is_stored(hub: Hub, field: str) -> None:
+    """Characters outside ASCII are stored as escapes, which take up to twelve times the space."""
+    case = case_payload("case-1")
+    case["caseData"][field] = ["\U0001f600" * 90_000]
+    client = TestClient(hub.create_app())
+
+    response = anonymous_upload(client, "client-1", json.dumps(case, ensure_ascii=False).encode("utf-8"))
+
+    assert response.status_code == 400
+    assert "longer than 1000000 characters" in response.json()["detail"]
+    case["caseData"][field] = ["\U0001f600" * 80_000]
+    assert anonymous_upload(client, "client-1", json.dumps(case, ensure_ascii=False).encode("utf-8")).status_code == 201

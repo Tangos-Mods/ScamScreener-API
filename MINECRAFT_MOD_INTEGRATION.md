@@ -177,9 +177,9 @@ Validation details:
 - `format` must be `training_case_v2`
 - `schemaVersion` must parse to integer `2`
 - `caseId` must be a non-empty string or an integer, with at most 128 characters. IDs are compared exactly, including upper and lower case
-- one line can have at most 1,000,000 characters
-- numbers must be finite. `NaN`, `Infinity`, and numbers that do not fit into a double are rejected
-- extremely deep nesting is rejected
+- one case can have at most 1,000,000 characters. Characters outside ASCII count as their JSON escape, so `ä` counts as 6 and most emojis as 12
+- `NaN`, `Infinity`, decimal numbers that do not fit into a double, and integers with thousands of digits are rejected
+- objects and arrays can be nested at most 100 levels deep
 
 The server accepts `schemaVersion` as an integer or a numeric string, but the mod should send it as the number `2`.
 
@@ -484,12 +484,12 @@ These rules affect how the mod should serialize and resend files.
 
 - Duplicate detection is based on the SHA-256 hash of the cases that remain after scrub-rule quarantine filtering, written in a fixed JSON notation.
 - For the same client ID, uploading the same cases again returns `status=duplicate`.
-- Whitespace between JSON tokens and blank lines do not change that hash. Field order, number formatting, and line order do.
+- Whitespace between JSON tokens, blank lines, and the notation of a number, such as `1.5` or `1.50`, do not change that hash. Field order and line order do.
 - If a different client ID uploads the same cases, the upload is still accepted for that client ID. It is only linked internally as a duplicate of the first upload.
 - Case updates are keyed by `caseId`.
 - An unchanged case keeps its review. This includes a label that an admin corrected, so sending the complete file every time is fine.
 - Changed content for a known `caseId` replaces the stored case, which then needs a new review. Only the client ID that submitted the case first can change it, or another one linked to the same account. The server keeps its version when the change comes from somebody else.
-- A file that equals an older upload of the same client ID still returns `status=duplicate`, but its cases are applied again when other uploads came in between. Taking back a change in the mod therefore reaches the server.
+- A file that equals an older upload of the same client ID still returns `status=duplicate`, but its cases are applied again when a later upload had changed them. Taking back a change in the mod therefore reaches the server.
 - Do not include the same `caseId` multiple times in one file. Only the last line of that case counts.
 
 If you want stable duplicate behavior, serialize JSON deterministically and keep line ordering stable.

@@ -596,35 +596,65 @@ def _delete_rejected_training_case_content(database_path: Path) -> dict[str, Any
             FOR UPDATE
             """
         ).fetchall()
-        deleted_at = _now_utc_iso()
-        for start in range(0, len(rows), 200):
-            batch = rows[start : start + 200]
-            placeholders = ", ".join("?" for _ in batch)
-            connection.execute(
-                f"""
-                UPDATE training_cases
-                SET
-                    updated_at = ?,
-                    created_by_user_id = NULL,
-                    created_by_client_identity_id = NULL,
-                    source_upload_id = NULL,
-                    label = '',
-                    outcome = '',
-                    tag_ids_json = '[]',
-                    payload_json = '{{}}',
-                    content_deleted_at = ?
-                WHERE id IN ({placeholders})
-                """,
-                (deleted_at, deleted_at, *(int(row["id"]) for row in batch)),
-            )
-            connection.execute(
-                f"DELETE FROM upload_cases WHERE case_id IN ({placeholders})",
-                tuple(str(row["case_id"]) for row in batch),
-            )
+        _clear_case_content(connection, rows)
         return [str(row["case_id"]) for row in rows]
 
     case_ids = sqlite3.run_in_transaction(database_path, _delete)
     return {"deleted_cases": len(case_ids), "case_ids": case_ids}
+
+
+def _clear_restored_case_content(database_path: Path) -> int:
+    """Delete content again that a release before this one brought back when it deleted another upload."""
+
+    def _delete(connection) -> int:
+        rows = connection.execute(
+            """
+            SELECT tc.id, tc.case_id
+            FROM training_cases tc
+            WHERE tc.content_deleted_at IS NOT NULL
+              AND (
+                  tc.status <> 'rejected'
+                  OR tc.payload_json <> '{}'
+                  OR EXISTS (SELECT 1 FROM upload_cases uc WHERE uc.case_id = tc.case_id)
+              )
+            ORDER BY tc.id ASC
+            FOR UPDATE
+            """
+        ).fetchall()
+        _clear_case_content(connection, rows)
+        return len(rows)
+
+    return sqlite3.run_in_transaction(database_path, _delete)
+
+
+def _clear_case_content(connection, rows: list[Any]) -> None:
+    """Leave only the ID and the date of cases, which blocks the return of their content."""
+    deleted_at = _now_utc_iso()
+    for start in range(0, len(rows), 200):
+        batch = rows[start : start + 200]
+        placeholders = ", ".join("?" for _ in batch)
+        connection.execute(
+            f"""
+            UPDATE training_cases
+            SET
+                status = 'rejected',
+                updated_at = ?,
+                created_by_user_id = NULL,
+                created_by_client_identity_id = NULL,
+                source_upload_id = NULL,
+                label = '',
+                outcome = '',
+                tag_ids_json = '[]',
+                payload_json = '{{}}',
+                content_deleted_at = ?
+            WHERE id IN ({placeholders})
+            """,
+            (deleted_at, deleted_at, *(int(row["id"]) for row in batch)),
+        )
+        connection.execute(
+            f"DELETE FROM upload_cases WHERE case_id IN ({placeholders})",
+            tuple(str(row["case_id"]) for row in batch),
+        )
 
 
 def _create_audit_log(

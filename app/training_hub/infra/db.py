@@ -16,6 +16,8 @@ except ImportError:  # pragma: no cover - exercised only when MariaDB mode is us
 
 _T = TypeVar("_T")
 _MARIADB_DUPLICATE_KEY = 1062
+# A row is still referenced, or refers to one that does not exist.
+_MARIADB_FOREIGN_KEY_ERRORS = frozenset({1451, 1452})
 # Lock wait timeout, deadlock and "record has changed since last read": the transaction was rolled back
 # or must be rolled back, and running it again is the documented way to handle it.
 _MARIADB_TRANSIENT_ERRORS = frozenset({1020, 1205, 1213})
@@ -254,25 +256,29 @@ def run_in_transaction(
     operation: Callable[[_ConnectionWrapper], _T],
     *,
     attempts: int = 5,
-    retry_unique_violations: bool = False,
+    retry_lost_races: bool = False,
 ) -> _T:
     """Run ``operation`` in one write transaction and commit it, or roll everything back.
 
-    Deadlocks and lock timeouts are retried, so ``operation`` must be safe to run more than once.
+    Deadlocks and lock timeouts are retried, so ``operation`` must be safe to run more than once. With
+    ``retry_lost_races`` also when somebody else just inserted the same row, deleted a row this transaction
+    refers to, or added a reference to a row it deletes.
     """
     for attempt in range(1, max(1, int(attempts)) + 1):
         try:
             with connect(database_target) as connection:
                 connection.row_factory = Row
+                if connection._driver == "mariadb":
+                    # By default a transaction keeps seeing the rows as they were at its first query, even
+                    # after it waited for somebody who changed them.
+                    connection.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 connection.execute("BEGIN IMMEDIATE")
                 result = operation(connection)
                 connection.commit()
                 return result
         except Exception as exception:
-            retryable = is_transient_conflict(exception) or (
-                retry_unique_violations and is_unique_violation(exception)
-            )
-            if not retryable or attempt >= attempts:
+            lost_race = is_unique_violation(exception) or _mariadb_error_code(exception) in _MARIADB_FOREIGN_KEY_ERRORS
+            if not (is_transient_conflict(exception) or (retry_lost_races and lost_race)) or attempt >= attempts:
                 raise
             time.sleep(random.uniform(0.01, 0.05) * attempt)
     raise AssertionError("unreachable")

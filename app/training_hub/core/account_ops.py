@@ -13,6 +13,7 @@ from .stored_files import _delete_unreferenced_payload_files
 from .training_data import (
     _case_id,
     _is_tombstoned_case,
+    _lock_training_cases,
     _normalize_client_id,
     _parse_training_cases,
     _upsert_upload_case_entries,
@@ -199,9 +200,9 @@ def _delete_user_upload(settings: TrainingHubSettings, user_id: int, upload_id: 
         ).fetchall()
         if not target_rows:
             return None
-        return _purge_uploads(connection, list(target_rows), _case_ids_in_uploads(connection, [int(upload_id)]))
+        return _purge_uploads(connection, user_id, list(target_rows), _case_ids_in_uploads(connection, [int(upload_id)]))
 
-    summary = sqlite3.run_in_transaction(settings.database_path, _delete)
+    summary = sqlite3.run_in_transaction(settings.database_path, _delete, retry_lost_races=True)
     if summary is None:
         return {"ok": False, "error": "Upload not found.", "status_code": 404}
 
@@ -220,6 +221,7 @@ def _purge_user_uploads(settings: TrainingHubSettings, user_id: int) -> dict[str
     summary = sqlite3.run_in_transaction(
         settings.database_path,
         lambda connection: _purge_all_uploads_of_user(connection, int(user_id)),
+        retry_lost_races=True,
     )
     _delete_unreferenced_payload_files(settings, summary["payload_hashes"])
     return {
@@ -235,6 +237,7 @@ def _delete_user_account(settings: TrainingHubSettings, user_id: int) -> dict[st
     result = sqlite3.run_in_transaction(
         settings.database_path,
         lambda connection: _delete_user_account_rows(connection, settings, int(user_id)),
+        retry_lost_races=True,
     )
     if not result["ok"]:
         return result
@@ -393,7 +396,7 @@ def _tombstoned_case_ids(connection, case_ids: set[str]) -> set[str]:
         rows = connection.execute(
             f"""
             SELECT case_id FROM training_cases
-            WHERE status = 'rejected' AND content_deleted_at IS NOT NULL AND case_id IN ({_placeholders(len(batch))})
+            WHERE content_deleted_at IS NOT NULL AND case_id IN ({_placeholders(len(batch))})
             """,
             tuple(batch),
         ).fetchall()
@@ -418,17 +421,19 @@ def _purge_all_uploads_of_user(connection, user_id: int) -> dict[str, Any]:
     ).fetchall()
     affected_case_ids = _case_ids_created_by_user(connection, user_id)
     affected_case_ids |= _case_ids_in_uploads(connection, [int(row["id"]) for row in upload_rows])
-    return _purge_uploads(connection, list(upload_rows), affected_case_ids)
+    return _purge_uploads(connection, user_id, list(upload_rows), affected_case_ids)
 
 
-def _purge_uploads(connection, upload_rows: list[Any], affected_case_ids: set[str]) -> dict[str, Any]:
+def _purge_uploads(connection, user_id: int, upload_rows: list[Any], affected_case_ids: set[str]) -> dict[str, Any]:
+    upload_ids = [int(row["id"]) for row in upload_rows]
+    without_source = _case_ids_with_upload(connection, "training_cases", "source_upload_id", upload_ids)
     payload_hashes = _delete_upload_rows(connection, upload_rows)
-    rebuild_summary = _rebuild_training_cases(connection, affected_case_ids)
+    rebuild_summary = _rebuild_training_cases(connection, affected_case_ids, user_id, without_source)
     return {
         "deleted_uploads": len(upload_rows),
         "deleted_cases": int(rebuild_summary["deleted"]),
         "rebuilt_cases": int(rebuild_summary["updated"]),
-        "deleted_upload_ids": [int(row["id"]) for row in upload_rows],
+        "deleted_upload_ids": upload_ids,
         "payload_hashes": payload_hashes,
     }
 
@@ -473,14 +478,18 @@ def _case_ids_created_by_user(connection, user_id: int) -> set[str]:
 
 
 def _case_ids_in_uploads(connection, upload_ids: list[int]) -> set[str]:
+    return _case_ids_with_upload(connection, "upload_cases", "upload_id", upload_ids) | _case_ids_with_upload(
+        connection, "training_cases", "source_upload_id", upload_ids
+    )
+
+
+def _case_ids_with_upload(connection, table: str, column: str, upload_ids: list[int]) -> set[str]:
     case_ids: set[str] = set()
     for batch in _batched(upload_ids, 200):
-        for table, column in (("upload_cases", "upload_id"), ("training_cases", "source_upload_id")):
-            rows = connection.execute(
-                f"SELECT DISTINCT case_id FROM {table} WHERE {column} IN ({_placeholders(len(batch))})",
-                tuple(batch),
-            ).fetchall()
-            case_ids.update(str(row["case_id"]) for row in rows)
+        rows = connection.execute(
+            f"SELECT DISTINCT case_id FROM {table} WHERE {column} IN ({_placeholders(len(batch))})", tuple(batch)
+        ).fetchall()
+        case_ids.update(str(row["case_id"]) for row in rows)
     return case_ids
 
 
@@ -506,45 +515,87 @@ def _repoint_duplicate_upload_references(connection, upload_ids: list[int]) -> N
             )
 
 
-def _rebuild_training_cases(connection, affected_case_ids: set[str]) -> dict[str, int]:
-    """Bring cases back in line with the uploads that still contain them.
+def _rebuild_training_cases(
+    connection, affected_case_ids: set[str], user_id: int, without_source: set[str]
+) -> dict[str, int]:
+    """Bring cases back in line with the uploads that still contain them, after an account deleted some.
 
-    Cases without a remaining upload are deleted. The others are attributed to the first remaining upload and
-    keep their review, unless their content changes with it. Tombstones of rejected cases stay: they hold no content and block its return.
+    A case without a remaining upload is deleted when it belongs to the account, or when its content came from
+    a deleted upload (``without_source``). Cases of others stay when their upload has only expired.
+
+    A case that lost the upload with its current content gets the owner's version before that. It only goes to
+    somebody else when the owner has none left. Reviews stay unless the content changes. Tombstones of rejected
+    cases stay: they hold no content and block its return.
     """
     now = _now_utc_iso()
     updated = 0
     deleted = 0
-    for batch in _batched(sorted(affected_case_ids), 200):
-        case_rows = connection.execute(
-            f"SELECT id, case_id, status, content_deleted_at FROM training_cases WHERE case_id IN ({_placeholders(len(batch))})",
-            tuple(batch),
+    accounts_by_client = {
+        int(row["id"]): row["linked_user_id"]
+        for row in connection.execute(
+            "SELECT id, linked_user_id FROM client_identities WHERE linked_user_id IS NOT NULL"
         ).fetchall()
-        live_ids = {str(row["case_id"]): int(row["id"]) for row in case_rows if not _is_tombstoned_case(row)}
-        versions = _remaining_case_versions(connection, list(live_ids))
+    }
 
-        orphaned = [row_id for case_id, row_id in live_ids.items() if case_id not in versions]
+    def _owner(user_id: int | None, client_identity_id: int | None) -> tuple[str, int] | None:
+        account_id = user_id if user_id is not None else accounts_by_client.get(client_identity_id)
+        if account_id is not None:
+            return "account", int(account_id)
+        return None if client_identity_id is None else ("client", int(client_identity_id))
+
+    def _entries_of(entries: list[Any], owner: tuple[str, int] | None) -> list[Any]:
+        return [entry for entry in entries if _owner(entry["user_id"], entry["client_identity_id"]) == owner]
+
+    for batch in _batched(sorted(affected_case_ids), 200):
+        live_cases = {
+            case_id: row
+            for case_id, row in _lock_training_cases(connection, batch).items()
+            if not _is_tombstoned_case(row)
+        }
+        entries_by_case_id = _remaining_case_entries(connection, list(live_cases))
+        updated += len(entries_by_case_id)
+
+        orphaned = [
+            int(row["id"])
+            for case_id, row in live_cases.items()
+            if case_id not in entries_by_case_id
+            and (
+                case_id in without_source
+                or _owner(row["created_by_user_id"], row["created_by_client_identity_id"]) in (None, ("account", user_id))
+            )
+        ]
         if orphaned:
             connection.execute(f"DELETE FROM training_cases WHERE id IN ({_placeholders(len(orphaned))})", tuple(orphaned))
             deleted += len(orphaned)
 
         # Most cases of a batch come from the same upload and get the same values.
         cases_by_origin: dict[tuple[Any, ...], list[int]] = {}
-        for case_id, (first, latest) in versions.items():
-            origin = (str(first["created_at"]), first["user_id"], first["client_identity_id"], int(latest["upload_id"]))
-            cases_by_origin.setdefault(origin, []).append(live_ids[case_id])
-        for (created_at, owner_id, client_identity_id, upload_id), row_ids in cases_by_origin.items():
+        content_by_entry: dict[int, int] = {}
+        for case_id, entries in entries_by_case_id.items():
+            case = live_cases[case_id]
+            creator = (case["created_by_user_id"], case["created_by_client_identity_id"], str(case["created_at"]))
+            current = next((entry for entry in entries if entry["upload_id"] == case["source_upload_id"]), None)
+            own_entries = _entries_of(entries, _owner(creator[0], creator[1]))
+            if own_entries and current is not None:
+                continue
+            if not own_entries:
+                heir = current or entries[0]
+                own_entries = _entries_of(entries, _owner(heir["user_id"], heir["client_identity_id"]))
+                creator = (heir["user_id"], heir["client_identity_id"], str(own_entries[0]["created_at"]))
+            source = current or own_entries[-1]
+            content_by_entry[int(source["id"])] = int(case["id"])
+            cases_by_origin.setdefault((int(source["upload_id"]), *creator), []).append(int(case["id"]))
+        for origin, row_ids in cases_by_origin.items():
             connection.execute(
                 f"""
                 UPDATE training_cases
-                SET created_at = ?, updated_at = ?, created_by_user_id = ?, created_by_client_identity_id = ?,
-                    source_upload_id = ?
+                SET source_upload_id = ?, created_by_user_id = ?, created_by_client_identity_id = ?, created_at = ?,
+                    updated_at = ?
                 WHERE id IN ({_placeholders(len(row_ids))})
                 """,
-                (created_at, now, owner_id, client_identity_id, upload_id, *row_ids),
+                (*origin, now, *row_ids),
             )
-            updated += len(row_ids)
-        _restore_case_content(connection, {int(latest["id"]): live_ids[case_id] for case_id, (_, latest) in versions.items()})
+        _restore_case_content(connection, content_by_entry)
     return {"updated": updated, "deleted": deleted}
 
 
@@ -583,8 +634,8 @@ def _restore_case_content(connection, training_case_ids_by_entry: dict[int, int]
             )
 
 
-def _remaining_case_versions(connection, case_ids: list[str]) -> dict[str, tuple[Any, Any]]:
-    """Return the first and the latest remaining upload entry of each case, without loading their content."""
+def _remaining_case_entries(connection, case_ids: list[str]) -> dict[str, list[Any]]:
+    """Return the upload entries of each case from the oldest to the newest, without loading their content."""
     if not case_ids:
         return {}
     rows = connection.execute(
@@ -597,12 +648,10 @@ def _remaining_case_versions(connection, case_ids: list[str]) -> dict[str, tuple
         """,
         tuple(case_ids),
     ).fetchall()
-    versions: dict[str, tuple[Any, Any]] = {}
+    entries: dict[str, list[Any]] = {}
     for row in rows:
-        case_id = str(row["case_id"])
-        first, _ = versions.get(case_id, (row, row))
-        versions[case_id] = (first, row)
-    return versions
+        entries.setdefault(str(row["case_id"]), []).append(row)
+    return entries
 
 
 def _unreferenced_bundle_paths(connection, settings: TrainingHubSettings, bundle_paths: list[str]) -> list[Path]:

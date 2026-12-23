@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.training_hub.core import recovery_retention
+from app.training_hub.core import account_ops, recovery_retention
 from app.training_hub.core.account_ops import _delete_user_account, _delete_user_upload, _purge_user_uploads
 from app.training_hub.core.admin_ops import _delete_rejected_training_case_content
 from app.training_hub.core.content_scrubbing import _create_content_scrub_rule
@@ -259,6 +259,52 @@ def test_deleting_an_upload_keeps_reviews_of_cases_others_submitted_too(hub: Hub
     assert hub.rows("SELECT case_id, status, label, created_by_user_id FROM training_cases") == [
         {"case_id": "shared", "status": "approved", "label": "safe", "created_by_user_id": alice}
     ]
+
+
+def test_a_case_stays_when_the_upload_of_its_owner_has_only_expired(hub: Hub) -> None:
+    alice, bob = hub.add_user("alice"), hub.add_user("bob")
+    _age_upload(hub, _upload(hub, case_payload("shared"), user_id=alice)["upload_id"])
+    _run_retention_cleanup(hub.settings)
+    own = _upload(hub, case_payload("shared"), case_payload("only-bob"), user_id=bob)["upload_id"]
+
+    assert _delete_user_upload(hub.settings, bob, own)["deleted_cases"] == 1
+    assert hub.rows("SELECT case_id, created_by_user_id FROM training_cases") == [
+        {"case_id": "shared", "created_by_user_id": alice}
+    ]
+
+    assert _purge_user_uploads(hub.settings, alice)["deleted_cases"] == 1
+    assert hub.rows("SELECT id FROM training_cases") == []
+
+
+@pytest.mark.parametrize("action", ["purge", "account", "retention"])
+def test_the_same_file_can_arrive_while_the_first_copy_is_deleted(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    alice, bob = hub.add_user("alice"), hub.add_user("bob")
+    first = _upload(hub, case_payload("case-1"), user_id=alice)["upload_id"]
+    _age_upload(hub, first)
+    in_between = threading.Thread(target=lambda: _upload(hub, case_payload("case-1"), user_id=bob))
+    original = account_ops._repoint_duplicate_upload_references
+
+    def _then_upload(*args: object) -> None:
+        original(*args)
+        if in_between.ident is None:
+            in_between.start()
+            in_between.join(timeout=1)  # SQLite makes the upload wait until the deletion is finished.
+
+    monkeypatch.setattr(account_ops, "_repoint_duplicate_upload_references", _then_upload)
+    if action == "purge":
+        assert _purge_user_uploads(hub.settings, alice)["deleted_uploads"] == 1
+    elif action == "account":
+        assert _delete_user_account(hub.settings, alice)["ok"] is True
+    else:
+        assert _run_retention_cleanup(hub.settings)["uploads"] == 1
+    in_between.join()
+
+    [upload] = hub.rows("SELECT user_id, duplicate_of_upload_id, stored_path FROM uploads")
+    assert (upload["user_id"], upload["duplicate_of_upload_id"]) == (bob, None)
+    assert Path(upload["stored_path"]).exists()
+    assert len(hub.rows("SELECT id FROM training_cases")) == 1
 
 
 def test_deleting_a_large_upload_updates_all_its_cases_in_batches(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:

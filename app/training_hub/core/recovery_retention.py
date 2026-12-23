@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from ..infra import db as sqlite3
 from ..config.settings import TrainingHubSettings
 from .account_ops import _delete_paths, _delete_upload_rows, _unreferenced_bundle_paths
+from .admin_ops import _clear_restored_case_content
 from .common import _now_utc_iso, _parse_utc_iso
 from .stored_files import _delete_orphaned_payload_files, _delete_unreferenced_payload_files
 
@@ -218,6 +219,7 @@ def _run_retention_cleanup(settings: TrainingHubSettings) -> dict[str, int]:
         ),
         "audit_logs": lambda: _delete_before("audit_logs", "created_at < ?", audit_cutoff),
         "uploads": lambda: _delete_expired_uploads(settings, uploads_cutoff),
+        "restored_case_content": lambda: _clear_restored_case_content(settings.database_path),
         "orphaned_files": lambda: _delete_orphaned_payload_files(settings, uploads_cutoff.timestamp()),
         "bundles": lambda: _delete_expired_bundles(settings, _cutoff(settings.retention_bundles_days)),
         "backups": lambda: _delete_expired_backups(settings, _cutoff(settings.retention_backups_days)),
@@ -256,7 +258,9 @@ def _delete_expired_uploads(settings: TrainingHubSettings, cutoff: datetime) -> 
 
     removed = 0
     while True:
-        batch_size, payload_hashes = sqlite3.run_in_transaction(settings.database_path, _delete_batch)
+        batch_size, payload_hashes = sqlite3.run_in_transaction(
+            settings.database_path, _delete_batch, retry_lost_races=True
+        )
         # Only after the commit: a failed transaction must not leave uploads without their file.
         _delete_unreferenced_payload_files(settings, payload_hashes)
         removed += batch_size

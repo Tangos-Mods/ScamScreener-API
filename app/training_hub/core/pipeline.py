@@ -9,6 +9,7 @@ from ..infra import db as sqlite3
 from ..config.settings import TrainingHubSettings
 
 from .account_ops import _backfill_upload_case_index
+from .admin_ops import _clear_restored_case_content
 from .common import _now_utc_iso
 
 
@@ -35,6 +36,7 @@ def _run_training_pipeline(
             return {"status": "failed", "message": "Dataset bundle is empty.", "run_id": None, "output_log": ""}
     else:
         _backfill_upload_case_index(settings)
+        _clear_restored_case_content(settings.database_path)
         with sqlite3.connect(settings.database_path) as connection:
             upload_ids = [
                 int(row[0])

@@ -13,6 +13,7 @@ from .common import _now_utc_iso
 from .content_scrubbing import _apply_content_scrub_rules_to_cases, _count_content_scrub_rule_matches
 from .training_data import (
     _ingest_cases_from_upload,
+    _is_upload_current,
     _json_dumps,
     _lock_client_identity,
     _normalize_client_id,
@@ -135,16 +136,15 @@ def _accept_training_upload(
 
         if own_existing is not None:
             _link_quarantined_cases(int(own_existing["id"]))
-            latest = connection.execute(f"SELECT MAX(id) FROM uploads WHERE {owner_column} = ?", (owner_id,)).fetchone()
-            if accepted_cases and int(latest[0]) != int(own_existing["id"]):
+            uploader = {
+                "user_id": int(user_id) if user_id is not None else None,
+                "client_identity_id": client_identity_id,
+                "linked_user_id": linked_user_id,
+            }
+            if accepted_cases and not _is_upload_current(connection, int(own_existing["id"]), **uploader):
                 # Somebody took a change back, so the file equals an older one. Apply it again.
                 _ingest_cases_from_upload(
-                    connection,
-                    user_id=int(user_id) if user_id is not None else None,
-                    client_identity_id=client_identity_id,
-                    linked_user_id=linked_user_id,
-                    upload_id=int(own_existing["id"]),
-                    parsed_cases=accepted_cases,
+                    connection, **uploader, upload_id=int(own_existing["id"]), parsed_cases=accepted_cases
                 )
             return {
                 "status": "duplicate",
@@ -262,8 +262,9 @@ def _accept_training_upload(
 
     try:
         # Two clients can submit the same new caseId or the same new client ID at the same moment. The
-        # loser of that race sees the winner's rows on the second attempt.
-        result = sqlite3.run_in_transaction(settings.database_path, _store_upload, retry_unique_violations=True)
+        # loser of that race sees the winner's rows on the second attempt. So does an upload whose first
+        # copy was just being deleted.
+        result = sqlite3.run_in_transaction(settings.database_path, _store_upload, retry_lost_races=True)
     except _UploadQuotaExceeded as exception:
         return {
             "status": "quota-exceeded",
