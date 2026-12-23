@@ -44,7 +44,7 @@
     <section class="card card-stack" aria-labelledby="backups-title">
         <h2 id="backups-title">Backups</h2>
         <p>A backup is one file with all accounts, uploads, cases, training bundles and the audit log. No copy stays on the server, so keep the file in a safe place.</p>
-        <p class="hint">Not included: rules of the content filter and held back cases.</p>
+        <p class="hint">Not included: rules of the content filter, held back cases and data export requests.</p>
         <div class="form-actions backup-actions">
             <form method="post" action="/admin/backups/create">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
