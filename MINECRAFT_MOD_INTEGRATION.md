@@ -475,7 +475,7 @@ Use this when a value is missing in the website or admin UI.
 - `supervision.contextStage.targetLabel`: context target label
 - `supervision.contextStage.signalMessageIndices`: signal message indices. The case list shows these messages
 - `supervision.contextStage.contextMessageIndices`: context message indices. The case list shows these messages if there are no signal messages
-- `supervision.contextStage.excludedMessageIndices`: excluded message indices. The case list shows these messages only if they are signal or context messages as well
+- `supervision.contextStage.excludedMessageIndices`: excluded message indices. The case list does not show these messages
 - `supervision.contextStage.targetSignalTagIds`: retained in payload and export, recommended for completeness
 
 ## Duplicate and update semantics
