@@ -129,7 +129,10 @@ def _mariadb_params_from_dsn(dsn: str) -> dict[str, object]:
         "autocommit": False,
     }
     tls_context = _mariadb_tls_context(parse_qs(parsed.query, keep_blank_values=True))
-    if tls_context is not None:
+    if tls_context is None:
+        # Without this, PyMySQL encrypts with every server that offers it, which makes connecting ten times slower.
+        params["ssl_disabled"] = True
+    else:
         params["ssl"] = tls_context
     return params
 

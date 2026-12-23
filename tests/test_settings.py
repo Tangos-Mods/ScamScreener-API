@@ -4,7 +4,12 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import pymysql
+import pytest
+
 sys.path.append(str(Path(__file__).resolve().parents[1]))
+
+from app.training_hub.infra import db
 
 
 def test_from_env_builds_non_tls_mariadb_dsn_for_local_compose(monkeypatch) -> None:
@@ -71,6 +76,18 @@ def test_from_env_allows_managed_internal_mariadb_without_tls_in_production(monk
     assert parsed.scheme == "mariadb"
     assert parsed.hostname == "scamscreener-db"
     assert parsed.query == ""
+
+
+@pytest.mark.parametrize(
+    ("query", "encrypted"),
+    [("", False), ("?ssl=false", False), ("?ssl_mode=disabled", False)]
+    + [("?ssl=true", True), ("?ssl_mode=required", True), ("?ssl_mode=verify-ca", True), ("?ssl_mode=verify-full", True)],
+)
+def test_mariadb_connection_is_only_encrypted_when_the_dsn_asks_for_it(query: str, encrypted: bool) -> None:
+    """Left to itself, PyMySQL uses TLS with every server that offers it, for more than 10 ms per connection."""
+    params = db._mariadb_params_from_dsn(f"mariadb://hub:secret@db.example:3306/hub{query}")
+
+    assert pymysql.connect(**params, defer_connect=True).ssl is encrypted
 
 
 def test_from_env_derives_allowed_hosts_from_public_base_url(monkeypatch) -> None:

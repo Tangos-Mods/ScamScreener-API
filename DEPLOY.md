@@ -14,10 +14,10 @@ The current production stack uses Docker Compose with:
 - `scamscreener-hub` as the internal Training Hub service
 - `scamscreener-api` as the internal public Lowest BIN, Bazaar, and player/profile API service
 - `marketguard-hub` as the internal public MarketGuard frontend under `/market/`
-- `caddy` as the public HTTPS reverse proxy
+- `caddy` as the internal HTTP entrypoint that routes to the services above
 - `scamscreener-redis` as an optional internal Redis cache when `MARKETGUARD_REDIS_ENABLED=true`
 
-Only Caddy is exposed publicly on `80/443`.
+The stack does not publish any port and does not handle TLS. That is the job of an edge proxy that you run next to it (Caddy, nginx, Traefik, ...). It terminates HTTPS on `80/443` and passes requests on to `http://scamscreener-caddy:80` over the Docker network `scamscreener-edge`.
 
 ## Architecture Files
 
@@ -38,7 +38,8 @@ Production is driven by:
 Before deployment, make sure:
 
 - your public domain already points to the server
-- inbound `80/tcp` and `443/tcp` are open
+- an edge proxy on the server terminates HTTPS for that domain (section 7)
+- inbound `80/tcp` and `443/tcp` are open for it
 - you can SSH to the server
 - you have credentials for at least one supported external sign-in provider
 - you have SMTP credentials if you keep admin MFA mail, password-reset mail, or other outbound account operations enabled
@@ -139,7 +140,37 @@ usermod -aG docker scamscreener
 
 Reconnect afterwards or run `newgrp docker`.
 
-## 7) Upload The Repository
+## 7) Prepare The Edge Proxy And Upload The Repository
+
+Create the network that the edge proxy and this stack share, and connect the container of the edge proxy to it:
+
+```bash
+docker network create scamscreener-edge
+docker network connect scamscreener-edge YOUR_EDGE_PROXY_CONTAINER
+```
+
+The edge proxy has to pass on `Host` and set `X-Forwarded-Proto` and `X-Forwarded-For`. A complete example for Caddy:
+
+```caddyfile
+scamscreener.example.com {
+	reverse_proxy scamscreener-caddy:80
+}
+```
+
+`X-Forwarded-For` decides which client a request counts for in the rate limits. Private addresses and the published Cloudflare ranges are accepted as proxies. If any other public proxy or CDN sits in front of the server, add its addresses to `CADDY_EXTRA_TRUSTED_PROXIES` (space-separated IPs or CIDR ranges); otherwise all of its visitors share one rate limit.
+
+Behind Cloudflare, the edge proxy also has to pass on the address that Cloudflare sends. Otherwise it only names the Cloudflare machine, and all players behind that machine share one rate limit. A Caddy does so once it trusts Cloudflare. Put this at the top of the edge proxy's own Caddyfile:
+
+```caddyfile
+{
+	servers {
+		trusted_proxies static CLOUDFLARE_RANGES
+		trusted_proxies_strict
+	}
+}
+```
+
+Replace `CLOUDFLARE_RANGES` with the ranges from the `trusted_proxies` line of the `Caddyfile` in this repository. `grep -o '173\.245\.48\.0/20.*' Caddyfile` prints them.
 
 Create the deployment directory:
 
@@ -149,12 +180,11 @@ sudo chown -R scamscreener:scamscreener /srv/scamscreener
 sudo chmod 750 /srv/scamscreener
 ```
 
-Upload the repository contents into `/srv/scamscreener`, then continue there:
+Clone the repository into it, so that later updates are a `git pull`:
 
 ```bash
+git clone https://github.com/Tangos-Mods/scamscreener-api.git /srv/scamscreener
 cd /srv/scamscreener
-chmod 750 scripts/*.sh
-chmod 750 scripts/*.py
 ```
 
 The directory should contain at least:
@@ -163,7 +193,7 @@ The directory should contain at least:
 /srv/scamscreener/docker-compose.yml
 /srv/scamscreener/Caddyfile
 /srv/scamscreener/Dockerfile
-/srv/scamscreener/.env.production.example
+/srv/scamscreener/.env.example
 /srv/scamscreener/scripts/update.py
 /srv/scamscreener/scripts/migrate.py
 /srv/scamscreener/scripts/reset.py
@@ -171,10 +201,10 @@ The directory should contain at least:
 
 ## 8) Create `.env.production`
 
-Start from the production example:
+Start from the example:
 
 ```bash
-cp .env.production.example .env.production
+cp .env.example .env.production
 nano .env.production
 chmod 600 .env.production
 ```
@@ -265,9 +295,11 @@ Important notes:
 - set `TRAINING_HUB_ADMIN_USERNAMES` and/or `TRAINING_HUB_ADMIN_EMAILS` before the first OAuth/OIDC deploy; preflight blocks if both are empty
 - keep the provider allowlists explicit; do not rely on open provider access in production
 - leave SMTP blank unless you intentionally enable password reset or admin MFA mail delivery
-- keep `TRAINING_HUB_TRUSTED_PROXIES=127.0.0.1` unless you know you need more
+- keep `TRAINING_HUB_TRUSTED_PROXIES=127.0.0.1` unless you know you need more; proxies in front of the stack belong into `CADDY_EXTRA_TRUSTED_PROXIES` instead
+- if a key appears twice in the file, the last one counts, as in Docker Compose
 - `/docs`, `/redoc`, and `/openapi.json` should stay disabled publicly unless you intentionally expose them
 - keep `WEB_CONCURRENCY=1` while `/api/v1/players` uses its process-local per-IP limiter; Redis shares cached responses but not rate-limit state
+- Redis only holds player and player-finance responses. Lowest BIN and Bazaar are served from memory, and the API also starts and runs while Redis is down
 - keep `MARKETGUARD_BACKGROUND_REFRESH_ENABLED=true`; the single worker relies on snapshots being refreshed off the request path
 - use Admin Analytics > Metrics to inspect Player QUERY cache hit rate, response time, active upstream loads, and upstream failures before raising `MARKETGUARD_PLAYERS_MAX_UPSTREAM_CONCURRENCY`
 
@@ -305,7 +337,8 @@ This performs:
 - `docker compose build --pull`
 - `docker compose up -d --remove-orphans`
 - health waiting for the DB, hub, API, and market services
-- a final recreate of `caddy`
+- a final recreate of `caddy`, which has to become healthy as well
+- removal of the Redis container if Redis has been switched off
 - persistence of an OAuth deployment marker in the shared app-data volume
 - final `docker compose ps`
 
@@ -313,6 +346,13 @@ If you want to skip base-image pulls:
 
 ```bash
 python3 scripts/update.py --skip-pull
+```
+
+Caddy and Redis are pinned to exact versions in `docker-compose.yml`, so a new release brings new versions of them. MariaDB follows the `11.4` LTS tag and is never replaced by `update.py`. To install its bug fixes, back up the database first (section 18), then run:
+
+```bash
+docker compose --env-file .env.production pull scamscreener-db
+python3 scripts/update.py
 ```
 
 If the server is still running the older split stack with local sign-in routes, `update.py` stops and tells you to use `python3 scripts/migrate.py` instead.
@@ -340,29 +380,24 @@ Expected:
 - `scamscreener-hub` is `healthy`
 - `scamscreener-api` is `healthy`
 - `marketguard-hub` is `healthy`
-- `caddy` is `running`
+- `caddy` is `healthy`
 
 ## 12) Verify The Public Surface
 
 From your workstation:
 
 ```bash
-curl -I https://scamscreener.example.com/
-curl -I https://scamscreener.example.com/hub
-curl -I https://scamscreener.example.com/market/
-curl -I https://scamscreener.example.com/api/v2/lowestbin
-curl -I https://scamscreener.example.com/api/v1/health
-curl -I https://scamscreener.example.com/api/v1/metrics
-curl -I https://scamscreener.example.com/docs
+for path in / /hub /market/ /api/v2/lowestbin /api/v1/ready /api/v1/health /api/v1/metrics /docs; do
+  curl -s -o /dev/null -w "%{http_code} $path\n" "https://scamscreener.example.com$path"
+done
 ```
 
 Expected:
 
-- the site responds successfully
-- `/market/` responds successfully
-- `lowestbin` endpoints respond successfully
-- `/api/v1/health` returns `403` publicly
-- `/api/v1/metrics` returns `403` publicly
+- `/market/` and `/api/v2/lowestbin` return `200`, `/hub` redirects to the login
+- `/` returns `200`, or `303` in releases without a start page
+- `/api/v1/ready` returns `200`, or `206` or `503` during the first minute
+- `/api/v1/health` and `/api/v1/metrics` return `403`. They only answer clients on the Docker network that ask Caddy directly, without the edge proxy
 - `/docs` returns `404` unless you explicitly enabled docs
 
 ## 13) Bootstrap And Verify Admin Access
@@ -379,13 +414,16 @@ If you rely on external sign-in, keep `TRAINING_HUB_ADMIN_USERNAMES` or `TRAININ
 
 ## 14) Regular Updates
 
-`update.py` rebuilds and restarts whatever is checked out; it does not fetch new commits (its `--pull` only refreshes Docker base images). Pull the release first, keep `.env.production`, then run:
+`update.py` rebuilds and restarts whatever is checked out; it does not fetch new commits (its `--pull` only refreshes the base image of the app). Note the release that is running, so that you can go back to it, pull the new one, keep `.env.production`, then run:
 
 ```bash
 cd /srv/scamscreener
+git rev-parse HEAD
 git pull --ff-only origin main
 python3 scripts/update.py
 ```
+
+If `git pull` complains about local changes in `scripts/`, only the file permissions differ, because this document used to ask for a `chmod`. Run `git checkout -- scripts` and pull again.
 
 ## 15) Logs And Restarts
 
@@ -408,6 +446,8 @@ docker compose restart scamscreener-api
 docker compose restart marketguard-hub
 docker compose restart caddy
 ```
+
+The app containers finish running requests for up to 10 seconds before they stop. An open "Live metrics" page always uses up that time and leaves a harmless `CancelledError` in the log.
 
 ## 16) Stop Without Deleting Data
 
@@ -438,7 +478,20 @@ For migration from the old stack, do not use `scripts/reset.py`. Use [migrate.md
 Keep two backup layers:
 
 1. application-level backups from the admin UI
-2. Docker-volume or host-level backups
+2. a dump of the database plus a copy of the `scamscreener_data` volume
+
+The dump works while the stack is running:
+
+```bash
+(
+  umask 077
+  docker exec scamscreener-db sh -c 'exec mariadb-dump --user=root --password="$(cat /scamscreener-shared/runtime/mariadb/root-password)" --single-transaction --all-databases' | gzip > scamscreener-db-$(date +%Y%m%d).sql.gz
+)
+```
+
+Keep the parentheses. They end the `umask` together with the dump; `git pull` would otherwise write a `Caddyfile` that Caddy cannot read.
+
+Do not copy the files of `scamscreener_db_data` while MariaDB is running. Such a copy cannot be restored reliably; run `docker compose down` first.
 
 Persistent volumes in the current stack:
 
@@ -449,30 +502,37 @@ Persistent volumes in the current stack:
 
 ## 19) Rollback Strategy
 
-A safe rollback requires:
+Check out the release that ran before and deploy it like an update:
 
-- a copy of the previous release files
-- the previous `.env.production`
-- a verified backup of the old persistent state
+```bash
+cd /srv/scamscreener
+git checkout PREVIOUS_COMMIT
+python3 scripts/update.py
+```
 
-If the new release fails after cutover:
+This rebuilds the old release and keeps the data. `docker compose up -d` is not enough: it starts the image that was built last, which is the new release. If you changed `.env.production` for the new release, restore the old file first. Restore a database backup only if the data itself is damaged.
 
-1. stop the current stack with `docker compose down`
-2. restore the previous release files and previous env file
-3. start the previous stack again
-4. if necessary, restore the matching data backup
+To return to the newest release later, run `git checkout main` and continue with section 14.
 
 If you are rolling back a migration from the old local-sign-in split stack, use the rollback section in [migrate.md](migrate.md).
 
 ## 20) Common Problems
 
-### Caddy does not obtain certificates
+### `network scamscreener-edge declared as external, but could not be found`
 
-Check:
+Create the network and connect the edge proxy to it, see section 7.
+
+### The site has no certificate or does not answer
+
+Certificates and the ports `80` and `443` belong to the edge proxy, not to this stack. Check:
 
 - DNS points to the server
-- ports `80` and `443` are reachable
-- no other process is already bound to `80` or `443`
+- ports `80` and `443` are reachable and used by the edge proxy
+- the edge proxy is connected to `scamscreener-edge` and reaches `http://scamscreener-caddy:80`
+
+### Visitors get `429` although they send few requests
+
+They probably share one address. Check that the edge proxy sets `X-Forwarded-For`, that it trusts Cloudflare if Cloudflare is in front of it, and that every other public proxy in front of it is covered by `CADDY_EXTRA_TRUSTED_PROXIES`, see section 7.
 
 ### The app keeps redirecting to HTTPS
 
@@ -480,7 +540,7 @@ Check:
 
 - `TRAINING_HUB_PUBLIC_BASE_URL` uses `https://`
 - `TRAINING_HUB_ENFORCE_HTTPS=true`
-- Caddy is running
+- the edge proxy sets `X-Forwarded-Proto`
 - trusted proxies were not loosened incorrectly
 
 ### Startup fails in preflight
@@ -502,17 +562,15 @@ uptime checks flap, work through this in order.
    as up. `206` means "serving slightly stale data", not "down"; only `503`
    means no usable snapshot. Do not monitor `/api/v1/health` - it is
    intentionally `403` from public networks.
-2. Confirm the refresher started:
+2. Look for problems of the refresher, which only logs those:
 
    ```bash
-   docker compose logs scamscreener-api | grep "background refresher"
+   docker compose logs scamscreener-api | grep "background refresh"
    ```
 
-   You should see `Started MarketGuard lowestbin background refresher` and the
-   same for `bazaar`. If instead you see `MarketGuard background refresh is
-   disabled`, `MARKETGUARD_BACKGROUND_REFRESH_ENABLED` is set to `false` -
-   with it off, refreshes fall back into client requests and a single Uvicorn
-   worker goes unresponsive on every cache expiry.
+   No output is good. `MarketGuard background refresh is disabled` means that
+   `MARKETGUARD_BACKGROUND_REFRESH_ENABLED` is set to `false`. Refreshes then
+   run when a client asks and the snapshot has expired.
 3. Check for repeated `background refresh failed` warnings. Those are upstream
    Hypixel or storage errors: the last good snapshot is still served (marked
    stale) and the refresher retries every
@@ -548,10 +606,10 @@ Typical causes:
 
 For a healthy production deployment:
 
-- only Caddy is exposed publicly
-- the hub, API, market frontend, MariaDB, and optional Redis are internal only
+- only the edge proxy is exposed publicly
+- Caddy, the hub, API, market frontend, MariaDB, and optional Redis publish no ports
 - `TRAINING_HUB_ENV=production`
 - `TRAINING_HUB_PUBLIC_BASE_URL` and `CADDY_SITE_ADDRESS` point to the same public host
-- `lowestbin v1` and `v2` are available publicly
+- `/api/v2/lowestbin` and `/api/v1/bazaar` are available publicly
 - `/api/v1/health`, `/api/v1/metrics`, and internal-only routes are blocked publicly
 - docs endpoints are not publicly exposed unless intentionally enabled

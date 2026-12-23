@@ -52,24 +52,42 @@ ensure_secret_file() {
     printf '%s' "${value}"
 }
 
+quote_config_value() {
+    printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"
+}
+
+# This script runs as root and may be the first one to create the shared runtime
+# directory. The app user has to be able to write there too: it keeps its secret key in it.
+share_runtime_directory() {
+    [ -d "${SHARED_DIR}/runtime" ] || return 0
+    chown "$(stat -c '%u:%g' "${SHARED_DIR}")" "${SHARED_DIR}/runtime"
+}
+
 main() {
     require_command redis-server
+    require_command setpriv
 
     mkdir -p "${RUNTIME_DIR}"
     chmod 755 "${RUNTIME_DIR}" 2>/dev/null || true
+    share_runtime_directory
     umask 077
 
-    REDIS_PASSWORD="$(ensure_secret_file "${PASSWORD_FILE}" "${SCAMSCREENER_REDIS_PASSWORD:-}" 644)"
-    export REDIS_PASSWORD
+    redis_password="$(ensure_secret_file "${PASSWORD_FILE}" "${SCAMSCREENER_REDIS_PASSWORD:-}" 644)"
 
-    exec redis-server \
+    # The password goes in through stdin ("-"), so it shows up neither in the
+    # process list nor in the environment. Root is only needed up to here.
+    unset SCAMSCREENER_REDIS_PASSWORD
+    exec setpriv --reuid=redis --regid=redis --clear-groups --no-new-privs \
+        --inh-caps=-all --ambient-caps=-all --bounding-set=-all \
+        redis-server - \
         --bind 0.0.0.0 \
         --protected-mode yes \
         --appendonly no \
         --save "" \
         --maxmemory "${MAXMEMORY}" \
-        --maxmemory-policy "${MAXMEMORY_POLICY}" \
-        --requirepass "${REDIS_PASSWORD}"
+        --maxmemory-policy "${MAXMEMORY_POLICY}" <<EOF
+requirepass $(quote_config_value "${redis_password}")
+EOF
 }
 
 main "$@"

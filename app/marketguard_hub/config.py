@@ -50,6 +50,9 @@ class MarketGuardHubSettings:
     enforce_https: bool = False
     base_path: str = "/market"
     refresh_interval_seconds: int = 60
+    trusted_proxies: frozenset[str] = frozenset()
+    # The page asks for the names of up to 24 sellers at once.
+    player_names_rate_limit_per_minute: int = 60
 
     @classmethod
     def from_env(cls) -> "MarketGuardHubSettings":
@@ -73,4 +76,7 @@ class MarketGuardHubSettings:
             allowed_hosts=tuple(sorted(allowed_hosts)),
             enforce_https=_env_bool("TRAINING_HUB_ENFORCE_HTTPS", False),
             refresh_interval_seconds=60,
+            trusted_proxies=frozenset(
+                _env_csv_set("MARKETGUARD_TRUSTED_PROXIES") or _env_csv_set("TRAINING_HUB_TRUSTED_PROXIES")
+            ),
         )

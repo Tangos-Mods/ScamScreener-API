@@ -70,6 +70,10 @@ class PlayerService:
             except (HypixelUpstreamError, MojangUpstreamError):
                 logger.warning("Player lookup is temporarily unavailable.")
                 return key, self._unavailable_result(query)
+            except Exception:
+                # One player nobody foresaw must not cost the other players of the batch their answer.
+                logger.exception("Player lookup failed on an unexpected upstream payload.")
+                return key, self._unavailable_result(query)
 
         looked_up = await asyncio.gather(*(_lookup(key, query) for key, query in unique_queries.items()))
         results_by_key = dict(looked_up)
@@ -597,6 +601,7 @@ def _inventory(member: dict[str, Any], *keys: str) -> list[dict[str, object]] | 
                 continue
             parsed = parse_inventory_nbt(encoded)
             if parsed is None:
+                logger.warning("Could not decode a SkyBlock inventory from Hypixel.")
                 return None
             return [
                 {
@@ -688,7 +693,8 @@ def _normalize_uuid(value: object) -> str | None:
 
 
 def _safe_text(value: object) -> str:
-    return str(value or "").strip()[:256]
+    # JSON may carry lone surrogates, which cannot be encoded into the response again.
+    return str(value or "").encode("utf-8", "replace").decode("utf-8").strip()[:256]
 
 
 def _non_negative_int(value: object) -> int | None:
@@ -696,7 +702,7 @@ def _non_negative_int(value: object) -> int | None:
         return None
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
     return parsed if parsed >= 0 else None
 
@@ -706,7 +712,7 @@ def _non_negative_number(value: object) -> float | None:
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
     if not math.isfinite(parsed) or parsed < 0:
         return None

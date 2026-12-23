@@ -1,0 +1,290 @@
+"""Behaviour while Hypixel, MariaDB or the clock misbehave, and right after a restart."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from typing import Any
+
+import httpx
+import pytest
+
+from app.marketguard_api.exceptions import HypixelRateLimitError, HypixelUpstreamError, MarketGuardStorageError
+from app.marketguard_api.refresher import MarketSnapshotRefresher
+from test_marketguard_api import (
+    _auction,
+    _epoch_millis,
+    _marketguard_bazaar_service,
+    _marketguard_service,
+    _marketguard_settings,
+    _MemoryMarketGuardStorage,
+    _seed_lowestbin_snapshot,
+    _single_cycle_sleep,
+)
+from app.marketguard_api.service import _clock_datetime
+
+_NOW = 1_800_000_000.0
+
+
+class _Hypixel:
+    """Upstream double: counts requests, can be switched off and can hold an answer back."""
+
+    def __init__(self) -> None:
+        self.requests = 0
+        self.price = 100_000_000
+        self.status_code = 200
+        self.headers: dict[str, str] = {}
+        self.may_answer = asyncio.Event()
+        self.may_answer.set()
+
+    async def __call__(self, _request: httpx.Request) -> httpx.Response:
+        self.requests += 1
+        await self.may_answer.wait()
+        if self.status_code != 200:
+            return httpx.Response(self.status_code, headers=self.headers, json={"success": False, "cause": "down"})
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "totalPages": 1,
+                "lastUpdated": _epoch_millis(2025, 3, 1, 12, 0) + self.requests,
+                "auctions": [_auction("HYPERION", self.price, item_name="Hyperion")],
+            },
+        )
+
+
+def _stored_snapshot(age_seconds: float) -> _MemoryMarketGuardStorage:
+    storage = _MemoryMarketGuardStorage(retention_days=45)
+    _seed_lowestbin_snapshot(
+        storage,
+        snapshot_last_updated=_epoch_millis(2025, 3, 1, 11, 0),
+        item_prices={"HYPERION": 5.0},
+        generated_at=_clock_datetime(_NOW - age_seconds),
+    )
+    return storage
+
+
+def test_requests_during_a_long_outage_share_one_upstream_attempt() -> None:
+    """Every waiting request used to start its own fetch, one after the other, each waiting for the timeout."""
+
+    async def _exercise() -> tuple[list[Any], int, int]:
+        hypixel = _Hypixel()
+        hypixel.status_code = 503
+        hypixel.may_answer.clear()
+        clock = [_NOW]
+        service = _marketguard_service(
+            _marketguard_settings(),
+            hypixel,
+            clock=lambda: clock[0],
+            storage=_stored_snapshot(age_seconds=900),
+        )
+        waiting = [asyncio.create_task(service.get_lowest_bins_v2()) for _ in range(20)]
+        while hypixel.requests == 0:
+            await asyncio.sleep(0.001)
+        await asyncio.sleep(0.05)
+        hypixel.may_answer.set()
+        results = await asyncio.gather(*waiting, return_exceptions=True)
+        # The next callers must not pay for the same failure again right away ...
+        for _ in range(5):
+            with pytest.raises(HypixelUpstreamError):
+                await service.get_lowest_bins_v2()
+        during_outage = hypixel.requests
+        # ... but the service has to recover on its own once Hypixel is back.
+        hypixel.status_code = 200
+        clock[0] += 10
+        recovered = await service.get_lowest_bins_v2()
+        assert recovered.items["HYPERION"].price == 100_000_000.0
+        await service.aclose()
+        return results, during_outage, hypixel.requests
+
+    results, during_outage, total = asyncio.run(_exercise())
+
+    assert all(isinstance(result, HypixelUpstreamError) for result in results)
+    assert during_outage == 1
+    assert total == 2
+
+
+def test_request_during_the_first_refresh_after_a_restart_gets_the_stored_snapshot() -> None:
+    """A restart used to block every caller until the first complete Hypixel fetch was through."""
+
+    async def _exercise() -> tuple[Any, int]:
+        hypixel = _Hypixel()
+        hypixel.may_answer.clear()
+        settings = _marketguard_settings()
+        service = _marketguard_service(
+            settings, hypixel, clock=lambda: _NOW, storage=_stored_snapshot(age_seconds=90)
+        )
+        refresher = MarketSnapshotRefresher("lowestbin", service, settings, sleep=_single_cycle_sleep())
+        await refresher.start()
+        while hypixel.requests == 0:
+            await asyncio.sleep(0.001)
+        snapshot = await asyncio.wait_for(service.get_lowest_bins_v2(), timeout=2)
+        requests = hypixel.requests
+        await refresher.stop()
+        await service.aclose()
+        return snapshot, requests
+
+    snapshot, requests = asyncio.run(_exercise())
+
+    assert snapshot.items["HYPERION"].price == 5.0
+    assert snapshot.is_stale is True
+    assert requests == 1
+
+
+def test_scheduled_refreshes_do_not_label_healthy_data_as_stale() -> None:
+    """The refresher starts when the TTL runs out, so in normal operation data is a bit older than the TTL."""
+
+    async def _exercise() -> list[bool]:
+        hypixel = _Hypixel()
+        clock = [_NOW]
+        settings = _marketguard_settings(cache_ttl_seconds=60, stale_if_error_seconds=300)
+        service = _marketguard_service(settings, hypixel, clock=lambda: clock[0])
+        refresher = MarketSnapshotRefresher("lowestbin", service, settings, sleep=_single_cycle_sleep())
+        await refresher.start()
+        assert await refresher.wait_for_first_refresh(timeout=5)
+
+        stale = []
+        # TTL + interval jitter + time the refresh itself takes.
+        clock[0] = _NOW + 60 + 6 + 10
+        stale.append((await service.get_lowest_bins_v2()).is_stale)
+        # The scheduled refresh failed: from now on the data really is behind.
+        hypixel.status_code = 503
+        with pytest.raises(HypixelUpstreamError):
+            await service.refresh()
+        stale.append((await service.get_lowest_bins_v2()).is_stale)
+        hypixel.status_code = 200
+        await service.refresh()
+        stale.append((await service.get_lowest_bins_v2()).is_stale)
+        # No failure, but the refresher is long overdue.
+        clock[0] += 120
+        stale.append((await service.get_lowest_bins_v2()).is_stale)
+        await refresher.stop()
+        await service.aclose()
+        return stale
+
+    assert asyncio.run(_exercise()) == [False, True, False, True]
+
+
+@pytest.mark.parametrize("dataset", ["lowestbin", "bazaar"])
+def test_snapshot_from_the_future_does_not_block_refreshes(dataset: str) -> None:
+    """After the clock was set back, a snapshot looked fresh until the clock had caught up with it."""
+
+    async def _exercise() -> tuple[bool, int]:
+        clock = [_NOW + 86_400]
+        requests = 0
+
+        async def _handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal requests
+            requests += 1
+            quick_status = dict.fromkeys(
+                ("buyPrice", "sellPrice", "buyVolume", "sellVolume", "buyMovingWeek", "sellMovingWeek"), requests
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "totalPages": 1,
+                    "lastUpdated": _epoch_millis(2025, 3, 1, 12, 0) + requests,
+                    "auctions": [_auction("HYPERION", requests)],
+                    "products": {"A": {"quick_status": quick_status}},
+                },
+            )
+
+        build = _marketguard_service if dataset == "lowestbin" else _marketguard_bazaar_service
+        service = build(_marketguard_settings(), _handler, clock=lambda: clock[0])
+        read = service.get_lowest_bins_v2 if dataset == "lowestbin" else service.get_bazaar
+        await read()
+        clock[0] = _NOW
+        snapshot = await read()
+        await service.aclose()
+        return snapshot.is_stale, requests
+
+    assert asyncio.run(_exercise()) == (False, 2)
+
+
+def test_mariadb_restart_does_not_interrupt_the_price_data() -> None:
+    async def _exercise() -> list[Any]:
+        clock = [_NOW]
+        storage = _MemoryMarketGuardStorage(retention_days=45)
+        settings = _marketguard_settings()
+        service = _marketguard_service(settings, _Hypixel(), clock=lambda: clock[0], storage=storage)
+        refresher = MarketSnapshotRefresher("lowestbin", service, settings, sleep=_single_cycle_sleep())
+        await refresher.start()
+        assert await refresher.wait_for_first_refresh(timeout=5)
+
+        def _down(*_args: Any, **_kwargs: Any) -> None:
+            raise MarketGuardStorageError("MariaDB is restarting.")
+
+        for method in ("read_lowestbin_snapshot", "write_lowestbin_snapshot", "get_averages"):
+            setattr(storage, method, _down)
+        results: list[Any] = [await service.get_lowest_bins_v2()]
+        clock[0] += 200
+        with pytest.raises(MarketGuardStorageError):
+            await service.refresh()
+        results.append(await service.get_lowest_bins_v2())
+        clock[0] += 200
+        with pytest.raises(MarketGuardStorageError):
+            await service.get_lowest_bins_v2()
+        await refresher.stop()
+        await service.aclose()
+        return results
+
+    up_to_date, behind = asyncio.run(_exercise())
+
+    assert up_to_date.items["HYPERION"].avg_7d == 100_000_000.0
+    assert up_to_date.is_stale is False
+    assert behind.items == up_to_date.items
+    assert behind.is_stale is True
+
+
+def test_shutdown_cancels_a_running_refresh() -> None:
+    async def _exercise() -> set[str]:
+        hypixel = _Hypixel()
+        hypixel.may_answer.clear()
+        settings = _marketguard_settings()
+        service = _marketguard_service(settings, hypixel, clock=lambda: _NOW)
+        refresher = MarketSnapshotRefresher("lowestbin", service, settings, sleep=_single_cycle_sleep())
+        await refresher.start()
+        while hypixel.requests == 0:
+            await asyncio.sleep(0.001)
+        await asyncio.wait_for(refresher.stop(), timeout=2)
+        await asyncio.wait_for(service.aclose(), timeout=2)
+        return {task.get_name() for task in asyncio.all_tasks() if task is not asyncio.current_task()}
+
+    assert asyncio.run(_exercise()) == set()
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected_delay"),
+    [(None, 15.0), (5, 15.0), (120, 120.0), (86_400, 900.0)],
+)
+def test_refresher_waits_as_long_as_hypixel_asks_for(retry_after: int | None, expected_delay: float) -> None:
+    """Retrying after 15 s although Hypixel asked for two minutes keeps the rate limit alive."""
+    delays: list[float] = []
+    finished = threading.Event()
+
+    class _RateLimitedService:
+        async def refresh(self) -> None:
+            raise HypixelRateLimitError("rate limited", retry_after_seconds=retry_after)
+
+        def disable_inline_refresh(self) -> None: ...
+
+        def enable_inline_refresh(self) -> None: ...
+
+    async def _sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) >= 2:
+            finished.set()
+            await asyncio.Event().wait()
+
+    async def _exercise() -> None:
+        settings = _marketguard_settings(background_refresh_retry_seconds=15)
+        refresher = MarketSnapshotRefresher("lowestbin", _RateLimitedService(), settings, sleep=_sleep)
+        await refresher.start()
+        while not finished.is_set():
+            await asyncio.sleep(0.001)
+        await refresher.stop()
+
+    asyncio.run(_exercise())
+
+    assert delays[1] == expected_delay

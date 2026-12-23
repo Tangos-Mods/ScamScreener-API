@@ -16,6 +16,7 @@ from webauthn import (
     verify_authentication_response,
     verify_registration_response,
 )
+from webauthn.helpers.cose import COSEAlgorithmIdentifier
 from webauthn.helpers.exceptions import WebAuthnException
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
@@ -32,6 +33,13 @@ from .common import _normalize_user_agent_for_binding, _now_utc_iso
 logger = logging.getLogger(__name__)
 
 WEBAUTHN_FLOW_TTL_MINUTES = 15
+# Pinned instead of the library default: webauthn 3 prefers ES384, which webauthn 2.7 cannot verify.
+# A passkey created with it would stop working if the server went back to an older release.
+PASSKEY_ALGORITHMS = (
+    COSEAlgorithmIdentifier.ECDSA_SHA_256,
+    COSEAlgorithmIdentifier.EDDSA,
+    COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,
+)
 
 
 def _mfa_hash(value: str, secret_key: str = "") -> str:
@@ -460,6 +468,7 @@ def _generate_passkey_registration_options(
             user_verification=UserVerificationRequirement.PREFERRED,
         ),
         exclude_credentials=exclude_credentials,
+        supported_pub_key_algs=list(PASSKEY_ALGORITHMS),
         hints=[
             PublicKeyCredentialHint.CLIENT_DEVICE,
             PublicKeyCredentialHint.HYBRID,
@@ -513,6 +522,7 @@ def _verify_passkey_registration(
             expected_rp_id=_webauthn_flow_rp_id(settings, flow["payload"]),
             expected_origin=_webauthn_flow_origins(settings, flow["payload"]),
             require_user_verification=False,
+            supported_pub_key_algs=list(PASSKEY_ALGORITHMS),
         )
     except WebAuthnException as exception:
         logger.warning(

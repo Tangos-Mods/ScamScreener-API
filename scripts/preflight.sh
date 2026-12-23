@@ -22,6 +22,7 @@ require_file() {
     fi
 }
 
+# Reads one value the way Docker Compose does. Keep this in step with read_env_value in compose_ops.py.
 read_env_value() {
     local key="$1"
     awk -v key="${key}" '
@@ -51,24 +52,27 @@ read_env_value() {
 
             value = trim(substr(line, separator + 1))
 
-            if (length(value) >= 2) {
-                single_quote = sprintf("%c", 39)
-                first = substr(value, 1, 1)
-                last = substr(value, length(value), 1)
-                if ((first == "\"" && last == "\"") || (first == single_quote && last == single_quote) || (first == "`" && last == "`")) {
-                    value = substr(value, 2, length(value) - 2)
-                }
+            quote = substr(value, 1, 1)
+            closing = 0
+            if (quote == "\"" || quote == sprintf("%c", 39)) {
+                closing = index(substr(value, 2), quote)
+            }
+            if (closing > 0) {
+                value = substr(value, 2, closing - 1)
+            } else {
+                sub(/ #.*$/, "", value)
+                value = trim(value)
             }
 
-            print value
+            result = value
             found = 1
-            exit
         }
 
         END {
             if (!found) {
                 exit 1
             }
+            print result  # the last assignment wins
         }
     ' "${ENV_FILE}"
 }
@@ -286,7 +290,8 @@ main() {
         fi
     fi
 
-    if [[ -n "${smtp_host}" || -n "${smtp_port}" || -n "${smtp_from_email}" || -n "${smtp_username}" || -n "${smtp_password}" ]]; then
+    # The port alone does not count: .env.example presets it and leaves the host empty.
+    if [[ -n "${smtp_host}" || -n "${smtp_from_email}" || -n "${smtp_username}" || -n "${smtp_password}" ]]; then
         if [[ -z "${smtp_host}" || -z "${smtp_port}" || -z "${smtp_from_email}" ]]; then
             echo "When SMTP is configured, set TRAINING_HUB_SMTP_HOST, TRAINING_HUB_SMTP_PORT, and TRAINING_HUB_SMTP_FROM_EMAIL together." >&2
             exit 1
