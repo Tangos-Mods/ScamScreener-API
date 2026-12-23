@@ -1,26 +1,16 @@
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import math
-import os
 import re
-import secrets
-import shutil
-import tarfile
-import tempfile
-import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import HTTPException, Request
-from fastapi.responses import RedirectResponse
-from fastapi.templating import Jinja2Templates
+from fastapi import HTTPException
 
 from ..infra import db as sqlite3
-from ..config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TRAINING_FORMAT, TRAINING_SCHEMA_VERSION, TrainingHubSettings
+from ..config.settings import TRAINING_FORMAT, TRAINING_SCHEMA_VERSION, TrainingHubSettings
 
 from .common import _now_utc_iso
 
@@ -422,34 +412,6 @@ def _user_uploads(database_path: Path, user_id: int) -> list[sqlite3.Row]:
             """,
             (user_id, user_id),
         ).fetchall()
-
-
-def _user_owned_upload_ids(connection, user_id: int) -> list[int]:
-    rows = connection.execute(
-        """
-        SELECT up.id
-        FROM uploads up
-        WHERE
-            up.user_id = ?
-            OR up.client_identity_id IN (
-                SELECT id FROM client_identities WHERE linked_user_id = ?
-            )
-        ORDER BY up.created_at ASC, up.id ASC
-        """,
-        (int(user_id), int(user_id)),
-    ).fetchall()
-    ids: list[int] = []
-    for row in rows:
-        try:
-            ids.append(int(row["id"]))
-            continue
-        except (TypeError, ValueError, KeyError, IndexError):
-            pass
-        try:
-            ids.append(int(row[0]))
-        except (TypeError, ValueError, IndexError):
-            continue
-    return ids
 
 
 def _parse_training_cases(payload_text: str) -> list[dict[str, Any]]:

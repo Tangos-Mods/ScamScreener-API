@@ -7,9 +7,9 @@ import tarfile
 import zlib
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from starlette.background import BackgroundTask
 
 from ..config.settings import TrainingHubSettings
@@ -21,7 +21,7 @@ from ..core.hub_core import (
     _restore_backup_archive,
     _validate_csrf_token,
 )
-from .admin_utils import request_meta as _request_meta
+from .public_utils import request_meta as _request_meta, require_admin as _require_admin
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +29,9 @@ logger = logging.getLogger(__name__)
 def register_admin_backup_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
     @app.post("/admin/backups/create")
     async def admin_create_backup(request: Request, csrf_token: str = Form(...)):
-        user = request.state.user
-        if user is None:
-            return RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
         _validate_csrf_token(request, csrf_token)
 
         backup_result = await run_in_threadpool(_create_backup_archive, settings)
@@ -75,11 +73,9 @@ def register_admin_backup_routes(app: FastAPI, settings: TrainingHubSettings) ->
         backup_file: UploadFile = File(...),
         csrf_token: str = Form(...),
     ):
-        user = request.state.user
-        if user is None:
-            return RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
         _validate_csrf_token(request, csrf_token)
 
         def _render_error(message: str, status_code: int) -> HTMLResponse:

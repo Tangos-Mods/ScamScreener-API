@@ -1,26 +1,13 @@
 from __future__ import annotations
 
 import ipaddress
-import hashlib
-import hmac
-import json
-import os
-import re
-import secrets
-import shutil
-import tarfile
-import tempfile
-import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import HTTPException, Request
-from fastapi.responses import RedirectResponse
-from fastapi.templating import Jinja2Templates
+from fastapi import Request
 
-from ..infra import db as sqlite3
-from ..config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TRAINING_FORMAT, TRAINING_SCHEMA_VERSION, TrainingHubSettings
+from ..config.settings import TrainingHubSettings
 
 _INTERNAL_IPV4_NETWORKS = (
     ipaddress.ip_network("10.0.0.0/8"),
@@ -112,18 +99,16 @@ def _authorization_bearer_token(value: str) -> str:
 
 
 def _is_path_within(base_dir: Path, candidate: Path) -> bool:
-    base_resolved = base_dir.resolve(strict=False)
-    candidate_resolved = candidate.resolve(strict=False)
-    try:
-        return candidate_resolved.is_relative_to(base_resolved)
-    except AttributeError:
-        base_text = str(base_resolved)
-        candidate_text = str(candidate_resolved)
-        return candidate_text == base_text or candidate_text.startswith(base_text + os.sep)
+    return candidate.resolve(strict=False).is_relative_to(base_dir.resolve(strict=False))
 
 
 def _now_utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_utc_iso(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
 
 
 def _format_utc_timestamp(value: Any) -> str:

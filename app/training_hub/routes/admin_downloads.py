@@ -7,23 +7,22 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from starlette.background import BackgroundTask
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse
 
 from ..infra import db as sqlite3
 from ..core.hub_core import _create_audit_log
 from ..core.storage_fs import _temp_dir
 from ..config.settings import TrainingHubSettings
-from .admin_utils import is_path_within as _is_path_within, request_meta as _request_meta
+from ..core.common import _is_path_within
+from .public_utils import request_meta as _request_meta, require_admin as _require_admin
 
 
 def register_admin_download_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
     @app.get("/admin/quarantine/bundle")
     async def admin_download_quarantine_bundle(request: Request):
-        user = request.state.user
-        if user is None:
-            return RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
 
         def _build_quarantine_bundle() -> tuple[Path, int]:
             quarantine_dir = settings.quarantine_dir
@@ -77,11 +76,9 @@ def register_admin_download_routes(app: FastAPI, settings: TrainingHubSettings) 
 
     @app.get("/admin/runs/{run_id}/bundle")
     async def admin_download_bundle(request: Request, run_id: int):
-        user = request.state.user
-        if user is None:
-            return RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
 
         def _load_bundle_path(target_run_id: int) -> str | None:
             with sqlite3.connect(settings.database_path) as connection:

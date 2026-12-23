@@ -91,8 +91,6 @@ def _rate_limit_rule(
     normalized_method = method.upper()
 
     if normalized_method == "POST":
-        if path == "/login":
-            return "auth.login", 12, 300
         if path == "/dashboard/upload":
             return "upload.submit", 12, 600
         if path == "/api/v1/client/uploads":

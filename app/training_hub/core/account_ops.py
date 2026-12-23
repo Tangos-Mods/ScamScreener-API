@@ -8,8 +8,7 @@ from fastapi import HTTPException
 
 from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
-from .common import _now_utc_iso
-from .session_auth_password import _verify_password
+from .common import _is_path_within, _now_utc_iso
 from .stored_files import _delete_unreferenced_payload_files
 from .training_data import (
     _case_id,
@@ -32,32 +31,6 @@ _TABLES_OWNED_BY_USER = (
     "external_identities",
     "data_export_requests",
 )
-
-
-def _verify_user_action_password(database_path: Path | str, user_id: int, current_password: str) -> dict[str, Any]:
-    normalized_password = current_password or ""
-    if not normalized_password:
-        return {"ok": False, "error": "Current password is required.", "status_code": 400}
-
-    with sqlite3.connect(database_path) as connection:
-        connection.row_factory = sqlite3.Row
-        row = connection.execute(
-            "SELECT id, username, email, is_admin, password_hash FROM users WHERE id = ?",
-            (int(user_id),),
-        ).fetchone()
-    if row is None:
-        return {"ok": False, "error": "Account not found.", "status_code": 404}
-    if not _verify_password(normalized_password, str(row["password_hash"] or "")):
-        return {"ok": False, "error": "Current password is incorrect.", "status_code": 401}
-    return {
-        "ok": True,
-        "user": {
-            "id": int(row["id"]),
-            "username": str(row["username"]),
-            "email": str(row["email"]),
-            "is_admin": int(row["is_admin"]),
-        },
-    }
 
 
 def _user_linked_client_identities(database_path: Path | str, user_id: int) -> list[dict[str, Any]]:
@@ -392,7 +365,7 @@ def _backfill_upload_case_index(settings: TrainingHubSettings) -> dict[str, int]
         failed = 0
         for row in upload_rows:
             upload_path = Path(str(row["stored_path"] or ""))
-            if not _path_is_safe(settings.uploads_dir, upload_path) or not upload_path.exists():
+            if not _is_path_within(settings.uploads_dir, upload_path) or not upload_path.exists():
                 skipped += 1
                 continue
 
@@ -635,7 +608,7 @@ def _remaining_case_versions(connection, case_ids: list[str]) -> dict[str, tuple
 def _unreferenced_bundle_paths(connection, settings: TrainingHubSettings, bundle_paths: list[str]) -> list[Path]:
     cleanup_paths: list[Path] = []
     for path_text in sorted({path_text for path_text in bundle_paths if path_text}):
-        if not _path_is_safe(settings.bundles_dir, Path(path_text)):
+        if not _is_path_within(settings.bundles_dir, Path(path_text)):
             continue
         still_used = connection.execute(
             "SELECT id FROM training_runs WHERE bundle_path = ? LIMIT 1", (path_text,)
@@ -684,16 +657,6 @@ def _delete_paths(paths: list[Path]) -> None:
             file_path.unlink(missing_ok=True)
         except OSError:
             logger.exception("Failed to delete file path=%s during cleanup.", file_path)
-
-
-def _path_is_safe(base_dir: Path, candidate: Path) -> bool:
-    base_resolved = base_dir.resolve(strict=False)
-    candidate_resolved = candidate.resolve(strict=False)
-    try:
-        candidate_resolved.relative_to(base_resolved)
-        return True
-    except ValueError:
-        return False
 
 
 def _placeholders(count: int) -> str:

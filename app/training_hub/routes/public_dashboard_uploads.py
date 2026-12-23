@@ -17,8 +17,8 @@ from ..core.hub_core import (
 )
 from ..core.upload_workflow import _accept_training_upload
 from ..config.settings import TrainingHubSettings
+from ..core.common import _is_path_within
 from .public_utils import (
-    is_path_within as _is_path_within,
     read_upload_bytes as _read_upload_bytes,
     request_meta as _request_meta,
 )

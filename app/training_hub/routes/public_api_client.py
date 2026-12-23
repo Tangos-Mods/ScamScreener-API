@@ -14,7 +14,7 @@ from ..core.hub_core import (
 )
 from ..core.upload_workflow import _accept_training_upload
 from ..core.upload_workflow import _validate_anonymous_upload_headers
-from .public_utils import logger, read_request_bytes as _read_request_bytes, request_meta as _request_meta
+from .public_utils import read_request_bytes as _read_request_bytes, request_meta as _request_meta
 
 
 def _bearer_token_or_401(request: Request) -> str:

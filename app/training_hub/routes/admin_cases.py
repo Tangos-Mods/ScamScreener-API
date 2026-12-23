@@ -16,17 +16,15 @@ from ..core.hub_core import (
     _validate_csrf_token,
 )
 from ..config.settings import TrainingHubSettings
-from .admin_utils import request_meta as _request_meta
+from .public_utils import request_meta as _request_meta, require_admin as _require_admin
 
 
 def register_admin_case_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
     @app.get("/admin/cases/{case_db_id}", response_class=HTMLResponse)
     async def admin_case_detail_page(request: Request, case_db_id: int, notice: str = "", error: str = ""):
-        user = request.state.user
-        if user is None:
-            return RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
 
         details = await run_in_threadpool(_admin_case_detail, settings.database_path, case_db_id)
         if details is None:
@@ -49,11 +47,9 @@ def register_admin_case_routes(app: FastAPI, settings: TrainingHubSettings) -> N
         action: str = Form(...),
         csrf_token: str = Form(...),
     ):
-        user = request.state.user
-        if user is None:
-            return RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
         _validate_csrf_token(request, csrf_token)
 
         normalized_action = str(action or "").strip().lower()
@@ -96,11 +92,9 @@ def register_admin_case_routes(app: FastAPI, settings: TrainingHubSettings) -> N
         action: str = Form(...),
         csrf_token: str = Form(...),
     ):
-        user = request.state.user
-        if user is None:
-            return RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
         _validate_csrf_token(request, csrf_token)
 
         normalized_action = str(action or "").strip().lower()
@@ -143,11 +137,9 @@ def register_admin_case_routes(app: FastAPI, settings: TrainingHubSettings) -> N
         return_to: str = Form(default="admin"),
         csrf_token: str = Form(...),
     ):
-        user = request.state.user
-        if user is None:
-            return RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
         _validate_csrf_token(request, csrf_token)
 
         deleted = await run_in_threadpool(_delete_training_case, settings.database_path, case_db_id)

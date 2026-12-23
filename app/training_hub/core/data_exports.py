@@ -16,7 +16,7 @@ from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
 from ..services.mailer import send_account_data_export_email
 from .admin_ops import _create_audit_log
-from .common import _is_path_within, _now_utc_iso
+from .common import _is_path_within, _now_utc_iso, _parse_utc_iso
 from .storage_fs import _temp_dir
 from .stored_files import _payload_file_path
 from .training_data import _safe_file_name
@@ -850,16 +850,6 @@ def _serialize_case_row(row: Any) -> dict[str, Any]:
 
 def _email_delivery_available(settings: TrainingHubSettings) -> bool:
     return bool(settings.smtp_host.strip() and settings.smtp_from_email.strip())
-
-
-def _parse_utc_iso(value: str) -> datetime:
-    normalized = (value or "").strip()
-    if normalized.endswith("Z"):
-        normalized = normalized[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(normalized)
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def _json_load_list(value: str) -> list[Any]:

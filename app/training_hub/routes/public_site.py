@@ -13,7 +13,7 @@ from ..core.hub_core import (
     _request_originates_from_internal_network,
 )
 from ..core.rendering import _legal_context
-from ..config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TrainingHubSettings
+from ..config.settings import TrainingHubSettings
 from .public_utils import prometheus_metrics as _prometheus_metrics
 
 

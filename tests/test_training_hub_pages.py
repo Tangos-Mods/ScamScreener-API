@@ -131,3 +131,18 @@ def test_every_delivery_problem_becomes_one_error(hub: Hub, monkeypatch: pytest.
 
     with pytest.raises(mailer.EmailDeliveryError, match=type(error).__name__):
         mailer.send_account_deletion_email(site.settings, "alice@example.com", "alice", "2026-01-01T00:00:00Z")
+
+
+def test_admin_actions_log_the_visitor_and_not_the_proxy(hub: Hub) -> None:
+    site = hub.with_settings(trusted_proxies={"172.18.0.0/16"})
+    client = TestClient(site.create_app(), client=("172.18.0.5", 50000))
+    alice = hub.add_user("alice")
+    hub.login(client, hub.add_user("owner", admin=True))
+
+    client.post(
+        f"/admin/users/{alice}/delete",
+        data={"csrf_token": csrf_token(client), "confirm_delete": "yes"},
+        headers={"x-forwarded-for": "203.0.113.77"},
+    )
+
+    assert hub.scalar("SELECT source_ip FROM audit_logs WHERE action = 'user.delete'") == "203.0.113.77"

@@ -6,9 +6,9 @@ import time
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 
 from ..config.settings import TrainingHubSettings
 from ..core.rendering import _render_admin
@@ -60,17 +60,10 @@ async def _combined_live_api_metrics_snapshot(app: FastAPI, settings: TrainingHu
             persistent_snapshot = None
 
     return combine_live_and_persistent_api_metrics(merged_live_snapshot, persistent_snapshot)
+from .public_utils import require_admin as _require_admin
 
 
 def register_admin_analytics_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
-    def _require_admin(request: Request):
-        user = request.state.user
-        if user is None:
-            return None, RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
-        return user, None
-
     @app.get("/admin/analytics", response_class=HTMLResponse)
     @app.get("/admin/analytics/statistics", response_class=HTMLResponse)
     async def admin_analytics_statistics(request: Request, notice: str = "", error: str = ""):

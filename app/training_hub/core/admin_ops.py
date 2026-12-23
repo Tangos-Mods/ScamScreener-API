@@ -1,25 +1,13 @@
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
-import os
 import re
-import secrets
-import shutil
-import tarfile
-import tempfile
-import threading
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import HTTPException, Request
-from fastapi.responses import RedirectResponse
-from fastapi.templating import Jinja2Templates
 
 from ..infra import db as sqlite3
-from ..config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TRAINING_FORMAT, TRAINING_SCHEMA_VERSION, TrainingHubSettings
+from ..config.settings import TRAINING_FORMAT, TRAINING_SCHEMA_VERSION
 
 from .common import _now_utc_iso
 
@@ -131,12 +119,6 @@ def _admin_users(database_path: Path) -> list[sqlite3.Row]:
             ORDER BY u.created_at ASC, u.id ASC
             """
         ).fetchall()
-
-
-def _admin_user_count(database_path: Path) -> int:
-    with sqlite3.connect(database_path) as connection:
-        count = connection.execute("SELECT COUNT(*) FROM users WHERE is_admin = 1").fetchone()
-    return int(count[0]) if count is not None else 0
 
 
 def _admin_cases(
@@ -721,4 +703,3 @@ def _admin_audit_logs(database_path: Path, limit: int = ADMIN_AUDIT_LOG_LIST_LIM
             """,
             (int(limit),),
         ).fetchall()
-

@@ -13,23 +13,13 @@ from urllib.parse import urlsplit
 from ..infra import db as sqlite3
 from ..config.settings import TrainingHubSettings
 from .account_ops import _delete_paths, _delete_upload_rows, _unreferenced_bundle_paths
-from .common import _now_utc_iso
+from .common import _now_utc_iso, _parse_utc_iso
 from .stored_files import _delete_orphaned_payload_files, _delete_unreferenced_payload_files
 
 logger = logging.getLogger(__name__)
 
 _PROCESS_STARTED_AT = datetime.now(timezone.utc)
 _UPLOAD_BATCH_SIZE = 200
-
-
-def _parse_utc_iso(value: str) -> datetime:
-    normalized = (value or "").strip()
-    if normalized.endswith("Z"):
-        normalized = normalized[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(normalized)
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def _format_bytes(value: int) -> str:
@@ -528,4 +518,3 @@ def _maybe_raise_security_alert(
         )
         connection.commit()
     return {"triggered": True, "count": signal_count}
-
