@@ -6,10 +6,12 @@ from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .cache import ResponseCacheChain, build_response_cache
 from .config import MarketGuardSettings
+from .exceptions import invalid_request_response
 from .player_service import PlayerService
 from .rate_limit import InMemoryRateLimiter
 from .refresher import build_refresh_supervisor
@@ -94,6 +96,7 @@ def create_marketguard_app(
         openapi_url=openapi_url,
         lifespan=app_lifespan,
     )
+    app.add_exception_handler(RequestValidationError, invalid_request_response)
     app.state.rate_limiter = InMemoryRateLimiter()
     app.state.marketguard_response_cache = runtime_response_cache
     app.state.live_api_metrics = LiveApiRequestMetrics()

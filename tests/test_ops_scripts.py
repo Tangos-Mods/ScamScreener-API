@@ -115,6 +115,7 @@ def test_update_waits_for_optional_redis_when_enabled(tmp_path: Path, monkeypatc
         ["ps", "-q", "scamscreener-hub"],
         ["build"],
         ["up", "-d", "--remove-orphans"],
+        ["up", "-d"],
         ["up", "-d", "--force-recreate", "caddy"],
         ["ps"],
     ]
@@ -266,6 +267,28 @@ def test_failed_update_names_the_way_back(
     assert "run this script again" in capsys.readouterr().err
 
 
+def test_update_works_right_after_an_interrupted_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compose only finishes the half replaced containers in its first run and leaves them stopped."""
+    update_module = _load_script_module("scamscreener_update_interrupted_test", "update.py")
+    compose_ops = update_module.compose_ops
+    starts: list[list[str]] = []
+
+    def _run_compose(_context: object, args: list[str], *, capture_output: bool = False) -> object:
+        if args[0] == "up":
+            starts.append(args)
+        return SimpleNamespace(stdout="running-container" if args[0] == "ps" and len(starts) >= 2 else "")
+
+    monkeypatch.setattr(compose_ops, "require_command", lambda _name: None)
+    monkeypatch.setattr(compose_ops, "detect_running_auth_mode", lambda _context: "unavailable")
+    monkeypatch.setattr(compose_ops, "read_deployment_auth_marker", lambda _context: "external")
+    monkeypatch.setattr(compose_ops, "write_deployment_auth_marker", lambda _context, _mode="external": None)
+    monkeypatch.setattr(compose_ops, "run_compose", _run_compose)
+    monkeypatch.setattr(compose_ops, "run_command", lambda *_args, **_kwargs: SimpleNamespace(stdout="healthy"))
+
+    args = argparse.Namespace(skip_preflight=True, skip_pull=True, health_timeout=1, log_tail_lines=1)
+    assert update_module.run_update(_compose_context(compose_ops, tmp_path), args) == 0
+
+
 def test_named_project_never_touches_volumes_of_other_stacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     compose_ops = _load_script_module("scamscreener_volumes_test", "compose_ops.py")
     context = _compose_context(compose_ops, tmp_path)
@@ -346,7 +369,9 @@ def test_update_allows_runtime_probe_mismatch_when_external_marker_exists(
 def test_caddyfile_routes_marketguard_hub() -> None:
     caddyfile = (Path(__file__).resolve().parents[1] / "Caddyfile").read_text(encoding="utf-8")
 
-    assert "handle_path /market*" in caddyfile
+    # Not /market*, which takes /marketplace and the like as well.
+    assert "@market path /market /market/*" in caddyfile
+    assert "uri strip_prefix /market" in caddyfile
     assert "import backend marketguard-hub:8082" in caddyfile
     assert "/api/v1/ready" in caddyfile
 
@@ -378,7 +403,7 @@ def test_caddyfile_blocks_internal_routes_before_it_routes_anything() -> None:
     }
     # `respond` outside of a `handle` is sorted behind every `handle` and never runs.
     assert caddyfile.index("handle @internal {") < caddyfile.index('respond @public "Forbidden" 403')
-    assert caddyfile.index('respond @public "Forbidden" 403') < caddyfile.index("handle_path /market*")
+    assert caddyfile.index('respond @public "Forbidden" 403') < caddyfile.index("handle @market {")
 
 
 def _compose_services() -> dict[str, dict]:

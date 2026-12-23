@@ -308,6 +308,33 @@ def test_query_accepts_every_key_the_api_hands_out() -> None:
     assert too_long.status_code == 422
 
 
+@pytest.mark.parametrize("value", [b"NaN", b"[Infinity]", b'[{"a": "\\ud800"}]', b"[" * 3000 + b"]" * 3000])
+def test_a_request_that_no_answer_can_repeat_is_refused_like_any_other(value: bytes) -> None:
+    from app.marketguard_api.main import create_marketguard_app
+    from app.marketguard_hub.config import MarketGuardHubSettings
+    from app.marketguard_hub.main import create_marketguard_hub_app
+
+    settings = _marketguard_settings()
+    service, bazaar_service = _noop_marketguard_services(settings)
+    api = create_marketguard_app(settings=settings, service=service, bazaar_service=bazaar_service)
+    hub = create_marketguard_hub_app(MarketGuardHubSettings())
+
+    for app, method, path in (
+        (api, "QUERY", "/api/v2/lowestbin"),
+        (api, "QUERY", "/api/v1/players"),
+        (api, "QUERY", "/api/v1/player-finance"),
+        (hub, "POST", "/api/player-names"),
+    ):
+        response = TestClient(app, raise_server_exceptions=False).request(
+            method,
+            path,
+            content=b'{"products": %b, "players": %b, "uuids": %b, "\\ud800": 1}' % (value, value, value),
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 422, path
+        assert set(response.json()["detail"][0]) == {"type", "loc", "msg"}, path
+
+
 class _ClosableService:
     def __init__(self) -> None:
         self.closed = 0
