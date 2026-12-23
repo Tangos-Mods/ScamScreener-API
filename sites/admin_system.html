@@ -1,6 +1,6 @@
 {% extends "app.html" %}
 {% import "_ui.html" as ui %}
-{% set server = monitoring.operational %}
+{% set active_page = "/admin/system" %}
 {% set settings = request.app.state.settings %}
 
 {% macro fact(name, value) %}
@@ -39,16 +39,16 @@
 <div class="columns">
     <section class="card card-stack" aria-labelledby="backups-title">
         <h2 id="backups-title">Backups</h2>
-        <p>A backup is one file with all accounts, uploads, cases, training bundles and the audit log. No copy stays on the server, so keep the file in a safe place.</p>
-        <p class="hint">Not included: rules of the content filter, held back cases and data export requests.</p>
+        <p>A backup is one file with all accounts, uploads, cases, training bundles, filter rules and the audit log. No copy stays on the server, so keep the file in a safe place.</p>
+        <p class="hint">Not included: sessions and data export requests.</p>
         <div class="form-actions backup-actions">
             <form method="post" action="/admin/backups/create">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <button type="submit" class="btn btn-gold">{{ ui.icon("down") }}Create backup</button>
             </form>
             {% call ui.ask_first("Restore a backup", "/admin/backups/restore", csrf_token, button="Restore backup", keep="Cancel", enctype="multipart/form-data") %}
-                <p><strong>This replaces what is on the server now.</strong> Accounts, linked clients, uploads, cases, training runs and bundles, the access switches and the audit log go back to the state in the file. Everything newer is lost.</p>
-                <p>You may have to sign in again afterwards. The file has to come from a server with the same secret key.</p>
+                <p><strong>This replaces what is on the server now.</strong> Accounts, linked clients, uploads, cases, training runs and bundles, the access switches, the content filter and the audit log go back to the state in the file. Everything newer is lost.</p>
+                <p>Everyone gets signed out. You stay signed in if the backup has your account. The file has to come from a server with the same secret key.</p>
                 <div>
                     <label class="field">Backup file
                         <input id="backup_file" class="input" type="file" name="backup_file" accept=".tar,.tar.gz,.tgz,application/gzip" aria-describedby="backup-hint" required>
@@ -69,7 +69,7 @@
 <section class="card" aria-labelledby="audit-title">
     <div class="card-head">
         <h2 id="audit-title">Audit log</h2>
-        <p class="muted">{{ monitoring.totals.audit_logs|int_grouped }} in total</p>
+        <p class="muted">{{ audit_log_count|int_grouped }} in total</p>
     </div>
     {% if audit_logs %}
         <table class="list log">
@@ -105,7 +105,7 @@
             {% endfor %}
             </tbody>
         </table>
-        {% if monitoring.totals.audit_logs > audit_logs|length %}
+        {% if audit_log_count > audit_logs|length %}
             <p class="list-end">Only the newest {{ audit_logs|length|int_grouped }} entries are listed.</p>
         {% endif %}
     {% else %}

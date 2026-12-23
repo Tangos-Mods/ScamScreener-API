@@ -1,5 +1,6 @@
 {% extends "app.html" %}
 {% from "_upload_box.html" import upload_box %}
+{% set active_page = "/dashboard" %}
 
 {% block title %}Training Hub Overview{% endblock %}
 
@@ -11,7 +12,7 @@
         <h1>Welcome back, {{ current_user.username }}</h1>
         <p>Every chat you share helps ScamScreener recognise scams a little earlier.</p>
         <dl class="figures">
-            <div><dt>Uploads</dt><dd>{{ uploads|length|int_grouped }}</dd></div>
+            <div><dt>Uploads</dt><dd>{{ upload_count|int_grouped }}</dd></div>
             <div><dt>Cases</dt><dd>{{ total_cases|int_grouped }}</dd></div>
             <div><dt>Active sessions</dt><dd>{{ active_session_count }}</dd></div>
         </dl>

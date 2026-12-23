@@ -9,11 +9,12 @@ from fastapi.responses import JSONResponse
 from ..config.settings import TrainingHubSettings
 from ..core.common import _authorization_bearer_token
 from ..core.hub_core import (
+    _create_audit_log,
     _revoke_session_by_token,
 )
 from ..core.upload_workflow import _accept_training_upload
 from ..core.upload_workflow import _validate_anonymous_upload_headers
-from .public_utils import logger, read_request_bytes as _read_request_bytes, request_meta as _request_meta
+from .public_utils import read_request_bytes as _read_request_bytes, request_meta as _request_meta
 
 
 def _bearer_token_or_401(request: Request) -> str:

@@ -1,5 +1,6 @@
 {% extends "app.html" %}
 {% import "_ui.html" as ui %}
+{% set active_page = "/admin/runs" %}
 
 {% macro state_chip(status) -%}
     {% if status == "prepared" %}{{ ui.chip("green", "check", "Ready") }}
@@ -11,11 +12,9 @@
     {{ number|int_grouped }} {{ word }}{{ "s" if number != 1 }}
 {%- endmacro %}
 
-{% set total = monitoring.totals.training_runs %}
-
 {% block title %}Training Hub Runs{% endblock %}
 {% block page_title %}Training runs{% endblock %}
-{% block page_intro %}Each run packs all accepted uploads into one file, the bundle that ScamScreener is trained with.{% endblock %}
+{% block page_intro %}Each run packs the cases into one file, the bundle that ScamScreener is trained with. Rejected and deleted cases stay out, cases that nobody has reviewed yet are in.{% endblock %}
 {% block page_actions %}
 <form method="post" action="/admin/train">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -27,7 +26,7 @@
 <section class="card" aria-labelledby="runs-title">
     <div class="card-head">
         <h2 id="runs-title">Bundles</h2>
-        {% if runs %}<span class="muted">{{ amount(total, "run") }}</span>{% endif %}
+        {% if runs %}<span class="muted">{{ amount(run_count, "run") }}</span>{% endif %}
     </div>
     {% if runs %}
         <table class="list">
@@ -64,7 +63,7 @@
             {% endfor %}
             </tbody>
         </table>
-        {% if runs|length < total %}<p class="list-end">Only the newest {{ runs|length }} runs are listed.</p>{% endif %}
+        {% if runs|length < run_count %}<p class="list-end">Only the newest {{ runs|length }} runs are listed.</p>{% endif %}
     {% else %}
         <div class="empty empty-start">
             <img src="/css/img/island-training.svg" alt="" width="640" height="520">

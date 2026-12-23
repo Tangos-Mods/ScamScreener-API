@@ -1,5 +1,6 @@
 {% extends "app.html" %}
 {% import "_ui.html" as ui %}
+{% set active_page = "/admin/users" %}
 
 {# The server stores what is switched off, the page shows what is allowed. #}
 {% macro access_switch(policy_key, name, hint) %}
@@ -30,7 +31,7 @@
 <section class="card" aria-labelledby="users-title">
     <div class="card-head">
         <h2 id="users-title">Accounts</h2>
-        <p class="muted">{{ monitoring.totals.users|int_grouped }} in total</p>
+        <p class="muted">{{ users|length|int_grouped }} in total</p>
     </div>
     <table class="list users">
         <thead>
@@ -89,8 +90,5 @@
         {% endfor %}
         </tbody>
     </table>
-    {% if monitoring.totals.users > users|length %}
-        <p class="list-end">Only {{ users|length|int_grouped }} of {{ monitoring.totals.users|int_grouped }} accounts are listed.</p>
-    {% endif %}
 </section>
 {% endblock %}

@@ -31,7 +31,7 @@
         <summary class="icon-btn icon-btn-red" aria-label="{{ label }}" title="{{ label }}">{{ icon(icon_name) }}</summary>
         <form method="post" action="{{ action }}" class="ask-box">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            {% if caller %}{{ caller() }}{% endif %}
+            {% if caller is defined %}{{ caller() }}{% endif %}
             <strong class="ask-question">{{ label }}?</strong>
             <button type="submit" class="btn btn-red">{{ button }}</button>
             <button type="button" class="btn btn-soft" data-keep>Keep</button>

@@ -11,7 +11,7 @@ This repository contains two separate applications in one repo:
 - External web sign-in via approved GitHub OAuth and/or Authelia OIDC identities
 - Local app session management after external provider sign-in
 - Branded HTML emails with plain-text fallback for operational mail where enabled
-- Admin backup create/restore for DB + uploads + bundles
+- Admin backup create/restore for DB + uploads + quarantine + bundles
 - Player dashboard with own contribution stats
 - Upload form for `training-cases-v2.jsonl` files
 - Per-account upload history with download links
@@ -24,7 +24,7 @@ This repository contains two separate applications in one repo:
 - Public Bazaar endpoint at `/api/v1/bazaar`
 - Public player/profile QUERY endpoint at `/api/v1/players`
 - Admin button to:
-  - build one merged training bundle from all accepted uploads
+  - build one training bundle from the stored cases, each in its current version, without rejected and deleted ones
 - Audit log also records upload and bundle downloads
 
 Data/state:
@@ -125,7 +125,7 @@ What this path expects:
 - `TRAINING_HUB_PUBLIC_BASE_URL` is set to the real public `https://...` URL
 - GitHub OAuth and/or Authelia OIDC are configured with explicit allowlists
 - `TRAINING_HUB_ADMIN_USERNAMES` and/or `TRAINING_HUB_ADMIN_EMAILS` are set for deterministic admin bootstrap
-- SMTP is configured only if you explicitly enable password reset or admin MFA mail flows
+- SMTP is configured only if users should get their account exports by email
 - `TRAINING_HUB_SITE_*` values are reviewed for `/impressum` and `/datenschutz`
 - persistent storage is kept on the Docker volumes
 
@@ -156,7 +156,7 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_HOST` default `0.0.0.0`
 - `TRAINING_HUB_PORT` default `8080`
 - `TRAINING_HUB_ENV` default `development` (`production` enforces strict startup checks)
-- `TRAINING_HUB_PUBLIC_BASE_URL` optional absolute public base URL; recommended for production and used for reset links plus allowed-host fallback
+- `TRAINING_HUB_PUBLIC_BASE_URL` optional absolute public base URL; required for external sign-in, also used for links in emails and as allowed-host fallback
 - `TRAINING_HUB_ALLOWED_HOSTS` optional allowlist for `Host` header validation
 - `SCAMSCREENER_DB_MANAGED` default `false`; set `true` for the bundled internal MariaDB service
 - `SCAMSCREENER_DB_NAME` default `scamscreener_hub`
@@ -272,13 +272,13 @@ Production-mode startup checks (`TRAINING_HUB_ENV=production`) enforce:
 - MariaDB TLS enabled for external MariaDB connections unless the managed internal compose database is used
 - at least one external sign-in provider must be configured
 
-Admin trigger creates a merged bundle and records the run as `prepared`.
+Admin trigger creates a training bundle and records the run as `prepared`.
 
 Security headers include CSP, COOP/CORP, `X-Frame-Options`, and `Permissions-Policy`.
-Failed/locked login attempts for known accounts are written to the audit log.
+Sign-ins and refused confirmations are written to the audit log.
 Admin can run retention cleanup from `/admin` or `/admin/system` to prune stale sessions, reset tokens, legacy MFA challenges, generic auth flows, logs, uploads, bundles, backups, and rate-limit rows.
 Automatic retention cleanup runs in the background when `TRAINING_HUB_RETENTION_AUTO_ENABLED=true`.
-Admin can create and restore backups from `/admin/system` (archive includes DB export + uploads + bundles; restore requires valid signed manifest).
+Admin can create and restore backups from `/admin/system`. The archive has a DB export plus the files of uploads, quarantine, and bundles, but no sessions, sign-in tokens, or data export requests. A restore needs a valid signed manifest and signs out everyone except the admin who runs it.
 Prometheus-compatible monitoring is available at the internal-only `/api/v1/metrics` endpoint.
 
 Container hardening defaults:

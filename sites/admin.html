@@ -1,5 +1,6 @@
 {% extends "app.html" %}
 {% import "_ui.html" as ui %}
+{% set active_page = "/admin" %}
 
 {% macro amount(number, word) -%}
     {{ number|int_grouped }} {{ word }}{{ "s" if number != 1 }}

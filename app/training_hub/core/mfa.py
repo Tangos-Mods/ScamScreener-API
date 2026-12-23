@@ -3,19 +3,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import io
 import json
 import logging
-import re
 import secrets
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
-from cryptography.fernet import Fernet, InvalidToken
-import qrcode
-import qrcode.image.svg
 from webauthn import (
     generate_authentication_options,
     generate_registration_options,
@@ -39,8 +32,6 @@ from .common import _normalize_user_agent_for_binding, _now_utc_iso
 
 logger = logging.getLogger(__name__)
 
-LOGIN_CHALLENGE_COOKIE_NAME = "training_hub_login_challenge"
-TOTP_ENROLLMENT_TTL_MINUTES = 15
 WEBAUTHN_FLOW_TTL_MINUTES = 15
 # Pinned instead of the library default: webauthn 3 prefers ES384, which webauthn 2.7 cannot verify.
 # A passkey created with it would stop working if the server went back to an older release.
@@ -49,12 +40,6 @@ PASSKEY_ALGORITHMS = (
     COSEAlgorithmIdentifier.EDDSA,
     COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,
 )
-TOTP_DIGITS = 6
-TOTP_PERIOD_SECONDS = 30
-TOTP_SKEW_STEPS = 2
-BACKUP_CODE_COUNT = 10
-_BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-_BACKUP_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 def _mfa_hash(value: str, secret_key: str = "") -> str:
@@ -71,22 +56,6 @@ def _candidate_hashes(value: str, secret_key: str) -> list[str]:
     if preferred == legacy:
         return [preferred]
     return [preferred, legacy]
-
-
-def _fernet(secret_key: str) -> Fernet:
-    key_material = hashlib.sha256((secret_key or "").encode("utf-8")).digest()
-    return Fernet(base64.urlsafe_b64encode(key_material))
-
-
-def _encrypt_value(value: str, secret_key: str) -> str:
-    return _fernet(secret_key).encrypt((value or "").encode("utf-8")).decode("utf-8")
-
-
-def _decrypt_value(value: str, secret_key: str) -> str:
-    try:
-        return _fernet(secret_key).decrypt((value or "").encode("utf-8")).decode("utf-8")
-    except (InvalidToken, ValueError) as exception:
-        raise ValueError("Stored MFA secret could not be decrypted.") from exception
 
 
 def _urlsafe_b64encode(data: bytes) -> str:
@@ -293,19 +262,6 @@ def _consume_auth_flow_by_id(settings: TrainingHubSettings, flow_id: int) -> Non
         connection.commit()
 
 
-def _increment_auth_flow_failures(settings: TrainingHubSettings, flow_id: int) -> None:
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.execute(
-            """
-            UPDATE auth_flow_tokens
-            SET failed_attempts = failed_attempts + 1
-            WHERE id = ? AND consumed_at IS NULL
-            """,
-            (int(flow_id),),
-        )
-        connection.commit()
-
-
 def _load_auth_flow_by_id(settings: TrainingHubSettings, flow_id: int) -> dict[str, Any] | None:
     with sqlite3.connect(settings.database_path) as connection:
         connection.row_factory = sqlite3.Row
@@ -424,105 +380,9 @@ def _mfa_state(settings: TrainingHubSettings, user_id: int) -> dict[str, Any]:
 
 
 def _user_requires_admin_mfa_setup(settings: TrainingHubSettings, user_id: int) -> bool:
-    return bool(_mfa_state(settings, int(user_id)).get("admin_setup_required"))
-
-
-def _normalize_totp_code(code: str) -> str:
-    normalized = re.sub(r"\s+", "", (code or "").strip())
-    if not re.fullmatch(r"[0-9]{6}", normalized):
-        return ""
-    return normalized
-
-
-def _normalize_backup_code(code: str) -> str:
-    normalized = re.sub(r"[^A-Za-z0-9]", "", (code or "").strip()).upper()
-    if len(normalized) < 6:
-        return ""
-    return normalized
-
-
-def _generate_totp_secret() -> str:
-    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
-
-
-def _base32_decode(secret: str) -> bytes:
-    normalized = re.sub(r"[^A-Z2-7]", "", (secret or "").strip().upper())
-    if not normalized:
-        raise ValueError("TOTP secret is invalid.")
-    padding = "=" * (-len(normalized) % 8)
-    return base64.b32decode(normalized + padding, casefold=True)
-
-
-def _totp_at(secret: str, timestamp: int) -> str:
-    counter = int(timestamp // TOTP_PERIOD_SECONDS)
-    counter_bytes = counter.to_bytes(8, byteorder="big", signed=False)
-    digest = hmac.new(_base32_decode(secret), counter_bytes, hashlib.sha1).digest()
-    offset = digest[-1] & 0x0F
-    code = int.from_bytes(digest[offset : offset + 4], byteorder="big") & 0x7FFFFFFF
-    return str(code % (10**TOTP_DIGITS)).zfill(TOTP_DIGITS)
-
-
-def _verify_totp_secret(
-    secret: str,
-    submitted_code: str,
-    now: datetime | None = None,
-    *,
-    skew_steps: int = TOTP_SKEW_STEPS,
-) -> bool:
-    normalized_code = _normalize_totp_code(submitted_code)
-    if not normalized_code:
+    if settings.external_auth_enabled or not settings.admin_mfa_required:
         return False
-    instant = now or datetime.now(timezone.utc)
-    timestamp = int(instant.timestamp())
-    bounded_skew_steps = max(0, int(skew_steps))
-    for step_offset in range(-bounded_skew_steps, bounded_skew_steps + 1):
-        if hmac.compare_digest(_totp_at(secret, timestamp + (step_offset * TOTP_PERIOD_SECONDS)), normalized_code):
-            return True
-    return False
-
-
-def _totp_otpauth_uri(secret: str, account_name: str, issuer: str = "ScamScreener") -> str:
-    label = quote(f"{issuer}:{account_name}")
-    issuer_param = quote(issuer)
-    secret_param = quote(secret)
-    return f"otpauth://totp/{label}?secret={secret_param}&issuer={issuer_param}&algorithm=SHA1&digits=6&period=30"
-
-
-def _totp_qr_code_svg_data_uri(otpauth_uri: str) -> str:
-    qr_image = qrcode.make(
-        otpauth_uri,
-        image_factory=qrcode.image.svg.SvgPathImage,
-        box_size=8,
-        border=4,
-    )
-    buffer = io.BytesIO()
-    qr_image.save(buffer)
-    svg_bytes = buffer.getvalue()
-    return f"data:image/svg+xml;base64,{base64.b64encode(svg_bytes).decode('ascii')}"
-
-
-def _user_totp_factors(settings: TrainingHubSettings, user_id: int) -> list[dict[str, Any]]:
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.row_factory = sqlite3.Row
-        rows = connection.execute(
-            """
-            SELECT id, created_at, label, verified_at, last_used_at
-            FROM user_totp_factors
-            WHERE user_id = ? AND verified_at IS NOT NULL
-            ORDER BY created_at ASC, id ASC
-            """,
-            (int(user_id),),
-        ).fetchall()
-    return [
-        {
-            "id": int(row["id"]),
-            "created_at": str(row["created_at"]),
-            "label": str(row["label"] or ""),
-            "verified_at": str(row["verified_at"] or ""),
-            "last_used_at": str(row["last_used_at"] or ""),
-        }
-        for row in rows
-    ]
+    return bool(_mfa_state(settings, int(user_id)).get("admin_setup_required"))
 
 
 def _user_passkeys(settings: TrainingHubSettings, user_id: int) -> list[dict[str, Any]]:
@@ -562,360 +422,6 @@ def _first_passkey_user_id(settings: TrainingHubSettings) -> int | None:
     return int(row[0])
 
 
-def _create_login_challenge(
-    settings: TrainingHubSettings,
-    *,
-    user_id: int,
-    source_ip: str = "",
-    user_agent: str = "",
-) -> dict[str, Any]:
-    state = _mfa_state(settings, int(user_id))
-    allow_email_bridge = bool(state.get("email_bridge_allowed"))
-    payload: dict[str, Any] = {"allow_email_bridge": allow_email_bridge}
-    if allow_email_bridge:
-        email_code = f"{secrets.randbelow(1_000_000):06d}"
-        payload["email_code_sha256"] = _mfa_hash(email_code, settings.secret_key)
-        flow = _create_auth_flow(
-            settings,
-            user_id=int(user_id),
-            flow_type="login-mfa",
-            payload=payload,
-            ttl_minutes=settings.admin_mfa_ttl_minutes,
-            source_ip=source_ip,
-            user_agent=user_agent,
-        )
-        flow["email_code"] = email_code
-        flow["allow_email_bridge"] = True
-        return flow
-
-    flow = _create_auth_flow(
-        settings,
-        user_id=int(user_id),
-        flow_type="login-mfa",
-        payload=payload,
-        ttl_minutes=settings.admin_mfa_ttl_minutes,
-        source_ip=source_ip,
-        user_agent=user_agent,
-    )
-    flow["allow_email_bridge"] = False
-    return flow
-
-
-def _validate_login_challenge(
-    settings: TrainingHubSettings,
-    *,
-    token: str,
-    source_ip: str = "",
-    user_agent: str = "",
-) -> dict[str, Any]:
-    flow = _load_auth_flow(
-        settings,
-        token=token,
-        flow_type="login-mfa",
-        source_ip=source_ip,
-        user_agent=user_agent,
-        max_attempts=settings.admin_mfa_max_attempts,
-    )
-    if not bool(flow.get("ok")):
-        return flow
-    state = _mfa_state(settings, int(flow["user_id"]))
-    flow["state"] = state
-    return flow
-
-
-def _complete_login_challenge_with_code(
-    settings: TrainingHubSettings,
-    *,
-    token: str,
-    code: str,
-    source_ip: str = "",
-    user_agent: str = "",
-) -> dict[str, Any]:
-    flow = _validate_login_challenge(settings, token=token, source_ip=source_ip, user_agent=user_agent)
-    if not bool(flow.get("ok")):
-        return flow
-
-    flow_id = int(flow["id"])
-    user_id = int(flow["user_id"])
-    payload = dict(flow["payload"])
-    state = dict(flow["state"])
-    normalized_totp = _normalize_totp_code(code)
-    normalized_backup = _normalize_backup_code(code)
-
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.row_factory = sqlite3.Row
-        if bool(payload.get("allow_email_bridge")) and bool(state.get("admin_setup_required")):
-            expected_email_hash = str(payload.get("email_code_sha256", ""))
-            if not normalized_totp or not expected_email_hash or not hmac.compare_digest(
-                _mfa_hash(normalized_totp, settings.secret_key),
-                expected_email_hash,
-            ):
-                _increment_auth_flow_failures(settings, flow_id)
-                return {"ok": False, "error": "Invalid verification code.", "status_code": 401}
-            _consume_auth_flow_by_id(settings, flow_id)
-            return {"ok": True, "user_id": user_id, "method": "email-bridge", "admin_setup_required": True}
-
-        if normalized_totp:
-            totp_rows = connection.execute(
-                """
-                SELECT id, encrypted_secret
-                FROM user_totp_factors
-                WHERE user_id = ? AND verified_at IS NOT NULL
-                ORDER BY id ASC
-                """,
-                (user_id,),
-            ).fetchall()
-            for row in totp_rows:
-                secret = _decrypt_value(str(row["encrypted_secret"]), settings.secret_key)
-                if _verify_totp_secret(secret, normalized_totp, skew_steps=settings.totp_skew_steps):
-                    connection.execute(
-                        "UPDATE user_totp_factors SET last_used_at = ? WHERE id = ?",
-                        (_now_utc_iso(), int(row["id"])),
-                    )
-                    connection.commit()
-                    _consume_auth_flow_by_id(settings, flow_id)
-                    return {"ok": True, "user_id": user_id, "method": "totp", "admin_setup_required": False}
-
-        if normalized_backup:
-            backup_rows = connection.execute(
-                """
-                SELECT id, code_sha256
-                FROM user_backup_codes
-                WHERE user_id = ? AND consumed_at IS NULL
-                ORDER BY id ASC
-                """,
-                (user_id,),
-            ).fetchall()
-            submitted_hash = _mfa_hash(normalized_backup, settings.secret_key)
-            for row in backup_rows:
-                if hmac.compare_digest(str(row["code_sha256"]), submitted_hash):
-                    connection.execute(
-                        "UPDATE user_backup_codes SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
-                        (_now_utc_iso(), int(row["id"])),
-                    )
-                    connection.commit()
-                    _consume_auth_flow_by_id(settings, flow_id)
-                    return {"ok": True, "user_id": user_id, "method": "backup-code", "admin_setup_required": False}
-
-    _increment_auth_flow_failures(settings, flow_id)
-    return {"ok": False, "error": "Invalid verification code.", "status_code": 401}
-
-
-def _verify_user_step_up_code(settings: TrainingHubSettings, *, user_id: int, code: str) -> dict[str, Any]:
-    normalized_totp = _normalize_totp_code(code)
-    normalized_backup = _normalize_backup_code(code)
-
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.row_factory = sqlite3.Row
-        if normalized_totp:
-            totp_rows = connection.execute(
-                """
-                SELECT id, encrypted_secret
-                FROM user_totp_factors
-                WHERE user_id = ? AND verified_at IS NOT NULL
-                ORDER BY id ASC
-                """,
-                (int(user_id),),
-            ).fetchall()
-            for row in totp_rows:
-                secret = _decrypt_value(str(row["encrypted_secret"]), settings.secret_key)
-                if _verify_totp_secret(secret, normalized_totp, skew_steps=settings.totp_skew_steps):
-                    connection.execute(
-                        "UPDATE user_totp_factors SET last_used_at = ? WHERE id = ?",
-                        (_now_utc_iso(), int(row["id"])),
-                    )
-                    connection.commit()
-                    return {"ok": True, "method": "totp"}
-
-        if normalized_backup:
-            backup_rows = connection.execute(
-                """
-                SELECT id, code_sha256
-                FROM user_backup_codes
-                WHERE user_id = ? AND consumed_at IS NULL
-                ORDER BY id ASC
-                """,
-                (int(user_id),),
-            ).fetchall()
-            submitted_hash = _mfa_hash(normalized_backup, settings.secret_key)
-            for row in backup_rows:
-                if hmac.compare_digest(str(row["code_sha256"]), submitted_hash):
-                    connection.execute(
-                        "UPDATE user_backup_codes SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
-                        (_now_utc_iso(), int(row["id"])),
-                    )
-                    connection.commit()
-                    return {"ok": True, "method": "backup-code"}
-
-    return {"ok": False, "error": "Invalid verification code.", "status_code": 401}
-
-
-def _create_totp_enrollment(
-    settings: TrainingHubSettings,
-    *,
-    user_id: int,
-    label: str,
-    source_ip: str = "",
-    user_agent: str = "",
-) -> dict[str, Any]:
-    secret = _generate_totp_secret()
-    normalized_label = (label or "").strip()[:80] or "Authenticator App"
-    flow = _create_auth_flow(
-        settings,
-        user_id=int(user_id),
-        flow_type="totp-enrollment",
-        payload={
-            "label": normalized_label,
-            "encrypted_secret": _encrypt_value(secret, settings.secret_key),
-        },
-        ttl_minutes=TOTP_ENROLLMENT_TTL_MINUTES,
-        source_ip=source_ip,
-        user_agent=user_agent,
-    )
-    state = _mfa_state(settings, int(user_id))
-    flow["secret"] = secret
-    flow["label"] = normalized_label
-    flow["otpauth_uri"] = _totp_otpauth_uri(secret, str(state.get("email") or state.get("username") or f"user-{user_id}"))
-    flow["qr_code_svg_data_uri"] = _totp_qr_code_svg_data_uri(str(flow["otpauth_uri"]))
-    return flow
-
-
-def _verify_totp_enrollment(
-    settings: TrainingHubSettings,
-    *,
-    user_id: int,
-    enrollment_token: str,
-    code: str,
-    source_ip: str = "",
-    user_agent: str = "",
-) -> dict[str, Any]:
-    flow = _load_auth_flow(
-        settings,
-        token=enrollment_token,
-        flow_type="totp-enrollment",
-        source_ip=source_ip,
-        user_agent=user_agent,
-        max_attempts=settings.admin_mfa_max_attempts,
-    )
-    if not bool(flow.get("ok")):
-        return flow
-    if int(flow["user_id"]) != int(user_id):
-        return {"ok": False, "error": "TOTP enrollment is invalid or expired.", "status_code": 403}
-    secret = _decrypt_value(str(flow["payload"].get("encrypted_secret", "")), settings.secret_key)
-    if not _verify_totp_secret(secret, code, skew_steps=settings.totp_skew_steps):
-        _increment_auth_flow_failures(settings, int(flow["id"]))
-        return {"ok": False, "error": "Invalid authenticator code.", "status_code": 401}
-
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.execute(
-            """
-            INSERT INTO user_totp_factors (
-                created_at,
-                user_id,
-                label,
-                encrypted_secret,
-                verified_at,
-                last_used_at
-            ) VALUES (?, ?, ?, ?, ?, NULL)
-            """,
-            (
-                _now_utc_iso(),
-                int(user_id),
-                str(flow["payload"].get("label", "Authenticator App"))[:80],
-                str(flow["payload"].get("encrypted_secret", "")),
-                _now_utc_iso(),
-            ),
-        )
-        _set_user_mfa_enabled(connection, int(user_id), True)
-        connection.commit()
-    _consume_auth_flow_by_id(settings, int(flow["id"]))
-    return {"ok": True, "label": str(flow["payload"].get("label", "Authenticator App"))}
-
-
-def _pending_totp_enrollment(
-    settings: TrainingHubSettings,
-    *,
-    user_id: int,
-    enrollment_token: str,
-    source_ip: str = "",
-    user_agent: str = "",
-) -> dict[str, Any]:
-    flow = _load_auth_flow(
-        settings,
-        token=enrollment_token,
-        flow_type="totp-enrollment",
-        source_ip=source_ip,
-        user_agent=user_agent,
-        max_attempts=settings.admin_mfa_max_attempts,
-    )
-    if not bool(flow.get("ok")):
-        return flow
-    if int(flow["user_id"]) != int(user_id):
-        return {"ok": False, "error": "TOTP enrollment is invalid or expired.", "status_code": 403}
-    state = _mfa_state(settings, int(user_id))
-    secret = _decrypt_value(str(flow["payload"].get("encrypted_secret", "")), settings.secret_key)
-    return {
-        "ok": True,
-        "token": enrollment_token,
-        "label": str(flow["payload"].get("label", "Authenticator App")),
-        "secret": secret,
-        "otpauth_uri": _totp_otpauth_uri(secret, str(state.get("email") or state.get("username") or f"user-{user_id}")),
-        "qr_code_svg_data_uri": _totp_qr_code_svg_data_uri(
-            _totp_otpauth_uri(secret, str(state.get("email") or state.get("username") or f"user-{user_id}"))
-        ),
-        "expires_at": str(flow.get("expires_at", "")),
-    }
-
-
-def _generate_backup_code() -> str:
-    raw = "".join(secrets.choice(_BACKUP_CODE_ALPHABET) for _ in range(8))
-    return f"{raw[:4]}-{raw[4:]}"
-
-
-def _regenerate_backup_codes(settings: TrainingHubSettings, user_id: int) -> dict[str, Any]:
-    state = _mfa_state(settings, int(user_id))
-    if int(state.get("standard_factor_count", 0)) <= 0:
-        return {"ok": False, "error": "Set up TOTP or a passkey before generating backup codes.", "status_code": 409}
-
-    codes = [_generate_backup_code() for _ in range(BACKUP_CODE_COUNT)]
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.execute("DELETE FROM user_backup_codes WHERE user_id = ?", (int(user_id),))
-        now = _now_utc_iso()
-        for code in codes:
-            connection.execute(
-                """
-                INSERT INTO user_backup_codes (
-                    created_at,
-                    user_id,
-                    code_sha256,
-                    consumed_at
-                ) VALUES (?, ?, ?, NULL)
-                """,
-                (now, int(user_id), _mfa_hash(_normalize_backup_code(code), settings.secret_key)),
-            )
-        _set_user_mfa_enabled(connection, int(user_id), True)
-        connection.commit()
-    return {"ok": True, "codes": codes}
-
-
-def _remove_totp_factor(settings: TrainingHubSettings, user_id: int, factor_id: int) -> dict[str, Any]:
-    state = _mfa_state(settings, int(user_id))
-    if int(state.get("standard_factor_count", 0)) <= 1:
-        if bool(state.get("is_admin")) and settings.admin_mfa_required:
-            return {"ok": False, "error": "Admin accounts must keep at least one MFA method.", "status_code": 409}
-        return {"ok": False, "error": "Disable MFA before removing your last MFA method.", "status_code": 409}
-
-    with sqlite3.connect(settings.database_path) as connection:
-        cursor = connection.execute(
-            "DELETE FROM user_totp_factors WHERE id = ? AND user_id = ?",
-            (int(factor_id), int(user_id)),
-        )
-        connection.commit()
-    if int(cursor.rowcount or 0) != 1:
-        return {"ok": False, "error": "Authenticator app entry not found.", "status_code": 404}
-    return {"ok": True}
-
-
 def _remove_passkey(settings: TrainingHubSettings, user_id: int, passkey_id: int) -> dict[str, Any]:
     state = _mfa_state(settings, int(user_id))
     if int(state.get("standard_factor_count", 0)) <= 1:
@@ -932,32 +438,6 @@ def _remove_passkey(settings: TrainingHubSettings, user_id: int, passkey_id: int
     if int(cursor.rowcount or 0) != 1:
         return {"ok": False, "error": "Passkey not found.", "status_code": 404}
     return {"ok": True}
-
-
-def _disable_user_mfa(settings: TrainingHubSettings, user_id: int) -> dict[str, Any]:
-    state = _mfa_state(settings, int(user_id))
-    if bool(state.get("is_admin")) and settings.admin_mfa_required:
-        return {"ok": False, "error": "Admin accounts cannot disable MFA.", "status_code": 409}
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.execute("DELETE FROM user_totp_factors WHERE user_id = ?", (int(user_id),))
-        connection.execute("DELETE FROM user_passkeys WHERE user_id = ?", (int(user_id),))
-        connection.execute("DELETE FROM user_backup_codes WHERE user_id = ?", (int(user_id),))
-        _set_user_mfa_enabled(connection, int(user_id), False)
-        connection.commit()
-    return {"ok": True}
-
-
-def _resolve_user_by_identifier(database_path: Path | str, identifier: str) -> dict[str, Any] | None:
-    candidate = (identifier or "").strip().lower()
-    if not candidate:
-        return None
-    with sqlite3.connect(database_path) as connection:
-        connection.row_factory = sqlite3.Row
-        row = connection.execute(
-            "SELECT id, username, email, is_admin, mfa_enabled FROM users WHERE username = ? OR email = ?",
-            (candidate, candidate),
-        ).fetchone()
-    return dict(row) if row is not None else None
 
 
 def _generate_passkey_registration_options(

@@ -1,5 +1,6 @@
 {% extends "app.html" %}
 {% import "_ui.html" as ui %}
+{% set active_page = "/account/privacy" %}
 
 {% macro export_chip(status) -%}
     {% set look = {"pending": ("blue", "clock"), "processing": ("gold", "gear"), "sent": ("green", "check"), "failed": ("red", "warn")}.get(status, ("grey", "clock")) %}
@@ -88,7 +89,7 @@
             <h3>Uploads and cases</h3>
             <dl class="fate">
                 <dt>Deleted</dt>
-                <dd>All files you uploaded or a linked client sent, with their cases.</dd>
+                <dd>All files you uploaded or a linked client sent, with their cases. That includes cases the content filter held back.</dd>
                 <dt>Kept</dt>
                 <dd>Your account, sign-ins and linked clients, and cases that someone else sent in too.</dd>
             </dl>
@@ -118,6 +119,6 @@
             {{ confirm_field("delete_account_confirmation", "DELETE MY ACCOUNT", "account-delete") }}
         {% endcall %}
     </div>
-    <p class="list-end">Existing backups and training bundles hold a copy until they are cleaned up, the <a href="/privacy">privacy notice</a> lists how long they are kept. Cases that the content filter held back stay on the server.</p>
+    <p class="list-end">Existing backups and training bundles hold a copy until they are cleaned up, the <a href="/privacy">privacy notice</a> lists how long they are kept.</p>
 </section>
 {% endblock %}

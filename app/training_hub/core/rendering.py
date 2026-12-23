@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import Request
@@ -14,6 +15,7 @@ from .admin_ops import (
     _admin_users,
     _normalize_admin_case_sort,
     _parse_admin_case_filter,
+    _row_count,
 )
 from .account_ops import _user_linked_client_identities
 from .content_scrubbing import (
@@ -24,11 +26,11 @@ from .content_scrubbing import (
     _quarantine_storage_summary,
 )
 from .data_exports import _user_data_export_requests
-from .mfa import _mfa_state, _user_requires_admin_mfa_setup
+from .mfa import _user_requires_admin_mfa_setup
 from .external_auth import external_auth_provider_options, external_identities_for_user
-from .recovery import _monitoring_snapshot
+from .recovery_retention import _monitoring_snapshot, _operational_metrics
 from .session_auth import _user_active_sessions
-from .training_data import _user_uploads
+from .training_data import _user_upload_summary, _user_uploads
 
 
 def _legal_context(settings: TrainingHubSettings) -> dict[str, Any]:
@@ -75,48 +77,52 @@ def _dashboard_context(
     user: dict[str, Any],
     notice: str,
     error: str,
-    active_action: str = "",
-    action_values: dict[str, Any] | None = None,
-    action_error: str = "",
+    page: str,
 ) -> dict[str, Any]:
-    uploads = [dict(row) for row in _user_uploads(settings.database_path, int(user["id"]))]
-    total_cases = sum(int(row["case_count"]) for row in uploads if str(row.get("status", "")).lower() == "accepted")
-    current_session_id = getattr(request.state, "session_id", None)
-    sessions = _user_active_sessions(settings.database_path, int(user["id"]), current_session_id)
-    data_export_requests = _user_data_export_requests(settings.database_path, int(user["id"]))
-    linked_client_identities = _user_linked_client_identities(settings.database_path, int(user["id"]))
-    admin_navigation_locked = bool(
-        int(user.get("is_admin", 0)) == 1 and _user_requires_admin_mfa_setup(settings, int(user["id"]))
+    context = _signed_in_context(request, settings, user, notice, error)
+    context["max_mb"] = settings.max_upload_bytes // (1024 * 1024)
+    user_id = int(user["id"])
+    summary = _user_upload_summary(settings.database_path, user_id)
+    context["upload_count"] = summary["upload_count"]
+    context["total_cases"] = summary["accepted_case_count"]
+    if page == "uploads":
+        context["uploads"] = [dict(row) for row in _user_uploads(settings.database_path, user_id)]
+        return context
+
+    data_export_requests = _user_data_export_requests(settings.database_path, user_id)
+    context.update(
+        recent_uploads=summary["recent_uploads"],
+        active_session_count=len(_user_active_sessions(settings.database_path, user_id, None)),
+        linked_external_identities=external_identities_for_user(settings, user_id),
+        linked_client_identity_count=len(_user_linked_client_identities(settings.database_path, user_id)),
+        data_export_requests=data_export_requests,
+        pending_export_count=_pending_export_count(data_export_requests),
+        email_exports_enabled=settings.outbound_email_enabled,
     )
+    return context
+
+
+def _pending_export_count(data_export_requests: list[dict[str, Any]]) -> int:
+    return sum(str(row.get("status", "")).lower() in {"queued", "pending", "processing"} for row in data_export_requests)
+
+
+def _signed_in_context(
+    request: Request,
+    settings: TrainingHubSettings,
+    user: dict[str, Any],
+    notice: str,
+    error: str,
+) -> dict[str, Any]:
+    """What the page frame needs. Everything else is loaded by the page that shows it."""
     return {
         "request": request,
         "notice": notice,
         "error": error,
         "current_user": user,
         "csrf_token": getattr(request.state, "csrf_token", ""),
-        "uploads": uploads,
-        "recent_uploads": uploads[:5],
-        "sessions": sessions,
-        "data_export_requests": data_export_requests,
-        "linked_client_identities": linked_client_identities,
-        "linked_external_identities": external_identities_for_user(settings, int(user["id"])),
-        "total_cases": total_cases,
-        "max_mb": settings.max_upload_bytes // (1024 * 1024),
-        "email_exports_enabled": settings.outbound_email_enabled,
-        "data_export_cooldown_minutes": settings.data_export_cooldown_minutes,
-        "active_session_count": len(sessions),
-        "linked_client_identity_count": len(linked_client_identities),
-        "admin_navigation_locked": admin_navigation_locked,
-        "pending_export_count": len(
-            [
-                row
-                for row in data_export_requests
-                if str(row.get("status", "")).lower() in {"queued", "pending", "processing"}
-            ]
+        "admin_navigation_locked": bool(
+            int(user.get("is_admin", 0)) == 1 and _user_requires_admin_mfa_setup(settings, int(user["id"]))
         ),
-        "active_action": str(active_action or ""),
-        "action_values": dict(action_values or {}),
-        "action_error": str(action_error or ""),
     }
 
 
@@ -129,9 +135,6 @@ def _render_dashboard(
     error: str = "",
     status_code: int = 200,
     page: str = "overview",
-    active_action: str = "",
-    action_values: dict[str, Any] | None = None,
-    action_error: str = "",
     upload_result: dict[str, Any] | None = None,
 ):
     template_map = {
@@ -142,17 +145,7 @@ def _render_dashboard(
     if template_name is None:
         raise ValueError(f"Unsupported dashboard page: {page}")
 
-    context = _dashboard_context(
-        request,
-        settings,
-        user,
-        notice,
-        error,
-        active_action=active_action,
-        action_values=action_values,
-        action_error=action_error,
-    )
-    context["dashboard_page"] = page
+    context = _dashboard_context(request, settings, user, notice, error, page)
     context["upload_result"] = upload_result
     return templates.TemplateResponse(request, template_name, context, status_code=status_code)
 
@@ -163,33 +156,25 @@ def _account_context(
     user: dict[str, Any],
     notice: str,
     error: str,
-    backup_codes: list[str] | None = None,
-    pending_totp: dict[str, Any] | None = None,
-    active_action: str = "",
-    action_values: dict[str, Any] | None = None,
-    action_error: str = "",
+    page: str,
 ) -> dict[str, Any]:
-    mfa_state = _mfa_state(settings, int(user["id"]))
-    context = _dashboard_context(
-        request,
-        settings,
-        user,
-        notice,
-        error,
-        active_action=active_action,
-        action_values=action_values,
-        action_error=action_error,
-    )
-    context.update(
-        {
-            "mfa_state": mfa_state,
-            "generated_backup_codes": list(backup_codes or []),
-            "pending_totp_enrollment": dict(pending_totp or {}),
-            "external_auth_enabled": settings.external_auth_enabled,
-            "external_auth_providers": external_auth_provider_options(settings),
-            "admin_navigation_locked": bool(int(user.get("is_admin", 0)) == 1 and mfa_state.get("admin_setup_required")),
-        }
-    )
+    context = _signed_in_context(request, settings, user, notice, error)
+    user_id = int(user["id"])
+    context["linked_external_identities"] = external_identities_for_user(settings, user_id)
+    if page == "security":
+        context["external_auth_providers"] = external_auth_provider_options(settings)
+    elif page == "sessions":
+        context["sessions"] = _user_active_sessions(
+            settings.database_path, user_id, getattr(request.state, "session_id", None)
+        )
+    elif page == "clients":
+        context["linked_client_identities"] = _user_linked_client_identities(settings.database_path, user_id)
+    elif page == "privacy":
+        data_export_requests = _user_data_export_requests(settings.database_path, user_id)
+        context["data_export_requests"] = data_export_requests
+        context["pending_export_count"] = _pending_export_count(data_export_requests)
+        context["data_export_cooldown_minutes"] = settings.data_export_cooldown_minutes
+        context["email_exports_enabled"] = settings.outbound_email_enabled
     return context
 
 
@@ -202,8 +187,6 @@ def _render_account(
     error: str = "",
     status_code: int = 200,
     page: str = "security",
-    backup_codes: list[str] | None = None,
-    pending_totp: dict[str, Any] | None = None,
     active_action: str = "",
     action_values: dict[str, Any] | None = None,
     action_error: str = "",
@@ -218,19 +201,12 @@ def _render_account(
     if template_name is None:
         raise ValueError(f"Unsupported account page: {page}")
 
-    context = _account_context(
-        request,
-        settings,
-        user,
-        notice,
-        error,
-        backup_codes=backup_codes,
-        pending_totp=pending_totp,
+    context = _account_context(request, settings, user, notice, error, page)
+    context.update(
         active_action=active_action,
-        action_values=action_values,
+        action_values=dict(action_values or {}),
         action_error=action_error,
     )
-    context["account_page"] = page
     return templates.TemplateResponse(request, template_name, context, status_code=status_code)
 
 
@@ -240,56 +216,49 @@ def _admin_context(
     user: dict[str, Any],
     notice: str,
     error: str,
+    page: str,
 ) -> dict[str, Any]:
-    access_policies = _access_policies(settings.database_path)
+    context = _signed_in_context(request, settings, user, notice, error)
+    if page == "overview":
+        context["monitoring"] = _monitoring_snapshot(settings)
+        context["content_scrub_rules"] = _admin_content_scrub_rules(settings.database_path)
+        context["quarantine_summary"] = _quarantine_storage_summary(settings.quarantine_dir)
+    elif page == "users":
+        context["users"] = [dict(row) for row in _admin_users(settings.database_path)]
+        context["access_policies"] = _access_policies(settings.database_path)
+        context["outbound_email_enabled"] = settings.outbound_email_enabled
+    elif page == "cases":
+        context.update(_admin_cases_context(request, settings))
+    elif page == "runs":
+        context["runs"] = [dict(row) for row in _admin_runs(settings.database_path)]
+        context["run_count"] = _row_count(settings.database_path, "training_runs")
+    elif page == "system":
+        context["audit_logs"] = [dict(row) for row in _admin_audit_logs(settings.database_path)]
+        context["audit_log_count"] = _row_count(settings.database_path, "audit_logs")
+        context["server"] = _operational_metrics(settings, datetime.now(timezone.utc))
+    elif page == "scrub_rules":
+        context["content_scrub_rules"] = _admin_content_scrub_rules(settings.database_path)
+        context["content_scrub_match_modes"] = CONTENT_SCRUB_MATCH_MODES
+        context["content_scrub_rule_max_count"] = CONTENT_SCRUB_MAX_RULES
+        context["content_scrub_pattern_max_length"] = CONTENT_SCRUB_PATTERN_MAX_LENGTH
+        context["quarantine_summary"] = _quarantine_storage_summary(settings.quarantine_dir)
+    elif page in {"analytics_statistics", "analytics_metrics"}:
+        context["monitoring"] = _monitoring_snapshot(settings)
+    return context
+
+
+def _admin_cases_context(request: Request, settings: TrainingHubSettings) -> dict[str, Any]:
+    # Other routes show this page after an action. Their query parameters are not a filter.
     query = request.query_params if request.url.path == "/admin/cases" else {}
-    case_filter_query = " ".join(
+    filter_query = " ".join(
         [f"{key}:{query[key]}" for key in ("status", "label") if query.get(key)] + [query.get("filter", "")]
     )
-    case_sort_by, case_sort_dir = _normalize_admin_case_sort(query.get("sort_by", ""), query.get("sort_dir", ""))
-    users = [dict(row) for row in _admin_users(settings.database_path)]
-    cases = [
-        dict(row)
-        for row in _admin_cases(
-            settings.database_path,
-            filter_query=case_filter_query,
-            sort_by=case_sort_by,
-            sort_dir=case_sort_dir,
-        )
-    ]
-    runs = [dict(row) for row in _admin_runs(settings.database_path)]
-    audit_logs = [dict(row) for row in _admin_audit_logs(settings.database_path)]
-    content_scrub_rules = _admin_content_scrub_rules(settings.database_path)
-    quarantine_summary = _quarantine_storage_summary(settings.quarantine_dir)
-    admin_navigation_locked = bool(
-        int(user.get("is_admin", 0)) == 1 and _user_requires_admin_mfa_setup(settings, int(user["id"]))
-    )
+    sort_by, sort_dir = _normalize_admin_case_sort(query.get("sort_by", ""), query.get("sort_dir", ""))
     return {
-        "request": request,
-        "notice": notice,
-        "error": error,
-        "current_user": user,
-        "csrf_token": getattr(request.state, "csrf_token", ""),
-        "outbound_email_enabled": settings.outbound_email_enabled,
-        "access_policies": access_policies,
-        "case_filter": _parse_admin_case_filter(case_filter_query),
-        "case_sort_by": case_sort_by,
-        "case_sort_dir": case_sort_dir,
-        "monitoring": _monitoring_snapshot(settings),
-        "users": users,
-        "cases": cases,
-        "runs": runs,
-        "audit_logs": audit_logs,
-        "recent_users": users[:6],
-        "recent_cases": cases[:8],
-        "recent_runs": runs[:6],
-        "recent_audit_logs": audit_logs[:8],
-        "content_scrub_rules": content_scrub_rules,
-        "quarantine_summary": quarantine_summary,
-        "content_scrub_match_modes": CONTENT_SCRUB_MATCH_MODES,
-        "content_scrub_rule_max_count": CONTENT_SCRUB_MAX_RULES,
-        "content_scrub_pattern_max_length": CONTENT_SCRUB_PATTERN_MAX_LENGTH,
-        "admin_navigation_locked": admin_navigation_locked,
+        "cases": _admin_cases(settings.database_path, filter_query=filter_query, sort_by=sort_by, sort_dir=sort_dir),
+        "case_filter": _parse_admin_case_filter(filter_query),
+        "case_sort_by": sort_by,
+        "case_sort_dir": sort_dir,
     }
 
 
@@ -302,6 +271,7 @@ def _render_admin(
     error: str = "",
     status_code: int = 200,
     page: str = "overview",
+    extra_context: dict[str, Any] | None = None,
 ):
     template_map = {
         "overview": "admin.html",
@@ -317,6 +287,6 @@ def _render_admin(
     if template_name is None:
         raise ValueError(f"Unsupported admin page: {page}")
 
-    context = _admin_context(request, settings, user, notice, error)
-    context["admin_page"] = page
+    context = _admin_context(request, settings, user, notice, error, page)
+    context.update(extra_context or {})
     return templates.TemplateResponse(request, template_name, context, status_code=status_code)

@@ -1,25 +1,13 @@
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
-import os
 import re
-import secrets
-import shutil
-import tarfile
-import tempfile
-import threading
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import HTTPException, Request
-from fastapi.responses import RedirectResponse
-from fastapi.templating import Jinja2Templates
 
 from ..infra import db as sqlite3
-from ..config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TRAINING_FORMAT, TRAINING_SCHEMA_VERSION, TrainingHubSettings
+from ..config.settings import TRAINING_FORMAT, TRAINING_SCHEMA_VERSION
 
 from .common import _now_utc_iso
 
@@ -29,10 +17,12 @@ _ADMIN_CASE_DISPLAY_RE = re.compile(
 )
 _SCAMSCREENER_USER_AGENT_RE = re.compile(r"^ScamScreener/(?P<mod>[^+\s]+)\+(?P<mc>[^\s]+)$", re.IGNORECASE)
 _ADMIN_CASE_FILTER_TOKEN_RE = re.compile(r"(?i)\b(?P<key>status|label):(?P<value>[^\s]+)")
+# The labels an admin can give a case.
+CORRECTED_CASE_LABELS = frozenset({"safe", "risk"})
 _ADMIN_CASE_SORT_COLUMNS = {
     "id": "c.id",
     "case_id": "LOWER(c.case_id)",
-    "status": "LOWER(c.status)",
+    "status": "c.status",
     "label": "LOWER(COALESCE(c.label, ''))",
     "outcome": "LOWER(COALESCE(c.outcome, ''))",
     "updated": "c.updated_at",
@@ -40,6 +30,11 @@ _ADMIN_CASE_SORT_COLUMNS = {
 }
 _ADMIN_CASE_SORT_DEFAULT_BY = "updated"
 _ADMIN_CASE_SORT_DEFAULT_DIR = "desc"
+
+# How many entries the admin pages show.
+ADMIN_CASE_LIST_LIMIT = 200
+ADMIN_RUN_LIST_LIMIT = 50
+ADMIN_AUDIT_LOG_LIST_LIMIT = 200
 
 
 def _short_admin_case_id(case_id: str) -> str:
@@ -94,6 +89,8 @@ def _normalize_admin_case_sort(sort_by: str, sort_dir: str) -> tuple[str, str]:
 
 
 def _admin_users(database_path: Path) -> list[sqlite3.Row]:
+    # Collect the uploads of each owner first. Joining them with OR reads all uploads again for every user.
+    # UNION drops the second row of an upload that belongs to a user both directly and through a client.
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
         return connection.execute(
@@ -104,27 +101,26 @@ def _admin_users(database_path: Path) -> list[sqlite3.Row]:
                 u.email,
                 u.is_admin,
                 u.last_login_at,
-                COUNT(up.id) AS upload_count,
-                COALESCE(SUM(up.case_count), 0) AS case_count
+                COALESCE(owned.upload_count, 0) AS upload_count,
+                COALESCE(owned.case_count, 0) AS case_count
             FROM users u
-            LEFT JOIN uploads up ON (
-                up.user_id = u.id
-                OR EXISTS (
-                    SELECT 1
-                    FROM client_identities ci
-                    WHERE ci.id = up.client_identity_id AND ci.linked_user_id = u.id
-                )
-            )
-            GROUP BY u.id
-            ORDER BY u.created_at ASC
+            LEFT JOIN (
+                SELECT owner_id, COUNT(*) AS upload_count, SUM(case_count) AS case_count
+                FROM (
+                    SELECT user_id AS owner_id, id, case_count
+                    FROM uploads
+                    WHERE user_id IS NOT NULL
+                    UNION
+                    SELECT ci.linked_user_id, up.id, up.case_count
+                    FROM uploads up
+                    JOIN client_identities ci ON ci.id = up.client_identity_id
+                    WHERE ci.linked_user_id IS NOT NULL
+                ) owned_uploads
+                GROUP BY owner_id
+            ) owned ON owned.owner_id = u.id
+            ORDER BY u.created_at ASC, u.id ASC
             """
         ).fetchall()
-
-
-def _admin_user_count(database_path: Path) -> int:
-    with sqlite3.connect(database_path) as connection:
-        count = connection.execute("SELECT COUNT(*) FROM users WHERE is_admin = 1").fetchone()
-    return int(count[0]) if count is not None else 0
 
 
 def _admin_cases(
@@ -138,14 +134,15 @@ def _admin_cases(
     conditions = ["c.content_deleted_at IS NULL"]
     params: list[Any] = []
     if parsed_filter["status"]:
-        conditions.append("LOWER(c.status) = ?")
+        conditions.append("c.status = ?")
         params.append(parsed_filter["status"])
     if parsed_filter["label"]:
         conditions.append("LOWER(c.label) = ?")
         params.append(parsed_filter["label"])
     if parsed_filter["text"]:
-        conditions.append("LOWER(c.payload_json) LIKE ?")
-        params.append(f"%{parsed_filter['text'].lower()}%")
+        patterns = _case_text_search_patterns(parsed_filter["text"])
+        conditions.append("(" + " OR ".join("LOWER(c.payload_json) LIKE ? ESCAPE '!'" for _ in patterns) + ")")
+        params.extend(patterns)
 
     where_clause = " AND ".join(conditions)
     order_clause = f"{_ADMIN_CASE_SORT_COLUMNS[normalized_sort_by]} {normalized_sort_dir.upper()}, c.id {normalized_sort_dir.upper()}"
@@ -165,7 +162,7 @@ def _admin_cases(
             LEFT JOIN uploads up ON up.id = c.source_upload_id
             WHERE {where_clause}
             ORDER BY {order_clause}
-            LIMIT 200
+            LIMIT {ADMIN_CASE_LIST_LIMIT}
             """,
             tuple(params),
         ).fetchall()
@@ -176,6 +173,19 @@ def _admin_cases(
         item["mod_version"] = _admin_case_mod_version(str(row["source_user_agent"] or ""))
         cases.append(item)
     return cases
+
+
+def _case_text_search_patterns(text: str) -> list[str]:
+    """Cases are stored as ASCII-only JSON, so the search text has to be escaped in the same way."""
+    patterns: list[str] = []
+    for variant in (text.lower(), text, text.upper()):
+        escaped = json.dumps(variant, ensure_ascii=True)[1:-1].lower()
+        for special in ("!", "%", "_"):
+            escaped = escaped.replace(special, f"!{special}")
+        pattern = f"%{escaped}%"
+        if pattern not in patterns:
+            patterns.append(pattern)
+    return patterns
 
 
 def _admin_case_detail(database_path: Path, case_db_id: int) -> dict[str, Any] | None:
@@ -369,7 +379,7 @@ def _normalize_int_list(value: Any) -> list[int]:
     for item in value:
         try:
             out.append(int(item))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     return out
 
@@ -388,7 +398,7 @@ def _normalize_str_list(value: Any) -> list[str]:
 def _coerce_int(value: Any) -> int | None:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -412,7 +422,13 @@ def _message_classifications(
     return classifications
 
 
-def _admin_runs(database_path: Path) -> list[sqlite3.Row]:
+def _row_count(database_path: Path, table: str) -> int:
+    """Number of all entries, for the lists that only show the newest."""
+    with sqlite3.connect(database_path) as connection:
+        return int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+
+def _admin_runs(database_path: Path, limit: int = ADMIN_RUN_LIST_LIMIT) -> list[sqlite3.Row]:
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
         return connection.execute(
@@ -428,24 +444,42 @@ def _admin_runs(database_path: Path) -> list[sqlite3.Row]:
             FROM training_runs tr
             LEFT JOIN users u ON u.id = tr.started_by_user_id
             ORDER BY tr.created_at DESC
-            LIMIT 50
-            """
+            LIMIT ?
+            """,
+            (int(limit),),
         ).fetchall()
 
 
 def _delete_training_case(database_path: Path, case_db_id: int) -> dict[str, Any] | None:
-    with sqlite3.connect(database_path) as connection:
-        connection.row_factory = sqlite3.Row
+    def _delete(connection) -> dict[str, Any] | None:
         row = connection.execute(
-            "SELECT id, case_id FROM training_cases WHERE id = ?",
+            "SELECT id, case_id FROM training_cases WHERE id = ? FOR UPDATE",
             (case_db_id,),
         ).fetchone()
         if row is None:
             return None
 
         connection.execute("DELETE FROM training_cases WHERE id = ?", (case_db_id,))
-        connection.commit()
+        case_id = str(row["case_id"])
+        upload_ids = [
+            int(upload["upload_id"])
+            for upload in connection.execute(
+                "SELECT upload_id FROM upload_cases WHERE case_id = ? ORDER BY upload_id", (case_id,)
+            ).fetchall()
+        ]
+        connection.execute("DELETE FROM upload_cases WHERE case_id = ?", (case_id,))
+        for upload_id in upload_ids:
+            # The stored file still has the case. A count of 0 keeps the backfill from indexing it again.
+            connection.execute(
+                """
+                UPDATE uploads SET case_count = 0
+                WHERE id = ? AND NOT EXISTS (SELECT 1 FROM upload_cases uc WHERE uc.upload_id = uploads.id)
+                """,
+                (upload_id,),
+            )
         return {"id": int(row["id"]), "case_id": str(row["case_id"])}
+
+    return sqlite3.run_in_transaction(database_path, _delete)
 
 
 def _update_training_case_status(
@@ -458,10 +492,9 @@ def _update_training_case_status(
     if normalized_status not in {"approved", "rejected"}:
         raise ValueError(f"Unsupported case status: {status}")
 
-    with sqlite3.connect(database_path) as connection:
-        connection.row_factory = sqlite3.Row
+    def _update(connection) -> dict[str, Any] | None:
         row = connection.execute(
-            "SELECT id, case_id, status FROM training_cases WHERE id = ?",
+            "SELECT id, case_id, status FROM training_cases WHERE id = ? AND content_deleted_at IS NULL FOR UPDATE",
             (case_db_id,),
         ).fetchone()
         if row is None:
@@ -492,7 +525,6 @@ def _update_training_case_status(
             "UPDATE training_cases SET status = ?, updated_at = ? WHERE id = ?",
             (normalized_status, _now_utc_iso(), case_db_id),
         )
-        connection.commit()
         return {
             "id": int(row["id"]),
             "case_id": case_id,
@@ -500,6 +532,8 @@ def _update_training_case_status(
             "changed": True,
             "notice": f"{normalized_status.capitalize()} case {case_id}.",
         }
+
+    return sqlite3.run_in_transaction(database_path, _update)
 
 
 def _update_training_case_label(
@@ -509,13 +543,12 @@ def _update_training_case_label(
     label: str,
 ) -> dict[str, Any] | None:
     normalized_label = str(label or "").strip().lower()
-    if normalized_label not in {"safe", "risk"}:
+    if normalized_label not in CORRECTED_CASE_LABELS:
         raise ValueError(f"Unsupported case label: {label}")
 
-    with sqlite3.connect(database_path) as connection:
-        connection.row_factory = sqlite3.Row
+    def _update(connection) -> dict[str, Any] | None:
         row = connection.execute(
-            "SELECT id, case_id, label FROM training_cases WHERE id = ?",
+            "SELECT id, case_id, label FROM training_cases WHERE id = ? AND content_deleted_at IS NULL FOR UPDATE",
             (case_db_id,),
         ).fetchone()
         if row is None:
@@ -536,7 +569,6 @@ def _update_training_case_label(
             "UPDATE training_cases SET label = ?, updated_at = ? WHERE id = ?",
             (normalized_label, _now_utc_iso(), case_db_id),
         )
-        connection.commit()
         return {
             "id": int(row["id"]),
             "case_id": case_id,
@@ -545,47 +577,79 @@ def _update_training_case_label(
             "notice": f"Marked case {case_id} as {normalized_label}.",
         }
 
+    return sqlite3.run_in_transaction(database_path, _update)
+
 
 def _delete_rejected_training_case_content(database_path: Path) -> dict[str, Any]:
-    deleted_at = _now_utc_iso()
-    with sqlite3.connect(database_path) as connection:
-        connection.row_factory = sqlite3.Row
+    def _delete(connection) -> list[str]:
         rows = connection.execute(
             """
             SELECT id, case_id
             FROM training_cases
             WHERE status = 'rejected' AND content_deleted_at IS NULL
             ORDER BY updated_at ASC, id ASC
+            FOR UPDATE
             """
         ).fetchall()
-        if not rows:
-            return {"deleted_cases": 0, "case_ids": []}
+        _clear_case_content(connection, rows)
+        return [str(row["case_id"]) for row in rows]
 
-        case_ids = [str(row["case_id"]) for row in rows if str(row["case_id"] or "").strip()]
-        case_db_ids = [int(row["id"]) for row in rows]
-        for case_db_id in case_db_ids:
-            connection.execute(
-                """
-                UPDATE training_cases
-                SET
-                    updated_at = ?,
-                    created_by_user_id = NULL,
-                    created_by_client_identity_id = NULL,
-                    source_upload_id = NULL,
-                    label = '',
-                    outcome = '',
-                    tag_ids_json = '[]',
-                    payload_json = '{}',
-                    content_deleted_at = ?
-                WHERE id = ?
-                """,
-                (deleted_at, deleted_at, case_db_id),
-            )
-        if case_ids:
-            placeholders = ",".join("?" for _ in case_ids)
-            connection.execute(f"DELETE FROM upload_cases WHERE case_id IN ({placeholders})", tuple(case_ids))
-        connection.commit()
-        return {"deleted_cases": len(case_db_ids), "case_ids": case_ids}
+    case_ids = sqlite3.run_in_transaction(database_path, _delete)
+    return {"deleted_cases": len(case_ids), "case_ids": case_ids}
+
+
+def _clear_restored_case_content(database_path: Path) -> int:
+    """Delete content again that a release before this one brought back when it deleted another upload."""
+
+    def _delete(connection) -> int:
+        rows = connection.execute(
+            """
+            SELECT tc.id, tc.case_id
+            FROM training_cases tc
+            WHERE tc.content_deleted_at IS NOT NULL
+              AND (
+                  tc.status <> 'rejected'
+                  OR tc.payload_json <> '{}'
+                  OR EXISTS (SELECT 1 FROM upload_cases uc WHERE uc.case_id = tc.case_id)
+              )
+            ORDER BY tc.id ASC
+            FOR UPDATE
+            """
+        ).fetchall()
+        _clear_case_content(connection, rows)
+        return len(rows)
+
+    return sqlite3.run_in_transaction(database_path, _delete)
+
+
+def _clear_case_content(connection, rows: list[Any]) -> None:
+    """Leave only the ID and the date of cases, which blocks the return of their content."""
+    deleted_at = _now_utc_iso()
+    for start in range(0, len(rows), 200):
+        batch = rows[start : start + 200]
+        placeholders = ", ".join("?" for _ in batch)
+        connection.execute(
+            f"""
+            UPDATE training_cases
+            SET
+                status = 'rejected',
+                updated_at = ?,
+                created_by_user_id = NULL,
+                created_by_client_identity_id = NULL,
+                source_upload_id = NULL,
+                label = '',
+                outcome = '',
+                tag_ids_json = '[]',
+                payload_json = '{{}}',
+                content_deleted_at = ?
+            WHERE id IN ({placeholders})
+            """,
+            (deleted_at, deleted_at, *(int(row["id"]) for row in batch)),
+        )
+        connection.execute(
+            f"DELETE FROM upload_cases WHERE case_id IN ({placeholders})",
+            tuple(str(row["case_id"]) for row in batch),
+        )
 
 
 def _create_audit_log(
@@ -599,26 +663,50 @@ def _create_audit_log(
     user_agent: str = "",
 ) -> None:
     with sqlite3.connect(database_path) as connection:
-        connection.execute(
-            """
-            INSERT INTO audit_logs (created_at, actor_user_id, action, target_type, target_id, details, source_ip, user_agent)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                _now_utc_iso(),
-                int(actor_user_id) if actor_user_id is not None else None,
-                (action or "").strip() or "unknown.action",
-                (target_type or "").strip(),
-                target_id,
-                (details or "").strip(),
-                (source_ip or "").strip()[:80],
-                (user_agent or "").strip()[:300],
-            ),
+        _insert_audit_log(
+            connection,
+            actor_user_id=actor_user_id,
+            action=action,
+            target_type=target_type,
+            target_id=target_id,
+            details=details,
+            source_ip=source_ip,
+            user_agent=user_agent,
         )
         connection.commit()
 
 
-def _admin_audit_logs(database_path: Path, limit: int = 200) -> list[sqlite3.Row]:
+def _insert_audit_log(
+    connection,
+    *,
+    actor_user_id: int | None,
+    action: str,
+    target_type: str = "",
+    target_id: int | None = None,
+    details: str = "",
+    source_ip: str = "",
+    user_agent: str = "",
+) -> None:
+    """Write an audit entry inside the caller's transaction."""
+    connection.execute(
+        """
+        INSERT INTO audit_logs (created_at, actor_user_id, action, target_type, target_id, details, source_ip, user_agent)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            _now_utc_iso(),
+            int(actor_user_id) if actor_user_id is not None else None,
+            (action or "").strip() or "unknown.action",
+            (target_type or "").strip(),
+            target_id,
+            (details or "").strip(),
+            (source_ip or "").strip()[:80],
+            (user_agent or "").strip()[:300],
+        ),
+    )
+
+
+def _admin_audit_logs(database_path: Path, limit: int = ADMIN_AUDIT_LOG_LIST_LIMIT) -> list[sqlite3.Row]:
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
         return connection.execute(
@@ -640,4 +728,3 @@ def _admin_audit_logs(database_path: Path, limit: int = 200) -> list[sqlite3.Row
             """,
             (int(limit),),
         ).fetchall()
-

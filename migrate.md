@@ -249,7 +249,7 @@ TRAINING_HUB_ADMIN_USERNAMES=your-admin-username
 TRAINING_HUB_ADMIN_EMAILS=admin@example.com
 ```
 
-If your production policy still keeps email-based admin MFA or password-reset operations enabled, also keep SMTP configured.
+Keep SMTP configured if users should get their account exports by email.
 
 ## 7) Verify The New Auth Config Before Downtime
 

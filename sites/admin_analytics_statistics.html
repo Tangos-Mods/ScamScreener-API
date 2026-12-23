@@ -1,5 +1,6 @@
 {% extends "app.html" %}
 {% import "_ui.html" as ui %}
+{% set active_page = "/admin/analytics/statistics" %}
 
 {% macro percent(number) -%}
     {% set share = number * 100 / total %}{{ "under 1" if 0 < share < 1 else "over 99" if 99 < share < 100 else share|round|int }}%

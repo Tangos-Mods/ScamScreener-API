@@ -745,17 +745,6 @@ def test_deleting_an_account_offers_an_email_only_if_it_can_be_sent(
     assert ("Email is not set up on this server" in form) is not bool(smtp_host)
 
 
-def test_user_list_says_when_it_is_not_complete(
-    settings: TrainingHubSettings, admin: TestClient, member: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    assert "accounts are listed" not in admin.get("/admin/users").text
-
-    all_users = rendering._admin_users
-    monkeypatch.setattr(rendering, "_admin_users", lambda database_path: all_users(database_path)[:1])
-
-    assert "Only 1 of 2 accounts are listed." in admin.get("/admin/users").text
-
-
 def test_user_list_shows_names_and_addresses_as_text(settings: TrainingHubSettings, admin: TestClient) -> None:
     _signed_in(settings, username="<b>mia</b>", is_admin=False)
 

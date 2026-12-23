@@ -3,25 +3,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..infra import db as sqlite3
-from .storage_migrations import (
-    _migrate_client_identity_tables,
-    _migrate_admin_mfa_challenge_columns,
-    _migrate_audit_log_columns,
-    _migrate_content_scrub_rule_tables,
-    _migrate_external_auth_tables,
-    _migrate_mfa_tables,
-    _migrate_password_reset_token_columns,
-    _migrate_training_case_identity_columns,
-    _migrate_training_case_tombstone_columns,
-    _migrate_training_cases_payload_json,
-    _migrate_uploads_security_columns,
-    _migrate_users_security_columns,
-)
+from .storage_migrations import _upgrade_sqlite_tables
 
 
 def _init_database_sqlite(database_path: Path | str) -> None:
     with sqlite3.connect(database_path) as connection:
         connection.execute("PRAGMA journal_mode = WAL")
+        # All or nothing, and one process at a time.
+        connection.execute("BEGIN IMMEDIATE")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -172,6 +161,20 @@ def _init_database_sqlite(database_path: Path | str) -> None:
                 tag_ids_json TEXT NOT NULL DEFAULT '[]',
                 payload_json TEXT NOT NULL DEFAULT '{}',
                 FOREIGN KEY (upload_id) REFERENCES uploads(id)
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS upload_quarantine_files (
+                upload_id INTEGER NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                case_count INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                source_ip TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (upload_id, payload_sha256),
+                FOREIGN KEY (upload_id) REFERENCES uploads(id) ON DELETE CASCADE
             )
             """
         )
@@ -342,18 +345,7 @@ def _init_database_sqlite(database_path: Path | str) -> None:
             )
             """
         )
-        _migrate_client_identity_tables(connection)
-        _migrate_external_auth_tables(connection)
-        _migrate_content_scrub_rule_tables(connection)
-        _migrate_users_security_columns(connection)
-        _migrate_uploads_security_columns(connection)
-        _migrate_audit_log_columns(connection)
-        _migrate_password_reset_token_columns(connection)
-        _migrate_admin_mfa_challenge_columns(connection)
-        _migrate_mfa_tables(connection)
-        _migrate_training_cases_payload_json(connection)
-        _migrate_training_case_tombstone_columns(connection)
-        _migrate_training_case_identity_columns(connection)
+        _upgrade_sqlite_tables(connection)
         connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_uploads_user_sha ON uploads(user_id, payload_sha256)")
         connection.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_uploads_client_identity_sha ON uploads(client_identity_id, payload_sha256)"
@@ -362,11 +354,23 @@ def _init_database_sqlite(database_path: Path | str) -> None:
         connection.execute("CREATE INDEX IF NOT EXISTS idx_client_identities_linked_user ON client_identities(linked_user_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_training_runs_created_at ON training_runs(created_at)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_training_cases_status ON training_cases(status)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_training_cases_created_at ON training_cases(created_at)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_training_cases_updated_at ON training_cases(updated_at)")
+        # MariaDB has an index on every foreign key already.
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_training_cases_source_upload ON training_cases(source_upload_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_training_cases_created_by_user ON training_cases(created_by_user_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_uploads_duplicate_of ON uploads(duplicate_of_upload_id)")
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_training_cases_created_by_client_identity ON training_cases(created_by_client_identity_id)"
         )
         connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_cases_upload_case ON upload_cases(upload_id, case_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_upload_cases_case_id ON upload_cases(case_id)")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_upload_quarantine_files_sha ON upload_quarantine_files(payload_sha256)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_upload_quarantine_files_created_at ON upload_quarantine_files(created_at)"
+        )
         connection.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_auth_flow_tokens_user ON auth_flow_tokens(user_id)")
@@ -384,6 +388,7 @@ def _init_database_sqlite(database_path: Path | str) -> None:
         connection.execute("CREATE INDEX IF NOT EXISTS idx_uploads_source_ip ON uploads(source_ip)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON audit_logs(actor_user_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_target ON audit_logs(target_type, target_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_password_reset_user ON password_reset_tokens(user_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_password_reset_expires ON password_reset_tokens(expires_at)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_admin_mfa_user ON admin_mfa_challenges(user_id)")
@@ -401,5 +406,6 @@ def _init_database_sqlite(database_path: Path | str) -> None:
             "CREATE INDEX IF NOT EXISTS idx_content_scrub_rules_created_by_user ON content_scrub_rules(created_by_user_id)"
         )
         connection.execute("CREATE INDEX IF NOT EXISTS idx_rate_limit_updated_at ON rate_limit_hits(updated_at)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_rate_limit_bucket_start ON rate_limit_hits(bucket_start)")
         connection.commit()
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from urllib.parse import quote_plus
 
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import FastAPI, Form, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 
@@ -14,18 +14,10 @@ from ..core.hub_core import (
     _render_admin,
     _validate_csrf_token,
 )
-from .admin_utils import request_meta as _request_meta
+from .public_utils import RowId, request_meta as _request_meta, require_admin as _require_admin
 
 
 def register_admin_scrub_rule_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
-    def _require_admin(request: Request):
-        user = request.state.user
-        if user is None:
-            return None, RedirectResponse(url="/login", status_code=303)
-        if int(user["is_admin"]) != 1:
-            raise HTTPException(status_code=403, detail="Admin access required.")
-        return user, None
-
     @app.get("/admin/scrub-rules", response_class=HTMLResponse)
     async def admin_scrub_rules_page(request: Request, notice: str = "", error: str = ""):
         user, redirect = _require_admin(request)
@@ -95,7 +87,7 @@ def register_admin_scrub_rule_routes(app: FastAPI, settings: TrainingHubSettings
         return RedirectResponse(url=f"/admin/scrub-rules?notice={quote_plus(details)}", status_code=303)
 
     @app.post("/admin/scrub-rules/{rule_id}/delete", response_class=HTMLResponse)
-    async def admin_delete_scrub_rule(request: Request, rule_id: int, csrf_token: str = Form(...)):
+    async def admin_delete_scrub_rule(request: Request, rule_id: RowId, csrf_token: str = Form(...)):
         user, redirect = _require_admin(request)
         if redirect is not None:
             return redirect

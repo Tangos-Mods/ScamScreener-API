@@ -1,5 +1,6 @@
 {% extends "app.html" %}
 {% import "_ui.html" as ui %}
+{% set active_page = "/admin/analytics/metrics" %}
 
 {% macro figure(id, value, name, meaning="", unit="") %}
     <div><dt>{{ name }}{% if meaning %}<span class="sub">{{ meaning }}</span>{% endif %}</dt><dd id="{{ id }}"{% if unit %} data-unit="{{ unit }}"{% endif %}>{{ value }}{{ unit }}</dd></div>

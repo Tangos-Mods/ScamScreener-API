@@ -1,5 +1,6 @@
 {% extends "app.html" %}
 {% from "_upload_box.html" import upload_box, upload_result_box %}
+{% set active_page = "/dashboard/uploads" %}
 
 {% block title %}Training Hub Uploads{% endblock %}
 {% block page_title %}Uploads{% endblock %}
@@ -11,7 +12,7 @@
 <section class="card" aria-labelledby="mine-title">
     <div class="card-head">
         <h2 id="mine-title">My uploads</h2>
-        {% if uploads %}<span class="muted">{{ uploads|length|int_grouped }} {{ "file" if uploads|length == 1 else "files" }}, {{ total_cases|int_grouped }} {{ "case" if total_cases == 1 else "cases" }}</span>{% endif %}
+        {% if uploads %}<span class="muted">{{ upload_count|int_grouped }} {{ "file" if upload_count == 1 else "files" }}, {{ total_cases|int_grouped }} {{ "case" if total_cases == 1 else "cases" }}</span>{% endif %}
     </div>
     {% if uploads %}
         <table class="list">

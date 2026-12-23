@@ -28,6 +28,7 @@ Der Mod authentifiziert sich nur ueber seine lokale `clientId`.
 ## Antwortformat
 - Erfolgs-/Business-Status:
   - `accepted`
+  - `quarantined`
   - `duplicate`
   - `quota-exceeded`
 - Fehlerklassen:

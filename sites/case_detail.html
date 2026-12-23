@@ -1,6 +1,6 @@
 {% extends "app.html" %}
 {% import "_ui.html" as ui %}
-{% set admin_page = "cases" %}
+{% set active_page = "/admin/cases" %}
 
 {% macro fact(name, value, long=false) %}
     <div{% if long %} class="long"{% endif %}><dt>{{ name }}</dt><dd>{{ value or "-" }}</dd></div>

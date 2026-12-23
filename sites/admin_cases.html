@@ -1,5 +1,6 @@
 {% extends "app.html" %}
 {% import "_ui.html" as ui %}
+{% set active_page = "/admin/cases" %}
 
 {% macro list_href(status=case_filter.status, label=case_filter.label, sort_by=case_sort_by, sort_dir=case_sort_dir) -%}
     /admin/cases?{{ {"status": status, "label": label, "filter": case_filter.text, "sort_by": sort_by, "sort_dir": sort_dir}|urlencode }}

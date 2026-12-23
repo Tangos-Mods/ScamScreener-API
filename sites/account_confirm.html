@@ -1,4 +1,5 @@
 {% extends "app.html" %}
+{% set active_page = "/account/" ~ account_page %}
 
 {% block title %}Training Hub Confirm{% endblock %}
 
@@ -20,7 +21,7 @@
             <p>None of your linked sign-ins can confirm this at the moment.</p>
         {% endfor %}
         {% if confirm_flow_expires_at %}<p class="muted">You have until {{ confirm_flow_expires_at|day_time }} UTC. After that you start again.</p>{% endif %}
-        <div class="form-actions"><a class="btn btn-soft" href="/account/{{ account_page }}">{{ ui.icon("back") }}Go back, change nothing</a></div>
+        <div class="form-actions"><a class="btn btn-soft" href="{{ active_page }}">{{ ui.icon("back") }}Go back, change nothing</a></div>
     </section>
     <img class="float roomy-only" src="/css/img/island-training.svg" width="640" height="520" alt="">
 </div>

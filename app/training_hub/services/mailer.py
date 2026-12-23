@@ -13,6 +13,10 @@ from ..config.settings import TrainingHubSettings
 from ..core.common import _format_utc_timestamp
 
 
+class EmailDeliveryError(RuntimeError):
+    """An email could not be sent. The text is safe to log, it never contains the address of the recipient."""
+
+
 @lru_cache(maxsize=1)
 def _email_template_environment() -> Environment:
     base_dir = Path(__file__).resolve().parents[3]
@@ -63,6 +67,17 @@ def _build_email_message(
 
 
 def _send_message(settings: TrainingHubSettings, message: EmailMessage) -> None:
+    try:
+        _deliver_message(settings, message)
+    except (smtplib.SMTPException, OSError) as exception:
+        # The original error of a refused recipient contains the address.
+        codes = [code for code, _ in getattr(exception, "recipients", {}).values()]
+        code = getattr(exception, "smtp_code", codes[0] if codes else None)
+        reason = type(exception).__name__ if code is None else f"{type(exception).__name__}, SMTP code {code}"
+        raise EmailDeliveryError(f"Email delivery failed ({reason}).") from None
+
+
+def _deliver_message(settings: TrainingHubSettings, message: EmailMessage) -> None:
     timeout_seconds = 15
     if settings.smtp_use_tls:
         context = ssl.create_default_context()

@@ -42,7 +42,7 @@ Before deployment, make sure:
 - inbound `80/tcp` and `443/tcp` are open for it
 - you can SSH to the server
 - you have credentials for at least one supported external sign-in provider
-- you have SMTP credentials if you keep admin MFA mail, password-reset mail, or other outbound account operations enabled
+- you have SMTP credentials if users should get their account exports by email
 - you have reviewed the legal/privacy values rendered on `/impressum` and `/datenschutz`
 
 ## 1) Provision The Server
@@ -205,8 +205,6 @@ TRAINING_HUB_ENV=production
 TRAINING_HUB_PUBLIC_BASE_URL=https://scamscreener.example.com
 TRAINING_HUB_ENFORCE_HTTPS=true
 TRAINING_HUB_ALLOWED_HOSTS=scamscreener.example.com
-TRAINING_HUB_ADMIN_MFA_REQUIRED=false
-TRAINING_HUB_PASSWORD_RESET_SEND_EMAIL=false
 TRAINING_HUB_SESSION_BIND_USER_AGENT=true
 TRAINING_HUB_RETENTION_AUTO_ENABLED=true
 
@@ -281,7 +279,7 @@ Important notes:
 - at least one external provider must be configured, otherwise the public login flow has no usable sign-in method
 - set `TRAINING_HUB_ADMIN_USERNAMES` and/or `TRAINING_HUB_ADMIN_EMAILS` before the first OAuth/OIDC deploy; preflight blocks if both are empty
 - keep the provider allowlists explicit; do not rely on open provider access in production
-- leave SMTP blank unless you intentionally enable password reset or admin MFA mail delivery
+- leave SMTP blank unless users should get their account exports by email
 - keep `TRAINING_HUB_TRUSTED_PROXIES=127.0.0.1` unless you know you need more; proxies in front of the stack belong into `CADDY_EXTRA_TRUSTED_PROXIES` instead
 - if a key appears twice in the file, the last one counts, as in Docker Compose
 - `/docs`, `/redoc`, and `/openapi.json` should stay disabled publicly unless you intentionally expose them
@@ -394,7 +392,7 @@ After startup:
 2. sign in through the configured external provider
 3. verify the user reaches `/dashboard`
 4. verify admin access works for the intended account
-5. verify MFA or the configured step-up flow works as expected
+5. open Account > Privacy, request a data export or start another protected action, and verify that the hub asks for the external sign-in again
 
 If you rely on external sign-in, keep `TRAINING_HUB_ADMIN_USERNAMES` or `TRAINING_HUB_ADMIN_EMAILS` aligned with the real bootstrap admin identity.
 
@@ -577,7 +575,7 @@ Check:
 Typical causes:
 
 - invalid production env values
-- missing SMTP values while admin MFA or password-reset mail is enabled
+- incomplete SMTP values
 - mismatched domain settings
 - missing external-auth provider credentials when that flow is enabled
 - the API container failing its healthcheck because the event loop is busy; with

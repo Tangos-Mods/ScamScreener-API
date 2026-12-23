@@ -1,64 +1,51 @@
 from __future__ import annotations
 
+import html
 import logging
-import os
-from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Annotated, Any
+from urllib.parse import quote
 
-from fastapi import HTTPException, Request, UploadFile
+from fastapi import HTTPException, Path as PathParameter, Request, UploadFile
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ..config.settings import TrainingHubSettings
-from ..core.common import _is_request_from_trusted_proxy, _request_client_ip
+from ..core.common import _request_client_ip
 
-ADMIN_MFA_COOKIE_NAME = "training_hub_admin_mfa"
 logger = logging.getLogger(__name__)
 
+# A larger number does not fit into the database and would end in a server error.
+RowId = Annotated[int, PathParameter(ge=1, le=2**63 - 1)]
 
-def is_path_within(base_dir: Path, candidate: Path) -> bool:
-    base_resolved = base_dir.resolve(strict=False)
-    candidate_resolved = candidate.resolve(strict=False)
-    try:
-        return candidate_resolved.is_relative_to(base_resolved)
-    except AttributeError:
-        base_text = str(base_resolved)
-        candidate_text = str(candidate_resolved)
-        return candidate_text == base_text or candidate_text.startswith(base_text + os.sep)
+
+def same_site_redirect(url: str) -> HTMLResponse:
+    """Go on to ``url`` from a page of this site instead of with a redirect.
+
+    Browsers judge a whole chain of redirects by where it began. After a visit to a login provider they
+    leave out the SameSite=Strict session cookie, and after a submitted form ``form-action 'self'`` blocks
+    the way to the provider. A page in between starts a new navigation from this site.
+    """
+    target = html.escape(quote(url, safe=":/%#?=@[]!$&'()*+,;"), quote=True)
+    return HTMLResponse(
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        f'<meta http-equiv="refresh" content="0;url={target}"><title>Redirecting</title></head>'
+        f'<body><a href="{target}">Continue</a></body></html>'
+    )
+
+
+def require_admin(request: Request) -> tuple[Any, RedirectResponse | None]:
+    """Return the signed-in admin, or where to send a visitor who is not signed in. Other users are refused."""
+    user = request.state.user
+    if user is None:
+        return None, RedirectResponse(url="/login", status_code=303)
+    if int(user["is_admin"]) != 1:
+        raise HTTPException(status_code=403, detail="Admin access required.")
+    return user, None
 
 
 def request_meta(request: Request, settings: TrainingHubSettings) -> tuple[str, str]:
     source_ip = _request_client_ip(request, settings)
     user_agent = str(request.headers.get("user-agent", ""))
     return source_ip, user_agent
-
-
-def webauthn_request_context(request: Request, settings: TrainingHubSettings) -> tuple[str, str]:
-    rp_id = str(settings.webauthn_rp_id or "").strip().lower()
-    if not rp_id:
-        rp_id = (request.url.hostname or "").strip().lower()
-
-    origin = (request.headers.get("origin") or "").strip().rstrip("/")
-    if not origin:
-        origin = str(settings.public_base_url or "").strip().rstrip("/")
-    if not origin:
-        origin = str(request.base_url).rstrip("/")
-    parsed_origin = urlsplit(origin)
-    if parsed_origin.scheme and parsed_origin.netloc:
-        origin = f"{parsed_origin.scheme.lower()}://{parsed_origin.netloc.lower()}"
-
-    return rp_id, origin
-
-
-def mask_email(value: str) -> str:
-    normalized = (value or "").strip()
-    if "@" not in normalized:
-        return "your email"
-    local, domain = normalized.split("@", 1)
-    if not local:
-        return f"***@{domain}"
-    if len(local) == 1:
-        return f"{local}***@{domain}"
-    return f"{local[0]}***{local[-1]}@{domain}"
 
 
 def prometheus_metrics(snapshot: dict[str, Any]) -> str:
@@ -129,5 +116,3 @@ async def read_request_bytes(request: Request, max_bytes: int) -> bytes:
         if len(payload) > max_bytes:
             raise HTTPException(status_code=413, detail=f"File exceeds limit ({max_bytes} bytes).")
     return bytes(payload)
-
-

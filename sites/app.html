@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
 
-{% macro nav_link(href, icon_name, label, active=false) -%}
-    <a href="{{ href }}"{% if active %} aria-current="page"{% endif %}>{{ ui.icon(icon_name) }}{{ label }}</a>
+{% macro nav_link(href, icon_name, label) -%}
+    <a href="{{ href }}"{% if href == active_page %} aria-current="page"{% endif %}>{{ ui.icon(icon_name) }}{{ label }}</a>
 {%- endmacro %}
 
 {% block body %}
@@ -23,28 +23,28 @@
                 </nav>
                 <nav class="side-nav" aria-label="Primary">
                     <p>Workspace</p>
-                    {{ nav_link("/dashboard", "home", "Overview", dashboard_page == "overview") }}
-                    {{ nav_link("/dashboard/uploads", "up", "Uploads", dashboard_page == "uploads") }}
+                    {{ nav_link("/dashboard", "home", "Overview") }}
+                    {{ nav_link("/dashboard/uploads", "up", "Uploads") }}
                     <p>Account</p>
-                    {{ nav_link("/account/security", "lock", "Security", account_page == "security") }}
-                    {{ nav_link("/account/sessions", "screen", "Sessions", account_page == "sessions") }}
-                    {{ nav_link("/account/clients", "key", "Clients", account_page == "clients") }}
-                    {{ nav_link("/account/privacy", "eye", "Privacy", account_page == "privacy") }}
+                    {{ nav_link("/account/security", "lock", "Security") }}
+                    {{ nav_link("/account/sessions", "screen", "Sessions") }}
+                    {{ nav_link("/account/clients", "key", "Clients") }}
+                    {{ nav_link("/account/privacy", "eye", "Privacy") }}
                     {% if current_user.is_admin == 1 %}
                         <p>Admin</p>
                         {% if admin_navigation_locked|default(false) %}
                             {{ nav_link("/account/security?notice=Complete+MFA+setup#admin-mfa-setup", "shield", "Finish MFA setup") }}
                             <small>Unlock admin pages after completing the required account authentication setup.</small>
                         {% else %}
-                            {{ nav_link("/admin", "grid", "Admin overview", admin_page == "overview") }}
-                            {{ nav_link("/admin/users", "people", "Users", admin_page == "users") }}
-                            {{ nav_link("/admin/cases", "chat", "Cases", admin_page == "cases") }}
-                            {{ nav_link("/admin/scrub-rules", "brush", "Content filter", admin_page == "scrub_rules") }}
-                            {{ nav_link("/admin/runs", "play", "Runs", admin_page == "runs") }}
-                            {{ nav_link("/admin/system", "gear", "System", admin_page == "system") }}
+                            {{ nav_link("/admin", "grid", "Admin overview") }}
+                            {{ nav_link("/admin/users", "people", "Users") }}
+                            {{ nav_link("/admin/cases", "chat", "Cases") }}
+                            {{ nav_link("/admin/scrub-rules", "brush", "Content filter") }}
+                            {{ nav_link("/admin/runs", "play", "Runs") }}
+                            {{ nav_link("/admin/system", "gear", "System") }}
                             <p>Analytics</p>
-                            {{ nav_link("/admin/analytics/statistics", "bars", "Statistics", admin_page == "analytics_statistics") }}
-                            {{ nav_link("/admin/analytics/metrics", "pulse", "Metrics", admin_page == "analytics_metrics") }}
+                            {{ nav_link("/admin/analytics/statistics", "bars", "Statistics") }}
+                            {{ nav_link("/admin/analytics/metrics", "pulse", "Metrics") }}
                         {% endif %}
                     {% endif %}
                 </nav>
