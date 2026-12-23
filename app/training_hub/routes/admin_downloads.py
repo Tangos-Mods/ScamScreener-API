@@ -14,7 +14,7 @@ from ..core.hub_core import _create_audit_log
 from ..core.storage_fs import _temp_dir
 from ..config.settings import TrainingHubSettings
 from ..core.common import _is_path_within
-from .public_utils import request_meta as _request_meta, require_admin as _require_admin
+from .public_utils import RowId, request_meta as _request_meta, require_admin as _require_admin
 
 
 def register_admin_download_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
@@ -75,7 +75,7 @@ def register_admin_download_routes(app: FastAPI, settings: TrainingHubSettings) 
         )
 
     @app.get("/admin/runs/{run_id}/bundle")
-    async def admin_download_bundle(request: Request, run_id: int):
+    async def admin_download_bundle(request: Request, run_id: RowId):
         user, redirect = _require_admin(request)
         if redirect is not None:
             return redirect

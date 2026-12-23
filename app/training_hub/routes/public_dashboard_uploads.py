@@ -19,6 +19,7 @@ from ..core.upload_workflow import _accept_training_upload
 from ..config.settings import TrainingHubSettings
 from ..core.common import _is_path_within
 from .public_utils import (
+    RowId,
     read_upload_bytes as _read_upload_bytes,
     request_meta as _request_meta,
 )
@@ -148,7 +149,7 @@ def register_public_dashboard_upload_routes(app: FastAPI, settings: TrainingHubS
         )
 
     @app.get("/dashboard/uploads/{upload_id}/download")
-    async def download_own_upload(request: Request, upload_id: int):
+    async def download_own_upload(request: Request, upload_id: RowId):
         user = request.state.user
         if user is None:
             return RedirectResponse(url="/login", status_code=303)
@@ -215,7 +216,7 @@ def register_public_dashboard_upload_routes(app: FastAPI, settings: TrainingHubS
         )
 
     @app.post("/dashboard/uploads/{upload_id}/delete", response_class=HTMLResponse)
-    async def delete_own_upload(request: Request, upload_id: int, csrf_token: str = Form(...)):
+    async def delete_own_upload(request: Request, upload_id: RowId, csrf_token: str = Form(...)):
         user = request.state.user
         if user is None:
             return RedirectResponse(url="/login", status_code=303)

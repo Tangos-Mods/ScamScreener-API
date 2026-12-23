@@ -21,7 +21,7 @@ from ..core.common import _now_utc_iso
 from ..infra import db as sqlite3
 from ..config.settings import TrainingHubSettings
 from ..services.mailer import EmailDeliveryError, send_account_deletion_email
-from .public_utils import request_meta as _request_meta, require_admin as _require_admin
+from .public_utils import RowId, request_meta as _request_meta, require_admin as _require_admin
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
     @app.post("/admin/users/{target_user_id}/admin", response_class=HTMLResponse)
     async def admin_manage_user(
         request: Request,
-        target_user_id: int,
+        target_user_id: RowId,
         action: str = Form(...),
         csrf_token: str = Form(...),
     ):
@@ -232,7 +232,7 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
     @app.post("/admin/users/{target_user_id}/delete", response_class=HTMLResponse)
     async def admin_delete_user(
         request: Request,
-        target_user_id: int,
+        target_user_id: RowId,
         confirm_delete: str = Form(default=""),
         notify_user_email: str = Form(default=""),
         csrf_token: str = Form(...),

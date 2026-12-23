@@ -14,7 +14,7 @@ from ..core.hub_core import (
     _render_admin,
     _validate_csrf_token,
 )
-from .public_utils import request_meta as _request_meta, require_admin as _require_admin
+from .public_utils import RowId, request_meta as _request_meta, require_admin as _require_admin
 
 
 def register_admin_scrub_rule_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
@@ -87,7 +87,7 @@ def register_admin_scrub_rule_routes(app: FastAPI, settings: TrainingHubSettings
         return RedirectResponse(url=f"/admin/scrub-rules?notice={quote_plus(details)}", status_code=303)
 
     @app.post("/admin/scrub-rules/{rule_id}/delete", response_class=HTMLResponse)
-    async def admin_delete_scrub_rule(request: Request, rule_id: int, csrf_token: str = Form(...)):
+    async def admin_delete_scrub_rule(request: Request, rule_id: RowId, csrf_token: str = Form(...)):
         user, redirect = _require_admin(request)
         if redirect is not None:
             return redirect

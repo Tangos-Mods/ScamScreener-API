@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
-from fastapi import HTTPException, Request, UploadFile
+from typing import Annotated, Any
+
+from fastapi import HTTPException, Path as PathParameter, Request, UploadFile
 from fastapi.responses import RedirectResponse
 
 from ..config.settings import TrainingHubSettings
 from ..core.common import _request_client_ip
 
 logger = logging.getLogger(__name__)
+
+# A larger number does not fit into the database and would end in a server error.
+RowId = Annotated[int, PathParameter(ge=1, le=2**63 - 1)]
 
 
 def require_admin(request: Request) -> tuple[Any, RedirectResponse | None]:

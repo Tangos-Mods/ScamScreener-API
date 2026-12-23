@@ -16,12 +16,12 @@ from ..core.hub_core import (
     _validate_csrf_token,
 )
 from ..config.settings import TrainingHubSettings
-from .public_utils import request_meta as _request_meta, require_admin as _require_admin
+from .public_utils import RowId, request_meta as _request_meta, require_admin as _require_admin
 
 
 def register_admin_case_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
     @app.get("/admin/cases/{case_db_id}", response_class=HTMLResponse)
-    async def admin_case_detail_page(request: Request, case_db_id: int, notice: str = "", error: str = ""):
+    async def admin_case_detail_page(request: Request, case_db_id: RowId, notice: str = "", error: str = ""):
         user, redirect = _require_admin(request)
         if redirect is not None:
             return redirect
@@ -43,7 +43,7 @@ def register_admin_case_routes(app: FastAPI, settings: TrainingHubSettings) -> N
     @app.post("/admin/cases/{case_db_id}/status", response_class=HTMLResponse)
     async def admin_update_case_status(
         request: Request,
-        case_db_id: int,
+        case_db_id: RowId,
         action: str = Form(...),
         csrf_token: str = Form(...),
     ):
@@ -88,7 +88,7 @@ def register_admin_case_routes(app: FastAPI, settings: TrainingHubSettings) -> N
     @app.post("/admin/cases/{case_db_id}/label", response_class=HTMLResponse)
     async def admin_update_case_label(
         request: Request,
-        case_db_id: int,
+        case_db_id: RowId,
         action: str = Form(...),
         csrf_token: str = Form(...),
     ):
@@ -133,7 +133,7 @@ def register_admin_case_routes(app: FastAPI, settings: TrainingHubSettings) -> N
     @app.post("/admin/cases/{case_db_id}/delete", response_class=HTMLResponse)
     async def admin_delete_case(
         request: Request,
-        case_db_id: int,
+        case_db_id: RowId,
         return_to: str = Form(default="admin"),
         csrf_token: str = Form(...),
     ):

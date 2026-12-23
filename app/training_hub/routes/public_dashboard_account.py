@@ -32,7 +32,7 @@ from ..core.mfa import (
     _create_auth_flow,
     _load_auth_flow,
 )
-from .public_utils import request_meta as _request_meta
+from .public_utils import RowId, request_meta as _request_meta
 
 ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
 ACCOUNT_CONFIRM_TTL_MINUTES = 10
@@ -739,7 +739,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         )
 
     @app.post("/account/sessions/{session_id}/revoke", response_class=HTMLResponse)
-    async def revoke_single_session(request: Request, session_id: int, csrf_token: str = Form(...)):
+    async def revoke_single_session(request: Request, session_id: RowId, csrf_token: str = Form(...)):
         user = request.state.user
         if user is None:
             return RedirectResponse(url="/login", status_code=303)

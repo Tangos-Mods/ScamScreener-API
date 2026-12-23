@@ -194,28 +194,34 @@ def _create_content_scrub_rule(
         if existing_rule is not None:
             raise ValueError(f"An enabled rule with the same pattern already exists (#{int(existing_rule['id'])}).")
 
-        cursor = connection.execute(
-            """
-            INSERT INTO content_scrub_rules (
-                created_at,
-                updated_at,
-                created_by_user_id,
-                match_mode,
-                pattern_text,
-                use_regex,
-                match_count,
-                is_enabled
-            ) VALUES (?, ?, ?, ?, ?, ?, 0, 1)
-            """,
-            (
-                now,
-                now,
-                int(actor_user_id),
-                normalized_match_mode,
-                normalized_pattern,
-                1 if normalized_use_regex else 0,
-            ),
-        )
+        try:
+            cursor = connection.execute(
+                """
+                INSERT INTO content_scrub_rules (
+                    created_at,
+                    updated_at,
+                    created_by_user_id,
+                    match_mode,
+                    pattern_text,
+                    use_regex,
+                    match_count,
+                    is_enabled
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 1)
+                """,
+                (
+                    now,
+                    now,
+                    int(actor_user_id),
+                    normalized_match_mode,
+                    normalized_pattern,
+                    1 if normalized_use_regex else 0,
+                ),
+            )
+        except Exception as exception:
+            if sqlite3.is_unique_violation(exception):
+                # Another admin added it since the check above.
+                raise ValueError("An enabled rule with the same pattern already exists.") from exception
+            raise
         connection.commit()
         rule_id = int(cursor.lastrowid)
 

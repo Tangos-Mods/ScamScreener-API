@@ -10,6 +10,8 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from app.training_hub.core import content_scrubbing
+from app.training_hub.infra import db as sqlite3
 from app.training_hub.routes import admin_analytics
 from app.training_hub.services import mailer
 
@@ -146,3 +148,42 @@ def test_admin_actions_log_the_visitor_and_not_the_proxy(hub: Hub) -> None:
     )
 
     assert hub.scalar("SELECT source_ip FROM audit_logs WHERE action = 'user.delete'") == "203.0.113.77"
+
+
+def test_ids_that_do_not_fit_into_the_database_are_refused(hub: Hub) -> None:
+    client = TestClient(hub.create_app())
+    hub.login(client, hub.add_user("owner", admin=True))
+    form = {"csrf_token": csrf_token(client)}
+
+    for row_id in (2**63, -1, 0):
+        assert client.get(f"/admin/cases/{row_id}").status_code == 422
+        assert client.get(f"/admin/runs/{row_id}/bundle").status_code == 422
+        assert client.get(f"/dashboard/uploads/{row_id}/download").status_code == 422
+        for path in (
+            f"/admin/cases/{row_id}/delete",
+            f"/admin/users/{row_id}/delete",
+            f"/admin/scrub-rules/{row_id}/delete",
+            f"/dashboard/uploads/{row_id}/delete",
+            f"/account/sessions/{row_id}/revoke",
+        ):
+            assert client.post(path, data=form).status_code == 422, path
+    assert client.get(f"/admin/cases/{2**63 - 1}").status_code == 404
+
+
+def test_a_scrub_rule_that_another_admin_just_added_is_reported(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = hub.add_user("owner", admin=True)
+    rule = {"actor_user_id": owner, "pattern_text": "secret", "match_mode": "contains", "use_regex": False}
+    original = sqlite3._ConnectionWrapper.execute
+
+    def _execute(self: Any, sql: str, *args: Any) -> Any:
+        if "INSERT INTO content_scrub_rules" in sql:
+            monkeypatch.undo()
+            self.rollback()
+            content_scrubbing._create_content_scrub_rule(hub.settings.database_path, **rule)
+        return original(self, sql, *args)
+
+    monkeypatch.setattr(sqlite3._ConnectionWrapper, "execute", _execute)
+
+    with pytest.raises(ValueError, match="already exists"):
+        content_scrubbing._create_content_scrub_rule(hub.settings.database_path, **rule)
+    assert hub.scalar("SELECT COUNT(*) FROM content_scrub_rules") == 1
