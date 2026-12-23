@@ -5,7 +5,6 @@ import base64
 import gc
 import gzip
 import hashlib
-import json
 import struct
 import weakref
 from collections.abc import Mapping

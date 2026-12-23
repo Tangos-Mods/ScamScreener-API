@@ -141,10 +141,8 @@ def register_marketguard_routes(
     lowestbin_encoder = _ProductsEncoder(_lowestbin_products)
     bazaar_encoder = _ProductsEncoder(lambda products: products)
     player_query_metrics = PlayerQueryMetrics()
-    player_query_inflight: dict[str, asyncio.Task[dict[str, object]]] = {}
-    player_query_inflight_lock = asyncio.Lock()
-    player_finance_inflight: dict[str, asyncio.Task[dict[str, object]]] = {}
-    player_finance_inflight_lock = asyncio.Lock()
+    player_query_flights: SingleFlight[dict[str, object]] = SingleFlight()
+    player_finance_flights: SingleFlight[dict[str, object]] = SingleFlight()
 
     app.state.marketguard_settings = marketguard_settings
     app.state.marketguard_service = marketguard_service
@@ -153,60 +151,24 @@ def register_marketguard_routes(
     app.state.marketguard_player_query_metrics = player_query_metrics
     app.state.marketguard_routes_registered = True
 
-    async def _load_players_query_payload(
-        cache_key: str,
-        query: PlayersQueryRequest,
-    ) -> dict[str, object]:
-        async with player_query_inflight_lock:
-            task = player_query_inflight.get(cache_key)
-            if task is None:
-                player_query_metrics.record_cache_miss()
-                player_query_metrics.start_upstream_load()
-                task = asyncio.create_task(marketguard_player_service.get_players(query.players))
-                player_query_inflight[cache_key] = task
+    async def _load_players_query_payload(cache_key: str, query: PlayersQueryRequest) -> dict[str, object]:
+        async def _load() -> dict[str, object]:
+            player_query_metrics.start_upstream_load()
+            try:
+                return await marketguard_player_service.get_players(query.players)
+            finally:
+                player_query_metrics.finish_upstream_load()
 
-                def _schedule_flight_cleanup(completed_task: asyncio.Task[dict[str, object]]) -> None:
-                    if not completed_task.cancelled():
-                        completed_task.exception()
+        if player_query_flights.is_running(cache_key):
+            player_query_metrics.record_coalesced_waiter()
+        else:
+            player_query_metrics.record_cache_miss()
+        return await player_query_flights.run(cache_key, _load)
 
-                    async def _clear_completed_flight() -> None:
-                        async with player_query_inflight_lock:
-                            if player_query_inflight.get(cache_key) is completed_task:
-                                player_query_inflight.pop(cache_key, None)
-                                player_query_metrics.finish_upstream_load()
-
-                    asyncio.create_task(_clear_completed_flight())
-
-                task.add_done_callback(_schedule_flight_cleanup)
-            else:
-                player_query_metrics.record_coalesced_waiter()
-
-        return await asyncio.shield(task)
-
-    async def _load_player_finance_payload(
-        cache_key: str,
-        query: PlayerFinanceQuery,
-    ) -> dict[str, object]:
-        async with player_finance_inflight_lock:
-            task = player_finance_inflight.get(cache_key)
-            if task is None:
-                task = asyncio.create_task(marketguard_player_service.get_player_finance(query))
-                player_finance_inflight[cache_key] = task
-
-                def _schedule_flight_cleanup(completed_task: asyncio.Task[dict[str, object]]) -> None:
-                    if not completed_task.cancelled():
-                        completed_task.exception()
-
-                    async def _clear_completed_flight() -> None:
-                        async with player_finance_inflight_lock:
-                            if player_finance_inflight.get(cache_key) is completed_task:
-                                player_finance_inflight.pop(cache_key, None)
-
-                    asyncio.create_task(_clear_completed_flight())
-
-                task.add_done_callback(_schedule_flight_cleanup)
-
-        return await asyncio.shield(task)
+    async def _load_player_finance_payload(cache_key: str, query: PlayerFinanceQuery) -> dict[str, object]:
+        return await player_finance_flights.run(
+            cache_key, lambda: marketguard_player_service.get_player_finance(query)
+        )
 
     async def _load_lowestbin() -> tuple[LowestBinV2Snapshot, _EncodedProducts]:
         try:

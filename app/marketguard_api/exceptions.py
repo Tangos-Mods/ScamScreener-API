@@ -19,10 +19,6 @@ class MarketGuardStorageError(MarketGuardError):
     pass
 
 
-class LowestBinHistoryError(MarketGuardStorageError):
-    pass
-
-
 class HypixelSnapshotDriftError(HypixelUpstreamError):
     pass
 
