@@ -307,6 +307,9 @@ def test_one_unforeseen_player_error_is_reported_as_unavailable(caplog: pytest.L
         async def fetch_skyblock_skills(self) -> dict[str, dict[str, Any]]:
             return {}
 
+        async def reserve_requests(self, _count: int) -> None:
+            return None
+
         async def fetch_player(self, player_uuid: str) -> dict[str, Any]:
             if player_uuid == odd_uuid:
                 raise KeyError("unforeseen")

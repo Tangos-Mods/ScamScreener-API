@@ -27,7 +27,6 @@ from test_marketguard_api import (
     _seed_bazaar_snapshot,
     _seed_lowestbin_snapshot,
     _single_cycle_sleep,
-    _unexpected_mojang_handler,
 )
 from app.marketguard_api.service import _clock_datetime
 
@@ -418,38 +417,125 @@ def test_refresher_waits_as_long_as_hypixel_asks_for(retry_after: int | None, ex
     assert delays[1] == expected_delay
 
 
-def test_player_lookup_reports_an_exhausted_hypixel_key_as_temporary_failure(monkeypatch) -> None:
-    """It used to come back as HTTP 200 with an "unavailable" player, which every cache then kept."""
+class _HypixelPlayers:
+    """Upstream double for player lookups, which lists the requests that were sent with the key."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.answers: dict[str, dict[str, Any]] = {
+            "/v2/resources/skyblock/skills": {"skills": {}},
+            "/v2/player": {"player": {"displayname": "Tester"}},
+            "/v2/skyblock/profiles": {"profiles": []},
+            "/v2/skyblock/profile": {"profile": {"profile_id": "c" * 32, "members": {"b" * 32: {}}}},
+            "/v2/skyblock/museum": {"members": {}},
+        }
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if "API-Key" in request.headers:
+            self.sent.append(request.url.path)
+        return httpx.Response(200, json={"success": True, **self.answers[request.url.path]})
+
+
+def _player_api(hypixel, *, mojang_status: int = 404):
+    async def _mojang(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(mojang_status)
+
+    settings = _marketguard_settings(hypixel_api_key="test-hypixel-key", players_rate_limit_per_minute=0)
+    lowestbin_service, bazaar_service = _noop_marketguard_services(settings)
+    return create_marketguard_app(
+        settings=settings,
+        service=lowestbin_service,
+        bazaar_service=bazaar_service,
+        player_service=_marketguard_player_service(settings, hypixel, _mojang),
+    )
+
+
+def _limit_hypixel_key(monkeypatch, *, max_requests: int) -> list[float]:
+    """Allow only a few requests in five minutes. Returns the clock."""
     now = [0.0]
     monkeypatch.setattr(
         client_module,
         "_HYPIXEL_KEY_RATE_LIMITER",
-        client_module._HypixelKeyRateLimiter(max_requests=2, window_seconds=300, clock=lambda: now[0]),
+        client_module._HypixelKeyRateLimiter(max_requests=max_requests, window_seconds=300, clock=lambda: now[0]),
     )
+    return now
 
-    async def _hypixel(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v2/resources/skyblock/skills":
-            return httpx.Response(200, json={"success": True, "skills": {}})
-        if request.url.path == "/v2/player":
-            return httpx.Response(200, json={"success": True, "player": {"displayname": "Tester"}})
-        return httpx.Response(200, json={"success": True, "profiles": []})
 
-    settings = _marketguard_settings(hypixel_api_key="test-hypixel-key")
-    lowestbin_service, bazaar_service = _noop_marketguard_services(settings)
-    app = create_marketguard_app(
-        settings=settings,
-        service=lowestbin_service,
-        bazaar_service=bazaar_service,
-        player_service=_marketguard_player_service(settings, _hypixel, _unexpected_mojang_handler),
-    )
+def _look_up(app, *players: str) -> httpx.Response:
+    payload = {"players": [{"player": player} for player in players]}
+    return _request_without_lifespan(app, "QUERY", "/api/v1/players", payload)
 
-    def _lookup(player_uuid: str) -> httpx.Response:
-        return _request_without_lifespan(app, "QUERY", "/api/v1/players", {"players": [{"player": player_uuid}]})
+
+def test_player_lookup_reports_an_exhausted_hypixel_key_as_temporary_failure(monkeypatch) -> None:
+    """It used to come back as HTTP 200 with an "unavailable" player, which every cache then kept."""
+    now = _limit_hypixel_key(monkeypatch, max_requests=2)
+    app = _player_api(_HypixelPlayers())
 
     # One lookup costs two requests, so the second player no longer fits into the window.
-    assert _lookup("a" * 32).json()["players"][0]["name"] == "Tester"
-    exhausted = _lookup("b" * 32)
+    assert _look_up(app, "a" * 32).json()["players"][0]["name"] == "Tester"
+    exhausted = _look_up(app, "b" * 32)
     assert (exhausted.status_code, exhausted.headers.get("Retry-After")) == (503, "300")
 
     now[0] = 300.0
-    assert _lookup("b" * 32).json()["players"][0]["name"] == "Tester"
+    assert _look_up(app, "b" * 32).json()["players"][0]["name"] == "Tester"
+
+
+def test_player_lookup_passes_on_how_long_hypixel_itself_asks_to_wait() -> None:
+    hypixel = _Hypixel()
+    hypixel.status_code = 429
+    hypixel.headers = {"Retry-After": "17"}
+
+    refused = _look_up(_player_api(hypixel), "a" * 32)
+
+    assert (refused.status_code, refused.headers.get("Retry-After")) == (503, "17")
+
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/api/v1/players", {"players": [{"player": "b" * 32}]}),
+        ("/api/v1/player-finance", {"playerUuid": "b" * 32, "profileId": "c" * 32}),
+    ],
+)
+def test_lookup_is_not_started_if_the_hypixel_key_does_not_last_for_all_of_it(monkeypatch, path, payload) -> None:
+    """Half a lookup spends the key without an answer. Clients that try again would then keep a busy key used up."""
+    now = _limit_hypixel_key(monkeypatch, max_requests=3)
+    hypixel = _HypixelPlayers()
+    app = _player_api(hypixel)
+    assert _look_up(app, "a" * 32).status_code == 200
+    hypixel.sent.clear()
+
+    refused = _request_without_lifespan(app, "QUERY", path, payload)
+    assert (refused.status_code, refused.headers.get("Retry-After"), hypixel.sent) == (503, "300", [])
+
+    now[0] = 300.0
+    assert _request_without_lifespan(app, "QUERY", path, payload).status_code == 200
+    assert len(hypixel.sent) == 2
+
+
+def test_retry_after_is_long_enough_for_all_players_of_a_lookup(monkeypatch) -> None:
+    now = _limit_hypixel_key(monkeypatch, max_requests=4)
+    app = _player_api(_HypixelPlayers())
+    assert _look_up(app, "a" * 32).status_code == 200
+    now[0] = 100.0
+    assert _look_up(app, "b" * 32).status_code == 200
+
+    now[0] = 200.0
+    refused = _look_up(app, "c" * 32, "d" * 32)
+    assert (refused.status_code, refused.headers.get("Retry-After")) == (503, "200")
+
+    now[0] += 200.0
+    assert _look_up(app, "c" * 32, "d" * 32).status_code == 200
+
+
+@pytest.mark.parametrize(("mojang_status", "expected_status"), [(404, "not_found"), (503, "unavailable")])
+def test_name_without_a_player_costs_neither_hypixel_requests_nor_the_other_answers(
+    monkeypatch, mojang_status: int, expected_status: str
+) -> None:
+    _limit_hypixel_key(monkeypatch, max_requests=2)
+    hypixel = _HypixelPlayers()
+
+    answer = _look_up(_player_api(hypixel, mojang_status=mojang_status), "Somebody", "a" * 32)
+
+    assert [player["status"] for player in answer.json()["players"]] == [expected_status, "profile_not_found"]
+    assert len(hypixel.sent) == 2

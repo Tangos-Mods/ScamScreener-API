@@ -54,15 +54,16 @@ class _HypixelKeyRateLimiter:
         self._lock = asyncio.Lock()
         self._requests: deque[float] = deque()
 
-    async def acquire(self) -> None:
+    async def acquire(self, count: int = 1) -> None:
         now = self._clock()
         async with self._lock:
             cutoff = now - self._window_seconds
             while self._requests and self._requests[0] <= cutoff:
                 self._requests.popleft()
 
-            if len(self._requests) >= self._max_requests:
-                retry_after = max(1, math.ceil(self._requests[0] + self._window_seconds - now))
+            missing = len(self._requests) + count - self._max_requests
+            if missing > 0:
+                retry_after = max(1, math.ceil(self._requests[missing - 1] + self._window_seconds - now))
                 raise HypixelRateLimitError(
                     "Configured Hypixel API key request limit reached.",
                     retry_after_seconds=retry_after,
@@ -70,7 +71,7 @@ class _HypixelKeyRateLimiter:
 
             # Count attempts, including requests that later time out, because they may still
             # have reached Hypixel and consumed the key's quota.
-            self._requests.append(now)
+            self._requests.extend([now] * count)
 
 
 _HYPIXEL_KEY_RATE_LIMITER = _HypixelKeyRateLimiter()
@@ -471,12 +472,20 @@ class HypixelPlayerClient(_JsonApiClient):
             raise HypixelUpstreamError("Hypixel API returned invalid SkyBlock skill definitions.")
         return {str(key): value for key, value in skills.items() if isinstance(key, str) and isinstance(value, dict)}
 
+    async def reserve_requests(self, count: int) -> None:
+        """Count all requests of a lookup against the key before the first one is sent.
+
+        A lookup that only gets some of them spends the key without an answer. Clients
+        that try again would then keep a busy key used up.
+        """
+        await _HYPIXEL_KEY_RATE_LIMITER.acquire(count)
+
     async def _fetch_authenticated(self, path: str, *, params: dict[str, str]) -> dict[str, Any]:
+        """Send a request that reserve_requests() has already counted."""
         api_key = self._settings.hypixel_api_key.strip()
         if not api_key:
             raise HypixelUpstreamError("Hypixel player API is not configured.")
 
-        await _HYPIXEL_KEY_RATE_LIMITER.acquire()
         answer = await self._get(path, params=params, headers={"API-Key": api_key}, resource="Hypixel player data")
         return self._parse_success_payload(answer, resource="player data")
 
