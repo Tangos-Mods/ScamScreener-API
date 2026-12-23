@@ -18,7 +18,8 @@ _LOGICAL_VOLUME_NAMES = (
 _DEPLOYMENT_AUTH_MARKER_PATH = "runtime/deployment-auth-mode"
 _VOLUME_BACKUP_IMAGE = "busybox:1.36.1"
 # Compose ignores services of inactive profiles. Needed to also reach a Redis that is switched off by now.
-ALL_PROFILES = ("--profile", "*")
+# Spelled out because "rm" does not find the service behind a "*" in Compose versions before 2.26.
+ALL_PROFILES = ("--profile", "marketguard-redis")
 
 
 @dataclass(frozen=True)
