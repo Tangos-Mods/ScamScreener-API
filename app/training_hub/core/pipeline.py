@@ -89,13 +89,6 @@ def _run_training_pipeline(settings: TrainingHubSettings, started_by_user_id: in
         run_id = int(cursor.lastrowid)
         connection.commit()
 
-    if status == "failed":
-        return {
-            "status": "failed",
-            "message": "Bundle creation failed. Check Training Runs log.",
-            "run_id": run_id,
-            "output_log": output_log,
-        }
     return {
         "status": "prepared",
         "message": "Training bundle built successfully.",

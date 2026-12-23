@@ -50,11 +50,11 @@ def _normalize_content_scrub_rule_input(
 ) -> tuple[str, str, bool]:
     normalized_pattern = str(pattern_text or "")
     if not normalized_pattern.strip():
-        raise ValueError("Pattern is required.")
+        raise ValueError("Enter the text to look for.")
     if len(normalized_pattern) > CONTENT_SCRUB_PATTERN_MAX_LENGTH:
-        raise ValueError(f"Pattern must be <= {CONTENT_SCRUB_PATTERN_MAX_LENGTH} characters.")
+        raise ValueError(f"The text can have up to {CONTENT_SCRUB_PATTERN_MAX_LENGTH} characters.")
     if any(ord(char) < 32 and char not in "\t\r\n" for char in normalized_pattern):
-        raise ValueError("Pattern contains unsupported control characters.")
+        raise ValueError("The text has characters that cannot be used.")
 
     normalized_match_mode = str(match_mode or "").strip().lower()
     if normalized_match_mode not in CONTENT_SCRUB_MATCH_MODES:
@@ -65,9 +65,9 @@ def _normalize_content_scrub_rule_input(
         try:
             compiled = re.compile(normalized_pattern)
         except re.error as exc:
-            raise ValueError(f"Invalid regex pattern: {exc}") from exc
+            raise ValueError(f"This is not a valid expression: {exc}.") from exc
         if compiled.search("") is not None:
-            raise ValueError("Regex patterns must not match empty strings.")
+            raise ValueError("This expression would match every text, even an empty one.")
 
     return normalized_pattern, normalized_match_mode, normalized_use_regex
 
@@ -181,7 +181,7 @@ def _create_content_scrub_rule(
         count_row = connection.execute("SELECT COUNT(*) FROM content_scrub_rules").fetchone()
         existing_count = int(count_row[0] if count_row is not None else 0)
         if existing_count >= CONTENT_SCRUB_MAX_RULES:
-            raise ValueError(f"A maximum of {CONTENT_SCRUB_MAX_RULES} content scrub rules is allowed.")
+            raise ValueError(f"You have reached the limit of {CONTENT_SCRUB_MAX_RULES} rules.")
 
         existing_rule = connection.execute(
             """
@@ -192,7 +192,7 @@ def _create_content_scrub_rule(
             (normalized_match_mode, normalized_pattern, 1 if normalized_use_regex else 0),
         ).fetchone()
         if existing_rule is not None:
-            raise ValueError(f"An enabled rule with the same pattern already exists (#{int(existing_rule['id'])}).")
+            raise ValueError(f"Rule {int(existing_rule['id'])} already looks for this.")
 
         try:
             cursor = connection.execute(
@@ -220,7 +220,7 @@ def _create_content_scrub_rule(
         except Exception as exception:
             if sqlite3.is_unique_violation(exception):
                 # Another admin added it since the check above.
-                raise ValueError("An enabled rule with the same pattern already exists.") from exception
+                raise ValueError("Another rule already looks for this.") from exception
             raise
         connection.commit()
         rule_id = int(cursor.lastrowid)

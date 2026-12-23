@@ -33,7 +33,13 @@ from ..core.mfa import (
     _create_auth_flow,
     _load_auth_flow,
 )
-from .public_utils import CONFIRMATION_OVER, RowId, request_meta as _request_meta, same_site_redirect
+from .public_utils import (
+    CONFIRMATION_OVER,
+    RowId,
+    redirect_with_message,
+    request_meta as _request_meta,
+    same_site_redirect,
+)
 
 ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
 ACCOUNT_CONFIRM_TTL_MINUTES = 10
@@ -192,10 +198,8 @@ def _account_confirm_context(
         "confirm_title": metadata.get("title", "Confirm account action"),
         "confirm_description": metadata.get("description", "Verify this action before it is applied."),
         "confirm_summary": _account_action_summary(payload),
-        "confirm_action": base_action,
         "confirm_flow_expires_at": str(flow.get("expires_at", "")),
         "confirm_provider_options": provider_options,
-        "confirm_provider_count": len(provider_options),
     }
 
 
@@ -569,20 +573,16 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             source_ip=source_ip,
             user_agent=user_agent,
         )
-        if not bool(flow.get("ok")):
+        if not bool(flow.get("ok")) or int(flow["user_id"]) != int(user["id"]):
             response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response
-        if int(flow["user_id"]) != int(user["id"]):
-            response = RedirectResponse(url="/account/security?error=Confirmation+is+invalid+for+this+account", status_code=303)
-            _clear_account_confirm_cookie(response, settings)
-            return response
+        action_page = f"/account/{_account_action_page(dict(flow.get('payload', {})))}"
         context = _account_confirm_context(request, settings=settings, user=user, flow=flow, notice=notice, error=error)
         provider_options = list(context.get("confirm_provider_options", []))
         if not provider_options:
-            response = RedirectResponse(
-                url=f"/account/{_account_action_page(dict(flow.get('payload', {})))}?error=No+linked+external+provider+is+available+for+confirmation",
-                status_code=303,
+            response = redirect_with_message(
+                action_page, error="None of your linked sign-ins can confirm this at the moment."
             )
             _clear_account_confirm_cookie(response, settings)
             return response
@@ -610,14 +610,11 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             source_ip=source_ip,
             user_agent=user_agent,
         )
-        if not bool(flow.get("ok")):
+        if not bool(flow.get("ok")) or int(flow["user_id"]) != int(user["id"]):
             response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response
-        if int(flow.get("user_id", 0)) != int(user["id"]):
-            response = RedirectResponse(url="/account/security?error=Confirmation+is+invalid+for+this+account", status_code=303)
-            _clear_account_confirm_cookie(response, settings)
-            return response
+        action_page = f"/account/{_account_action_page(dict(flow.get('payload', {})))}"
         normalized_provider = str(provider or "").strip().lower()
         linked_providers = {
             str(row.get("provider", "")).strip().lower()
@@ -625,11 +622,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             if external_auth_provider_enabled(settings, str(row.get("provider", "")).strip().lower())
         }
         if normalized_provider not in linked_providers:
-            page = _account_action_page(dict(flow.get("payload", {})))
-            return RedirectResponse(
-                url=f"/account/{page}?error=This+provider+is+not+linked+to+your+account",
-                status_code=303,
-            )
+            return redirect_with_message(action_page, error="This provider is not linked to your account.")
 
         confirm_token = str(request.cookies.get(ACCOUNT_CONFIRM_COOKIE_NAME, "")).strip()
         if not confirm_token:
@@ -647,15 +640,9 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 user_agent=user_agent,
             )
         except Exception:
-            return RedirectResponse(
-                url=f"/account/{_account_action_page(dict(flow.get('payload', {})))}?error=External+confirmation+could+not+be+started",
-                status_code=303,
-            )
+            return redirect_with_message(action_page, error="The confirmation could not be started. Please try again.")
         if not bool(redirect_result.get("ok")):
-            return RedirectResponse(
-                url=f"/account/{_account_action_page(dict(flow.get('payload', {})))}?error={quote_plus(str(redirect_result.get('error', 'External confirmation could not be started.')))}",
-                status_code=303,
-            )
+            return redirect_with_message(action_page, error=str(redirect_result["error"]))
         return same_site_redirect(str(redirect_result["redirect_url"]))
 
     @app.get("/account/confirm/complete", response_class=HTMLResponse)

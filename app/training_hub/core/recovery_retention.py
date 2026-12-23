@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from ..infra import db as sqlite3
 from ..config.settings import TrainingHubSettings
 from .account_ops import _delete_paths, _delete_upload_rows, _unreferenced_bundle_paths
-from .admin_ops import _clear_restored_case_content
+from .admin_ops import _clear_restored_case_content, _insert_audit_log
 from .common import _now_utc_iso, _parse_utc_iso
 from .stored_files import _delete_orphaned_payload_files, _delete_unreferenced_payload_files
 
@@ -448,9 +448,47 @@ def _monitoring_snapshot(settings: TrainingHubSettings) -> dict[str, Any]:
     }
 
 
+def _record_failed_sign_in(settings: TrainingHubSettings, *, details: str, source_ip: str, user_agent: str) -> None:
+    """Write a refused sign-in to the audit log and raise an alert when one address collects too many.
+
+    Anybody can cause these entries. Once the alert is raised, more of them would say nothing new, so
+    each address gets only as many as the alert needs.
+    """
+    threshold = int(settings.security_alert_failed_login_threshold)
+    window_start = datetime.now(timezone.utc) - timedelta(minutes=max(1, int(settings.security_alert_window_minutes)))
+    normalized_ip = (source_ip or "").strip()[:80]
+    with sqlite3.connect(settings.database_path) as connection:
+        recorded = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM audit_logs WHERE action = ? AND source_ip = ? AND created_at >= ?",
+                ("auth.login.failed", normalized_ip, window_start.isoformat().replace("+00:00", "Z")),
+            ).fetchone()[0]
+        )
+        if recorded >= max(1, threshold):
+            return
+        _insert_audit_log(
+            connection,
+            actor_user_id=None,
+            action="auth.login.failed",
+            target_type="user",
+            target_id=None,
+            details=details,
+            source_ip=normalized_ip,
+            user_agent=user_agent,
+        )
+        connection.commit()
+    _maybe_raise_security_alert(
+        settings,
+        actor_user_id=None,
+        source_ip=normalized_ip,
+        signal_action="auth.login.failed",
+        threshold=threshold,
+    )
+
+
 def _maybe_raise_security_alert(
     settings: TrainingHubSettings,
-    actor_user_id: int,
+    actor_user_id: int | None,
     source_ip: str,
     signal_action: str,
     threshold: int,
@@ -511,7 +549,7 @@ def _maybe_raise_security_alert(
             """,
             (
                 _now_utc_iso(),
-                int(actor_user_id),
+                None if actor_user_id is None else int(actor_user_id),
                 "security.alert.raised",
                 "auth_signal",
                 None,

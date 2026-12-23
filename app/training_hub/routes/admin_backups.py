@@ -22,7 +22,11 @@ from ..core.hub_core import (
     _restore_backup_archive,
     _validate_csrf_token,
 )
-from .public_utils import request_meta as _request_meta, require_admin as _require_admin
+from .public_utils import (
+    redirect_with_message as _redirect_with_message,
+    request_meta as _request_meta,
+    require_admin as _require_admin,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -131,14 +135,10 @@ def register_admin_backup_routes(app: FastAPI, settings: TrainingHubSettings) ->
             source_ip=source_ip,
             user_agent=user_agent,
         )
-        return await run_in_threadpool(
-            _render_admin,
-            request=request,
-            templates=app.state.templates,
-            settings=settings,
-            user=user,
-            notice="Backup restore completed successfully.",
-            page="system",
-        )
+        if not is_same_account:
+            return _redirect_with_message(
+                "/login", notice="The backup was restored. Your account is not in it, so please sign in again."
+            )
+        return _redirect_with_message("/admin/system", notice="The backup was restored.")
 
 

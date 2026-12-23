@@ -61,7 +61,7 @@
     <section class="card card-stack" aria-labelledby="retention-title">
         <h2 id="retention-title">Retention</h2>
         <p>Deletes data that is older than the limits of this server. {% if settings.retention_auto_enabled %}The server also does this on its own in the background.{% else %}The server does not do this on its own, only when you start it here.{% endif %}</p>
-        {% call ui.ask_first("Run retention now", "/admin/retention/run", csrf_token, button="Delete old data") %}
+        {% call ui.ask_first("Run retention", "/admin/retention/run", csrf_token, button="Delete old data") %}
             {% include "_retention_question.html" %}
         {% endcall %}
     </section>
@@ -86,7 +86,7 @@
             <tbody>
             {% for row in audit_logs %}
                 {% set day = (row.created_at|day_time).split(",")[0] %}
-                {% set time = (row.created_at|datetime_utc).split(" ")[1] %}
+                {% set time = row.created_at[11:19] %}
                 {% set who = "Unknown" if row.actor_username == "unknown" else row.actor_username %}
                 {% set target = (row.target_type or "")|replace("_", " ")|capitalize ~ (" " ~ row.target_id if row.target_id else "") %}
                 <tr>

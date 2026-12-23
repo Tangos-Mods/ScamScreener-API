@@ -409,7 +409,7 @@ def test_external_step_up_callback_rejects_mismatched_user(tmp_path: Path, monke
     callback = client.get("/auth/external/github/callback?state=state-123&code=code-123", follow_redirects=False)
 
     assert callback.status_code == 200
-    assert _next_page(callback) == "/account/privacy?error=External+confirmation+did+not+match+this+account"
+    assert _next_page(callback) == "/account/privacy?error=You+confirmed+with+a+different+GitHub+account.+Nothing+was+changed."
 
     with sqlite3.connect(settings.database_path) as connection:
         blocked = connection.execute(

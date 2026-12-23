@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from app.training_hub.config.settings import TrainingHubSettings
-from app.training_hub.core.common import _format_utc_timestamp
+from app.training_hub.core.common import _format_day_time
 from app.training_hub.services import mailer
 
 
@@ -37,11 +37,11 @@ def test_account_data_export_email_includes_zip_attachment_and_html_alternative(
 
     assert plain_body is not None
     assert html_body is not None
-    assert "Requested at: 2026-03-28 18:00 UTC" in plain_body.get_content()
+    assert "Requested at: 28 Mar 2026, 18:00 UTC" in plain_body.get_content()
     assert "account-data-export.zip (9 bytes)" in plain_body.get_content()
     assert "Your account data export</h1>" in html_body.get_content()
     assert "account-data-export.zip" in html_body.get_content()
-    assert "2026-03-28 18:00 UTC" in html_body.get_content()
+    assert "28 Mar 2026, 18:00 UTC" in html_body.get_content()
     assert len(attachments) == 1
     assert attachments[0].get_filename() == "account-data-export.zip"
 
@@ -69,10 +69,10 @@ def test_account_deletion_email_includes_deleted_timestamp_and_username(tmp_path
     assert plain_body is not None
     assert html_body is not None
     assert "Username: alice" in plain_body.get_content()
-    assert "Deleted at: 2026-03-28 18:00 UTC" in plain_body.get_content()
+    assert "Deleted at: 28 Mar 2026, 18:00 UTC" in plain_body.get_content()
     assert "Your account was deleted</h1>" in html_body.get_content()
     assert "alice" in html_body.get_content()
-    assert "2026-03-28 18:00 UTC" in html_body.get_content()
+    assert "28 Mar 2026, 18:00 UTC" in html_body.get_content()
 
 
 def test_both_parts_of_an_email_say_the_same(tmp_path: Path, monkeypatch) -> None:
@@ -93,10 +93,10 @@ def test_both_parts_of_an_email_say_the_same(tmp_path: Path, monkeypatch) -> Non
             assert line.replace(": ", " ", 1) in shown
 
 
-def test_format_utc_timestamp_normalizes_iso_and_preserves_seconds() -> None:
-    assert _format_utc_timestamp("2026-03-28T18:00:00Z") == "2026-03-28 18:00 UTC"
-    assert _format_utc_timestamp("2026-03-28T18:00:05Z") == "2026-03-28 18:00:05 UTC"
-    assert _format_utc_timestamp("not-a-date") == "not-a-date"
+def test_emails_and_pages_write_a_time_the_same_way() -> None:
+    assert _format_day_time("2026-03-28T18:00:05Z") == "28 Mar 2026, 18:00"
+    assert _format_day_time("2026-03-28T20:00:00+02:00") == "28 Mar 2026, 18:00"
+    assert _format_day_time("not-a-date") == "not-a-date"
 
 
 def _settings(tmp_path: Path) -> TrainingHubSettings:

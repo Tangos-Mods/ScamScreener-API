@@ -158,7 +158,7 @@ def complete_external_auth_exchange(
 
     allowed_result = _authorize_external_profile(settings, profile)
     if not bool(allowed_result.get("ok")):
-        return {**allowed_result, "redirect_path": redirect_path}
+        return {**allowed_result, "redirect_path": redirect_path, "profile": profile}
 
     return {
         "ok": True,

@@ -162,7 +162,7 @@ def hub(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Hub]:
     database_url = ""
     if driver == "mariadb":
         with _mariadb_server_connection() as server, server.cursor() as cursor:
-            cursor.execute(f"CREATE DATABASE `{database_name}`")
+            cursor.execute(f"CREATE DATABASE `{database_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
         database_url = f"{_MARIADB_SERVER_URL}/{database_name}"
     settings = TrainingHubSettings(
         host="127.0.0.1",

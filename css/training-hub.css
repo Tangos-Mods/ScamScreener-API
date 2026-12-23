@@ -656,16 +656,6 @@
     white-space: nowrap;
 }
 
-.side-user small {
-    flex: 1 0 100%;
-    margin-top: -8px;
-    overflow: hidden;
-    color: var(--muted);
-    font-size: 14px;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
 .side-user button {
     min-height: 44px;
     padding: 0;
@@ -766,6 +756,14 @@
 
 .columns > .main-column {
     flex: 999 1 540px;
+}
+
+.same-height {
+    align-items: stretch;
+}
+
+#audit-title {
+    scroll-margin-top: 28px;
 }
 
 /* The question before something gets deleted */
@@ -1128,18 +1126,9 @@
     background: #d5e9f9;
 }
 
-.pills [aria-current] {
+.pills a[aria-current] {
     background: var(--deep);
     color: #fff;
-}
-
-.sort-select {
-    font-weight: 700;
-}
-
-.sort-select .input {
-    width: auto;
-    margin-left: 8px;
 }
 
 .list tbody th a {
@@ -1147,6 +1136,14 @@
     align-items: center;
     min-height: 44px;
     font-weight: 800;
+}
+
+.list tbody .nowrap > a {
+    display: block;
+    max-width: 120px;
+    overflow: hidden;
+    line-height: 44px;
+    text-overflow: ellipsis;
 }
 
 .list td .narrow-only .chip {
@@ -1189,6 +1186,11 @@
     gap: 8px;
 }
 
+.case-head .chip {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
 .stack {
     display: flex;
     flex-direction: column;
@@ -1211,13 +1213,15 @@
 }
 
 .messages li > span {
-    flex: none;
+    flex: 0 1 auto;
     min-width: 30px;
+    max-width: 5rem;
     padding-top: 12px;
     color: var(--muted);
     font-size: 15px;
     font-weight: 700;
     text-align: right;
+    overflow-wrap: anywhere;
 }
 
 .bubble {
@@ -1255,6 +1259,7 @@
 .stages th,
 .stages td {
     vertical-align: top;
+    overflow-wrap: anywhere;
 }
 
 .stages th:first-child {
@@ -1367,10 +1372,6 @@
 
 .sign-ins .tile {
     background: #fff;
-}
-
-.columns.even {
-    align-items: stretch;
 }
 
 .kept {
@@ -1522,10 +1523,6 @@
 }
 
 /* Moderation overview and numbers */
-
-.same-height {
-    align-items: stretch;
-}
 
 .lead-card {
     display: flex;
@@ -2213,7 +2210,6 @@
         width: 58%;
     }
 
-
     .ask-box {
         left: 0;
         flex-wrap: wrap;
@@ -2232,13 +2228,19 @@
 }
 
 @container (max-width: 460px) {
+    .pills,
+    .filters .narrow-only {
+        flex: 1 1 100%;
+    }
+
     .pills {
         display: grid;
-        flex: 1 1 100%;
-        grid-template-columns: repeat(3, 1fr);
+        grid-auto-columns: 1fr;
+        grid-auto-flow: column;
     }
 
     .pills:has(:nth-child(4)) {
+        grid-auto-flow: row;
         grid-template-columns: 1fr 1fr;
     }
 
@@ -2274,6 +2276,26 @@
         display: block;
         color: var(--muted);
         font: 500 14px/1.2 Nunito, "Segoe UI", sans-serif;
+    }
+}
+
+/* The smallest phones need every pixel for the lists */
+@media (max-width: 380px) {
+    .shell,
+    .side {
+        padding-inline: 8px;
+    }
+
+    .side-toggle {
+        padding-inline: 12px;
+    }
+
+    .page {
+        margin-inline: 4px;
+    }
+
+    .page .card {
+        padding-inline: 14px;
     }
 }
 

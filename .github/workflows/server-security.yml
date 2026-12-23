@@ -10,6 +10,18 @@ jobs:
   test-and-audit:
     runs-on: ubuntu-latest
 
+    services:
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: tests-only
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-retries 20
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -25,7 +37,9 @@ jobs:
           pip install -r requirements-dev.txt
           pip install pip-audit
 
-      - name: Run tests
+      - name: Run tests on SQLite and MariaDB
+        env:
+          TRAINING_HUB_TEST_MARIADB_URL: mariadb://root:tests-only@127.0.0.1:3306
         run: python -m pytest -q
 
       - name: Audit Python dependencies

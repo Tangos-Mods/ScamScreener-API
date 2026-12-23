@@ -33,7 +33,7 @@
     {% set text %}
         Upload {{ result.upload_id }}: {{ result.inserted_cases|int_grouped }} new {{ "case" if result.inserted_cases == 1 else "cases" }}
         {%- if result.updated_cases %}, {{ result.updated_cases|int_grouped }} updated{% endif %}
-        {%- if result.skipped_rejected_cases %}, {{ result.skipped_rejected_cases|int_grouped }} skipped because a moderator rejected {{ "it" if result.skipped_rejected_cases == 1 else "them" }} before{% endif %}.
+        {%- if result.skipped_rejected_cases %}, {{ result.skipped_rejected_cases|int_grouped }} skipped because an admin rejected {{ "it" if result.skipped_rejected_cases == 1 else "them" }} before{% endif %}.
         {% if held %}{{ held|int_grouped }} {{ "case was" if held == 1 else "cases were" }} held back by the content filter.{% elif kept %}Thank you!{% endif %}
     {% endset %}
 {% endif %}

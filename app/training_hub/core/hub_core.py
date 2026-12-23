@@ -7,6 +7,7 @@ from .admin_ops import (
     _create_audit_log,
     _delete_rejected_training_case_content,
     _delete_training_case,
+    _short_admin_case_id,
     _update_training_case_label,
     _update_training_case_status,
 )
@@ -22,7 +23,7 @@ from .common import _now_utc_iso, _request_originates_from_internal_network
 from .data_exports import _process_next_data_export_request, _queue_user_data_export_request
 from .pipeline import _run_training_pipeline
 from .recovery import _create_backup_archive, _monitoring_snapshot, _restore_backup_archive, _run_retention_cleanup
-from .rendering import _render_account, _render_admin, _render_dashboard
+from .rendering import _case_list_query, _render_account, _render_admin, _render_dashboard
 from .session_auth import (
     _current_user_from_request,
     _new_csrf_token,

@@ -187,6 +187,6 @@ def test_a_scrub_rule_that_another_admin_just_added_is_reported(hub: Hub, monkey
 
     monkeypatch.setattr(sqlite3._ConnectionWrapper, "execute", _execute)
 
-    with pytest.raises(ValueError, match="already exists"):
+    with pytest.raises(ValueError, match="already looks for this"):
         content_scrubbing._create_content_scrub_rule(hub.settings.database_path, **rule)
     assert hub.scalar("SELECT COUNT(*) FROM content_scrub_rules") == 1

@@ -14,7 +14,9 @@
     </form>
 {% endmacro %}
 
-{% macro count(number, name) %}{{ number|int_grouped }} {{ name }}{{ "" if number == 1 else "s" }}{% endmacro %}
+{% macro shared(row) -%}
+    {% if row.upload_count %}{{ ui.amount(row.upload_count, "upload") }} with {{ ui.amount(row.case_count, "case") }}{% else %}no uploads{% endif %}
+{%- endmacro %}
 
 {% block title %}Training Hub Users{% endblock %}
 {% block page_title %}Users{% endblock %}
@@ -40,7 +42,7 @@
             <th scope="col">Name</th>
             <th scope="col">Role</th>
             <th scope="col" class="num wide-only">Uploads</th>
-            <th scope="col" class="num wide-only">Cases</th>
+            <th scope="col" class="num wide-only">Cases in uploads</th>
             <th scope="col" class="wide-only roomy-only">Last sign-in (UTC)</th>
             <th scope="col">Actions</th>
         </tr>
@@ -52,7 +54,7 @@
                 <td class="wide-only muted">{{ row.id }}</td>
                 <th scope="row">{{ row.username }}
                     <span class="sub">{{ row.email|e|replace("@", "@<wbr>"|safe) }}</span>
-                    <span class="narrow-only sub">No. {{ row.id }}, {{ count(row.upload_count, "upload") }}, {{ count(row.case_count, "case") }}</span>
+                    <span class="narrow-only sub">No. {{ row.id }}, {{ shared(row) }}</span>
                     <span class="tight-only sub">Last sign-in: {{ last_sign_in }}{% if row.last_login_at %} UTC{% endif %}</span>
                 </th>
                 <td>{% if row.is_admin == 1 %}{{ ui.chip("gold", "shield", "Admin") }}{% else %}{{ ui.chip("blue", "people", "Member") }}{% endif %}</td>
@@ -61,7 +63,7 @@
                 <td class="wide-only roomy-only nowrap">{{ last_sign_in }}</td>
                 <td class="ask-cell">
                     {% if row.id == current_user.id %}
-                        <p class="sub">This is you. Only another admin can change your role or delete you.</p>
+                        <p class="sub">This is you. Only another admin can change your role.</p>
                     {% else %}
                         {% set action, role_action = ("revoke", "Remove admin") if row.is_admin == 1 else ("grant", "Make admin") %}
                         {% set role_label %}{{ role_action }}<span class="visually-hidden"> {{ row.username }}</span>{% endset %}
@@ -76,7 +78,7 @@
                         {% endcall %}
                         {% set delete_label %}{{ ui.icon("trash") }}<span class="visually-hidden">Delete {{ row.username }}</span>{% endset %}
                         {% call ui.ask_first(delete_label, "/admin/users/" ~ row.id ~ "/delete", csrf_token, button="Delete account") %}
-                            <p><strong>Delete the account of {{ row.username }}?</strong> It belongs to {{ row.email }} and has {{ count(row.upload_count, "upload") }} and {{ count(row.case_count, "case") }}.</p>
+                            <p><strong>Delete the account of {{ row.username }}?</strong> It belongs to {{ row.email }} and has {{ shared(row) }}.</p>
                             <p>This cannot be undone. The uploads and cases go with it, and so do training bundles this person built and their entries in the audit log. Cases that somebody else uploaded too stay and wait for a review again. Cases held back by the content filter stay as well.</p>
                             <div>
                                 <label class="check"><input type="checkbox" name="confirm_delete" value="yes" required>Yes, delete this account</label>

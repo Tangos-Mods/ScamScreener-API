@@ -128,7 +128,8 @@ def _admin_cases(
     filter_query: str = "",
     sort_by: str = _ADMIN_CASE_SORT_DEFAULT_BY,
     sort_dir: str = _ADMIN_CASE_SORT_DEFAULT_DIR,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], int]:
+    """The cases to list and the number of all cases that match."""
     parsed_filter = _parse_admin_case_filter(filter_query)
     normalized_sort_by, normalized_sort_dir = _normalize_admin_case_sort(sort_by, sort_dir)
     conditions = ["c.content_deleted_at IS NULL"]
@@ -166,13 +167,20 @@ def _admin_cases(
             """,
             tuple(params),
         ).fetchall()
+        total = len(rows)
+        if total == ADMIN_CASE_LIST_LIMIT:
+            total = int(
+                connection.execute(
+                    f"SELECT COUNT(*) FROM training_cases c WHERE {where_clause}", tuple(params)
+                ).fetchone()[0]
+            )
     cases: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row)
         item["display_case_id"] = _short_admin_case_id(str(row["case_id"] or ""))
         item["mod_version"] = _admin_case_mod_version(str(row["source_user_agent"] or ""))
         cases.append(item)
-    return cases
+    return cases, total
 
 
 def _case_text_search_patterns(text: str) -> list[str]:
@@ -363,7 +371,7 @@ def _normalize_stage_results(raw_results: Any) -> list[dict[str, str]]:
                 {
                     "stage_id": str(stage_id or ""),
                     "outcome": str(outcome or ""),
-                    "score": str(score or ""),
+                    "score": "" if score is None else str(score),
                     "reason": str(reason or ""),
                 }
             )
@@ -508,7 +516,7 @@ def _update_training_case_status(
                 "case_id": case_id,
                 "status": current_status,
                 "changed": False,
-                "notice": f"Case {case_id} is already {normalized_status}.",
+                "notice": f"Case {_short_admin_case_id(case_id)} is already {normalized_status}.",
             }
 
         if current_status != "submitted":
@@ -530,7 +538,7 @@ def _update_training_case_status(
             "case_id": case_id,
             "status": normalized_status,
             "changed": True,
-            "notice": f"{normalized_status.capitalize()} case {case_id}.",
+            "notice": f"{normalized_status.capitalize()} case {_short_admin_case_id(case_id)}.",
         }
 
     return sqlite3.run_in_transaction(database_path, _update)
@@ -562,7 +570,7 @@ def _update_training_case_label(
                 "case_id": case_id,
                 "label": current_label,
                 "changed": False,
-                "notice": f"Case {case_id} is already marked {normalized_label}.",
+                "notice": f"Case {_short_admin_case_id(case_id)} is already marked as {normalized_label}.",
             }
 
         connection.execute(
@@ -574,7 +582,7 @@ def _update_training_case_label(
             "case_id": case_id,
             "label": normalized_label,
             "changed": True,
-            "notice": f"Marked case {case_id} as {normalized_label}.",
+            "notice": f"Marked case {_short_admin_case_id(case_id)} as {normalized_label}.",
         }
 
     return sqlite3.run_in_transaction(database_path, _update)

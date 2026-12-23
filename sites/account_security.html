@@ -26,6 +26,7 @@
     <div class="main-column stack">
         <section class="card" aria-labelledby="sign-in-title">
             <h2 id="sign-in-title">How you sign in</h2>
+            <p class="about">Your account on this hub is {{ current_user.username }}, {{ current_user.email }}.</p>
             {% if linked %}
                 <ul class="sign-ins">
                     {% for row in linked_external_identities %}
@@ -43,10 +44,10 @@
                 <p class="about">No sign-in is linked to this account.</p>
             {% endif %}
             {% if offered %}
-                <p class="about">This hub offers {{ offered|join(" and ") }}.{% if others %} To link {{ others }}{% if linked %} too{% endif %}, sign out and sign in with it once. That account has to be approved here and use the same email address, {{ current_user.email }}.{% endif %}</p>
+                <p class="about">This hub offers {{ offered|join(" and ") }}.{% if others %} To link {{ others }}{% if linked %} too{% endif %}, sign out and sign in with it once. That account has to be approved here and use the same email address.{% endif %}</p>
             {% endif %}
         </section>
-        <div class="columns even">
+        <div class="columns same-height">
             <section class="card" aria-labelledby="stay-title">
                 <h2 id="stay-title">Staying signed in</h2>
                 <p class="about">After you sign in, a cookie from this hub keeps this device signed in. <a href="/account/sessions">Sessions</a> lists all your devices, and you can sign them out there.</p>

@@ -526,14 +526,15 @@ def test_a_case_with_numbers_out_of_range_can_still_be_opened(hub: Hub) -> None:
 def test_case_search_finds_the_text_as_written(hub: Hub, search: str) -> None:
     _upload(hub, case_payload("case-1", "GRÜSSE vom Händler, 100% legit a_b"), case_payload("case-2", "nothing here 100 axb"))
 
-    assert [case["case_id"] for case in _admin_cases(hub.settings.database_path, search)] == ["case-1"]
+    cases, _ = _admin_cases(hub.settings.database_path, search)
+    assert [case["case_id"] for case in cases] == ["case-1"]
 
 
 def test_case_search_treats_wildcards_as_text(hub: Hub) -> None:
     _upload(hub, case_payload("case-1", "plain text"))
 
-    assert _admin_cases(hub.settings.database_path, "%") == []
-    assert _admin_cases(hub.settings.database_path, "p_ain") == []
+    assert _admin_cases(hub.settings.database_path, "%") == ([], 0)
+    assert _admin_cases(hub.settings.database_path, "p_ain") == ([], 0)
 
 
 def test_scrub_rule_counters_only_count_stored_uploads(hub: Hub) -> None:

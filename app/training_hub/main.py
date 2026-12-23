@@ -33,7 +33,7 @@ from .core.hub_core import (
     _process_next_data_export_request,
     _run_retention_cleanup,
 )
-from .core.common import _format_day_time, _format_device_name, _format_file_size, _format_integer_grouped, _format_utc_timestamp
+from .core.common import _format_day_time, _format_device_name, _format_file_size, _format_integer_grouped
 from .core.data_exports import _fail_interrupted_data_export_requests
 from .core.mfa import _user_requires_admin_mfa_setup
 from .core.storage_fs import _clear_temp_dir
@@ -196,7 +196,6 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=sorted(settings.allowed_hosts))
     app.state.settings = settings
     app.state.templates = Jinja2Templates(directory=str(base_dir / "sites"))
-    app.state.templates.env.filters["datetime_utc"] = _format_utc_timestamp
     app.state.templates.env.filters["day_time"] = _format_day_time
     app.state.templates.env.filters["device_name"] = _format_device_name
     app.state.templates.env.filters["file_size"] = _format_file_size

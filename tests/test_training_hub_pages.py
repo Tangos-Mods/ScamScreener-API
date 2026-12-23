@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 import re
 from dataclasses import replace
@@ -9,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.training_hub.config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TrainingHubSettings
-from app.training_hub.core import common, rendering
+from app.training_hub.core import admin_ops, common, rendering
 from app.training_hub.core.access_policies import ACCESS_POLICY_DISABLE_SIGNUP, _access_policies, _set_access_policy
 from app.training_hub.core.account_ops import _delete_user_account
 from app.training_hub.core.admin_ops import _admin_audit_logs
@@ -105,8 +106,8 @@ def _upload(client: TestClient, *cases: dict[str, object], payload: bytes | None
     )
 
 
-def _listed_cases(html: str) -> list[str]:
-    return re.findall(r'<a href="/admin/cases/\d+">([^<]+)</a>', html)
+def _listed_cases(page: str) -> list[str]:
+    return re.findall(r'<a href="/admin/cases/\d+[^"]*">([^<]+)</a>', page)
 
 
 def test_visitors_see_the_landing_page_with_real_numbers(visitor: TestClient, member: TestClient) -> None:
@@ -162,7 +163,7 @@ def test_upload_page_says_when_the_content_filter_held_cases_back(
     assert "0 of 1 case accepted" in response.text
 
 
-def test_upload_page_does_not_count_cases_a_moderator_rejected_before(
+def test_upload_page_does_not_count_cases_an_admin_rejected_before(
     settings: TrainingHubSettings, member: TestClient, admin: TestClient
 ) -> None:
     _upload(member, _case("case-a", "hello"))
@@ -172,7 +173,7 @@ def test_upload_page_does_not_count_cases_a_moderator_rejected_before(
     mixed = _upload(member, _case("case-a", "hello again"), _case("case-b", "hi")).text
     assert 'data-state="held"' in mixed
     assert "1 of 2 cases accepted" in mixed
-    assert "1 skipped because a moderator rejected it before" in mixed
+    assert "1 skipped because an admin rejected it before" in mixed
     assert "Thank you!" in mixed
 
     nothing_new = _upload(member, _case("case-a", "hello once more")).text
@@ -284,6 +285,119 @@ def test_case_list_keeps_the_filter_in_its_links(admin: TestClient) -> None:
     assert "/admin/cases?status=approved&label=&filter=%3Ccoins%3E&sort_by=status&sort_dir=asc" in links
     assert "/admin/cases?status=submitted&label=&filter=%3Ccoins%3E&sort_by=status&sort_dir=desc" in links
     assert "/admin/cases?status=submitted&label=&filter=%3Ccoins%3E&sort_by=updated&sort_dir=desc" in links
+
+
+def test_the_way_back_leads_to_the_same_case_list(admin: TestClient) -> None:
+    _upload(admin, *[_case(f"case-{name}", "free coins") for name in "abcd"], _case("case-e", "free coins", "safe"))
+    wanted = "/admin/cases?status=submitted&label=risk&filter=coins&sort_by=case_id&sort_dir=asc"
+
+    def shown(response) -> list[str]:
+        assert response.status_code == 303
+        page = admin.get(response.headers["location"]).text
+        assert 'class="notice notice-ok"' in page
+        assert re.search(r'aria-sort="ascending">\s*<a[^>]*>Case<', page)
+        return _listed_cases(page)
+
+    page = admin.get(wanted).text
+    assert _listed_cases(page) == ["case-a", "case-b", "case-c", "case-d"]
+
+    (form,) = _forms(page, "/admin/cases/1/delete")
+    assert shown(admin.post(_action(form), data=_hidden_fields(form))) == ["case-b", "case-c", "case-d"]
+
+    page = admin.get(html.unescape(re.search(r'<a href="([^"]+)">case-b</a>', page)[1])).text
+    (form,) = _forms(page, "/admin/cases/2/label")
+    page = admin.get(admin.post(_action(form), data=_hidden_fields(form)).headers["location"]).text
+    form = _forms(page, "/admin/cases/2/status")[0]
+    page = admin.get(admin.post(_action(form), data=_hidden_fields(form)).headers["location"]).text
+
+    ways_back = [html.unescape(link) for link in re.findall(r'href="(/admin/cases\?[^"]*)"', page)]
+    assert ways_back == [wanted, wanted]
+
+    (form,) = _forms(page, "/admin/cases/2/delete")
+    assert shown(admin.post(_action(form), data=_hidden_fields(form))) == ["case-c", "case-d"]
+
+
+def test_cases_of_an_unfiltered_list_have_short_addresses(admin: TestClient) -> None:
+    _upload(admin, _case("case-a", "hello"))
+
+    assert '<a href="/admin/cases/1">case-a</a>' in admin.get("/admin/cases").text
+    assert '<a class="back" href="/admin/cases">' in admin.get("/admin/cases/1").text
+
+
+def test_case_list_says_how_many_cases_match(admin: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(admin_ops, "ADMIN_CASE_LIST_LIMIT", 2)
+    _upload(admin, _case("case-a", "free coins"), _case("case-b", "free coins"), _case("case-c", "hello"))
+
+    everything = _text(admin.get("/admin/cases").text)
+    assert "The first 2 of 3 cases are listed. Sort, search or filter to see others." in everything
+    assert "2 cases" in _text(re.search(r'<p class="list-end".*?</p>', admin.get("/admin/cases?filter=coins").text)[0])
+
+
+def test_case_list_offers_the_order_as_links(admin: TestClient) -> None:
+    _upload(admin, _case("case-a", "hello"))
+
+    def order(query: str) -> list[tuple[str, str]]:
+        page = admin.get(f"/admin/cases?status=submitted&{query}").text
+        nav = re.search(r'<nav class="pills" aria-label="Order">.*?</nav>', page, re.S)[0]
+        assert nav.count("status=submitted") == nav.count("<a ")
+        return re.findall(r'<a [^>]*?( aria-current="true")?>([^<]+)</a>', nav)
+
+    assert order("") == [(' aria-current="true"', "Newest"), ("", "Oldest")]
+    assert order("sort_by=updated&sort_dir=asc") == [("", "Newest"), (' aria-current="true"', "Oldest")]
+    assert order("sort_by=status&sort_dir=asc") == [("", "Newest"), ("", "Oldest")]
+
+
+def test_an_empty_list_of_rejected_cases_says_where_they_went(settings: TrainingHubSettings, admin: TestClient) -> None:
+    _upload(admin, _case("case-a", "hello"))
+    _set_case_status(settings, "case-a", "rejected")
+    explanation = "Once the content of a rejected case is deleted, only its ID is kept."
+    assert explanation not in admin.get("/admin/cases?status=rejected").text
+
+    _post(admin, "/admin/cases/rejected/delete")
+
+    assert explanation in admin.get("/admin/cases?status=rejected").text
+    assert explanation not in admin.get("/admin/cases?status=approved").text
+
+
+def test_the_question_before_a_deletion_cuts_long_case_ids(admin: TestClient) -> None:
+    _upload(admin, _case("W" * 128, "hello"))
+
+    (form,) = _forms(admin.get("/admin/cases").text, "/admin/cases/1/delete")
+
+    assert f"Delete case {'W' * 23}…?" in form
+    assert "W" * 24 not in form
+
+
+def test_messages_name_a_case_like_the_list_and_the_audit_log_has_its_full_id(
+    settings: TrainingHubSettings, admin: TestClient
+) -> None:
+    full_id = "case_112d4095-6b0f-4f3e-9a53-0a4f4f1f7d10-review-21"
+    _upload(admin, _case(full_id, "hello"))
+    (short_id,) = _listed_cases(admin.get("/admin/cases").text)
+    assert short_id != full_id
+
+    for action, message in [
+        ("/admin/cases/1/status", f"Approved case {short_id}."),
+        ("/admin/cases/1/label", f"Marked case {short_id} as safe."),
+        ("/admin/cases/1/delete", f"Deleted case {short_id}."),
+    ]:
+        form = _forms(admin.get("/admin/cases/1").text, action)[0]
+        page = admin.get(admin.post(_action(form), data=_hidden_fields(form)).headers["location"]).text
+        assert message in page
+        assert _admin_audit_logs(settings.database_path)[0]["details"] == message.replace(short_id, full_id)
+
+
+def test_a_score_of_zero_is_a_score(admin: TestClient) -> None:
+    case = _case("case-a", "hello")
+    case["observedPipeline"] = {
+        "scoreAtCapture": 0,
+        "stageResults": [{"stageId": "stage.rule", "outcome": "pass", "score": 0}, {"stageId": "stage.trend"}],
+    }
+    _upload(admin, case)
+
+    page = admin.get("/admin/cases/1").text
+
+    assert re.findall(r'<td class="num"><strong>([^<]*)</strong></td>', page) == ["0", "-"]
 
 
 def test_wrong_address_shows_a_page_and_the_api_keeps_json(visitor: TestClient) -> None:
@@ -493,7 +607,7 @@ def test_every_signed_in_page_names_the_account(member: TestClient) -> None:
     menu = member.get("/account/sessions").text.partition('class="side-user"')[2]
 
     assert ">mia</strong>" in menu
-    assert ">mia@example.com<" in menu
+    assert "Your account on this hub is mia, mia@example.com." in member.get("/account/security").text
 
 
 def test_security_page_says_why_the_admin_pages_are_locked(settings: TrainingHubSettings, admin: TestClient) -> None:
@@ -571,8 +685,8 @@ def test_wrong_confirmation_keeps_only_that_question_open(member: TestClient, pa
 def test_questions_have_a_name_and_errors_belong_to_their_field(member: TestClient) -> None:
     _upload(member, _case("case-a", "hello"))
 
-    assert 'role="group" aria-label="Delete upload 1?"' in member.get("/dashboard/uploads").text
-    assert 'role="group" aria-label="Delete your account?"' in member.get("/account/privacy").text
+    assert 'class="ask-box" aria-label="Delete upload 1?"' in member.get("/dashboard/uploads").text
+    assert 'class="form" aria-label="Delete your account?"' in member.get("/account/privacy").text
 
     refused = _post(member, "/account/privacy/data/purge", confirmation="erase it").text
     assert refused.count('aria-invalid="true" aria-describedby="question-error"') == 1
@@ -656,16 +770,14 @@ def test_admin_overview_starts_with_the_cases_that_wait(settings: TrainingHubSet
 
 def test_admin_overview_warns_about_failed_sign_ins(settings: TrainingHubSettings, admin: TestClient) -> None:
     _log_action(settings, "auth.login.failed", settings.security_alert_failed_login_threshold - 1)
-    _log_action(settings, "auth.password.reset.requested", 1)
     page = _text(admin.get("/admin").text)
-    assert "All quiet" in page
-    assert "9 failed sign-ins, 0 failed MFA checks and 1 password reset from the last 15 minutes" in page
+    assert "All quiet 9 failed sign-ins in the last 15 minutes." in page
 
-    _log_action(settings, "auth.login.locked", 1)
+    _log_action(settings, "auth.login.failed", 1)
     page = _text(admin.get("/admin").text)
     assert "All quiet" not in page
-    assert "Many failed sign-ins" in page
-    assert "10 failed sign-ins, 0 failed MFA checks and 1 password reset from the last 15 minutes" in page
+    # One address gets no more entries than the warning needs, so there can have been more.
+    assert "Many failed sign-ins At least 10 in the last 15 minutes." in page
 
 
 def test_admin_overview_offers_the_quarantine_only_when_it_holds_cases(
@@ -706,17 +818,58 @@ def test_admin_overview_says_what_the_retention_run_deletes(settings: TrainingHu
     assert re.findall(r"(\d+) days", form.group()) == [str(count) for count in days.values()]
 
 
-@pytest.mark.parametrize("action", ["/admin/train", "/admin/retention/run", "/admin/cases/rejected/delete"])
-def test_admin_overview_actions_answer_with_the_overview(admin: TestClient, action: str) -> None:
-    page = admin.get("/admin").text
-    token = re.search(rf'action="{action}".*?name="csrf_token" value="([^"]+)"', page, re.S)
-    assert token
+@pytest.mark.parametrize(
+    ("page", "action", "lands_on"),
+    [
+        ("/admin", "/admin/train", "/admin/runs"),
+        ("/admin/runs", "/admin/train", "/admin/runs"),
+        ("/admin", "/admin/retention/run", "/admin"),
+        ("/admin/system", "/admin/retention/run", "/admin/system"),
+        ("/admin", "/admin/cases/rejected/delete", "/admin"),
+    ],
+)
+def test_reloading_after_an_admin_action_does_not_repeat_it(
+    admin: TestClient, page: str, action: str, lands_on: str
+) -> None:
+    (form,) = _forms(admin.get(page).text, action)
 
-    response = admin.post(action, data={"csrf_token": token.group(1)})
+    response = admin.post(action, data=_hidden_fields(form))
 
-    assert response.status_code == 200
-    assert "<h1>Admin overview</h1>" in response.text
-    assert 'class="notice' in response.text
+    assert response.status_code == 303
+    assert response.headers["location"].split("?")[0] == lands_on
+    assert 'class="notice' in admin.get(response.headers["location"]).text
+
+
+def test_retention_only_goes_back_to_pages_that_offer_it(admin: TestClient) -> None:
+    response = _post(admin, "/admin/retention/run", return_to="https://example.org/")
+
+    assert response.headers["location"].startswith("/admin?notice=")
+
+
+def test_a_new_bundle_shows_up_in_the_list_of_runs(admin: TestClient) -> None:
+    failed = admin.get(_post(admin, "/admin/train").headers["location"]).text
+    assert "No accepted uploads available for training." in failed
+    assert "No bundles yet" in failed
+
+    _upload(admin, _case("case-a", "hello"))
+    built = admin.get(_post(admin, "/admin/train").headers["location"]).text
+    assert "Training bundle built successfully." in built
+    assert 'href="/admin/runs/1/bundle"' in built
+
+
+def test_deleting_rejected_cases_says_how_many_it_were(settings: TrainingHubSettings, admin: TestClient) -> None:
+    def delete() -> str:
+        return admin.get(_post(admin, "/admin/cases/rejected/delete").headers["location"]).text
+
+    assert "No rejected case has content left to delete." in delete()
+
+    _upload(admin, _case("case-a", "one"), _case("case-b", "two"), _case("case-c", "three"))
+    _set_case_status(settings, "case-a", "rejected")
+    assert "Deleted the content of 1 rejected case." in delete()
+
+    _set_case_status(settings, "case-b", "rejected")
+    _set_case_status(settings, "case-c", "rejected")
+    assert "Deleted the content of 2 rejected cases." in delete()
 
 
 def test_run_list_offers_a_download_only_for_built_bundles(settings: TrainingHubSettings, admin: TestClient) -> None:
@@ -781,16 +934,34 @@ def test_live_metrics_page_shows_failed_sign_ins_and_the_monitoring_addresses(
     _log_action(settings, "auth.login.failed", 2)
     page = admin.get("/admin/analytics/metrics").text
     assert "Checks No alerts Audit log, last 15 minutes. Failed sign-ins 2" in _text(page)
-    assert "Failed MFA checks 0 Password resets 0" in _text(page)
     assert 'href="/api/v1/health"' in page
     assert 'href="/api/v1/metrics"' in page
 
-    _log_action(settings, "auth.mfa.failed", settings.security_alert_mfa_failed_threshold)
+    _log_action(settings, "auth.login.failed", settings.security_alert_failed_login_threshold)
     assert "Checks Alert Audit log" in _text(admin.get("/admin/analytics/metrics").text)
 
 
-def _forms(html: str, action: str) -> list[str]:
-    return [form for form in re.findall(r"<form.*?</form>", html, re.S) if f'action="{action}"' in form]
+def test_live_metrics_say_when_the_marketguard_api_does_not_answer(settings: TrainingHubSettings) -> None:
+    def warning(site: TrainingHubSettings, name: str) -> str:
+        page = _signed_in(site, username=name, is_admin=True).get("/admin/analytics/metrics").text
+        snapshot = json.loads(re.search(r"data-initial-snapshot='([^']*)'", page)[1])
+        chip = re.search(r'<span class="chip chip-red" data-api-down( hidden)?>.*?</span>', page, re.S)
+        assert "MarketGuard API: no answer" in chip[0]
+        assert snapshot["apiAnswers"] is bool(chip[1])
+        return chip[0]
+
+    assert " hidden" in warning(settings, "one")
+    # Nothing listens on this port.
+    assert " hidden" not in warning(replace(settings, internal_api_metrics_url="http://127.0.0.1:9/metrics"), "two")
+
+
+def _forms(page: str, action: str) -> list[str]:
+    wanted = re.compile(rf'action="{re.escape(action)}(\?[^"]*)?"')
+    return [form for form in re.findall(r"<form.*?</form>", page, re.S) if wanted.search(form)]
+
+
+def _action(form: str) -> str:
+    return html.unescape(re.search(r'action="([^"]+)"', form)[1])
 
 
 def _hidden_fields(form: str) -> dict[str, str]:
@@ -822,10 +993,8 @@ def test_access_switches_are_on_while_something_is_allowed(
         checked, fields = _access_switch(page, policy_key)
         assert (checked, fields["enabled"]) == (shown, sent)
 
-        response = admin.post("/admin/users/access-policy", data=fields)
+        page = admin.get(admin.post("/admin/users/access-policy", data=fields).headers["location"]).text
 
-        assert response.status_code == 200
-        page = response.text
         assert message in page
         assert _admin_audit_logs(settings.database_path)[0]["details"] == message
         policies = _access_policies(settings.database_path)
@@ -863,11 +1032,18 @@ def test_the_admin_role_is_given_and_taken_away(
     action = f"/admin/users/{_user_ids(settings)['mia']}/admin"
     page = admin.get("/admin/users").text
 
-    for sent, message in [("grant", "Granted admin to mia."), ("revoke", "Revoked admin from mia.")]:
+    for sent, message, audited in [
+        ("grant", "The admin role was given.", "Granted admin to mia."),
+        ("revoke", "The admin role was taken away.", "Revoked admin from mia."),
+    ]:
         (form,) = _forms(page, action)
         assert _hidden_fields(form)["action"] == sent
-        page = admin.post(action, data=_hidden_fields(form)).text
+        location = admin.post(action, data=_hidden_fields(form)).headers["location"]
+        # The server logs addresses, so they must not name anybody.
+        assert "mia" not in location
+        page = admin.get(location).text
         assert message in page
+        assert _admin_audit_logs(settings.database_path)[0]["details"] == audited
 
     assert member.get("/dashboard").headers["location"] == "/login"
 
@@ -880,16 +1056,34 @@ def test_deleting_an_account_needs_the_tick(
 
     (form,) = _forms(admin.get("/admin/users").text, action)
 
-    assert "mia@example.com and has 1 upload and 2 cases." in form
+    assert "mia@example.com and has 1 upload with 2 cases." in form
     assert '<input type="checkbox" name="confirm_delete" value="yes" required>' in form
     assert admin.post(action, data=_hidden_fields(form)).status_code == 400
     assert "mia" in _user_ids(settings)
 
-    response = admin.post(action, data={**_hidden_fields(form), "confirm_delete": "yes"})
+    location = admin.post(action, data={**_hidden_fields(form), "confirm_delete": "yes"}).headers["location"]
 
-    assert response.status_code == 200
-    assert "Deleted user mia." in response.text
+    assert "mia" not in location
+    assert "The account was deleted." in admin.get(location).text
     assert "mia" not in _user_ids(settings)
+
+
+def test_an_account_with_a_running_export_cannot_be_deleted(
+    settings: TrainingHubSettings, admin: TestClient, member: TestClient
+) -> None:
+    mia = _user_ids(settings)["mia"]
+    with sqlite3.connect(settings.database_path) as connection:
+        connection.execute(
+            "INSERT INTO data_export_requests (created_at, user_id, requested_email, status) VALUES (?, ?, ?, ?)",
+            ("2026-01-01T00:00:00Z", mia, "mia@example.com", "pending"),
+        )
+        connection.commit()
+
+    response = _post(admin, f"/admin/users/{mia}/delete", confirm_delete="yes")
+
+    assert response.status_code == 409
+    assert "A data export of this account is still running. Try again when it is finished." in response.text
+    assert "mia" in _user_ids(settings)
 
 
 @pytest.mark.parametrize("smtp_host", ["", "smtp.example.com"])
@@ -943,7 +1137,46 @@ def test_content_filter_rules_are_added_and_deleted(admin: TestClient) -> None:
     (form,) = _forms(page, "/admin/scrub-rules/1/delete")
     assert "Delete rule 1?" in form
     page = admin.post("/admin/scrub-rules/1/delete", data=_hidden_fields(form), follow_redirects=True).text
+    assert "Rule deleted." in page
     assert "No rules yet" in page
+
+    gone = admin.post("/admin/scrub-rules/1/delete", data=_hidden_fields(form))
+    assert gone.status_code == 404
+    assert "This rule does not exist any more." in gone.text
+
+
+def test_a_refused_filter_rule_can_be_corrected(settings: TrainingHubSettings, admin: TestClient) -> None:
+    rule = {"pattern_text": '(free "coins"', "match_mode": "ends_with", "use_regex": "1"}
+
+    response = _post(admin, "/admin/scrub-rules", **rule)
+
+    assert response.status_code == 400
+    (form,) = _forms(response.text, "/admin/scrub-rules")
+    field = re.search(r'<input id="pattern_text"[^>]*>', form)[0]
+    assert 'value="(free &#34;coins&#34;"' in field
+    assert 'aria-invalid="true"' in field and 'aria-describedby="pattern-error pattern-hint"' in field
+    assert re.search(r'<p class="field-error" id="pattern-error" role="alert">This is not a valid expression: ', form)
+    assert '<option value="ends_with" selected>' in form and form.count(" selected") == 1
+    assert re.search(r'name="use_regex" value="1"[^>]* checked>', form)
+
+    fresh = admin.get("/admin/scrub-rules").text
+    assert "pattern-error" not in fresh and "aria-invalid" not in fresh and " checked>" not in fresh
+
+
+def test_reasons_against_a_filter_rule_are_plain_sentences(settings: TrainingHubSettings, admin: TestClient) -> None:
+    def refused(pattern: str, **fields: str) -> str:
+        response = _post(admin, "/admin/scrub-rules", pattern_text=pattern, match_mode="contains", **fields)
+        assert response.status_code == 400
+        return re.search(r'id="pattern-error" role="alert">([^<]+)<', response.text)[1]
+
+    assert refused("  ") == "Enter the text to look for."
+    assert refused("x" * 257) == "The text can have up to 256 characters."
+    assert refused("a\x01b") == "The text has characters that cannot be used."
+    assert refused("x*", use_regex="1") == "This expression would match every text, even an empty one."
+    assert "Rule added." in admin.get(
+        _post(admin, "/admin/scrub-rules", pattern_text="spam", match_mode="contains").headers["location"]
+    ).text
+    assert refused("spam") == "Rule 1 already looks for this."
 
 
 def test_content_filter_shows_what_was_held_back(settings: TrainingHubSettings, admin: TestClient) -> None:
@@ -993,7 +1226,7 @@ def test_backup_from_the_system_page_can_be_restored_there(
         "/admin/backups/restore", data=_hidden_fields(restore), files={"backup_file": ("backup.tar.gz", backup)}
     )
 
-    assert "Backup restore completed successfully." in response.text
+    assert "The backup was restored." in admin.get(response.headers["location"]).text
     assert "mia" in _user_ids(settings)
 
 
@@ -1017,12 +1250,31 @@ def test_retention_names_the_limits_before_it_deletes(settings: TrainingHubSetti
             "Training runs and bundles": "22 days",
             "Audit log entries": "33 days",
             "Ended sessions": "44 days",
-            "Backup files on the server": "55 days",
+            "Leftover backup files": "55 days",
             "Codes and links for signing in": "66 days",
             "Counters for rate limits": "77 days",
         }
-    assert admin.post("/admin/retention/run", data=_hidden_fields(form)).status_code == 200
+    assert admin.post("/admin/retention/run", data=_hidden_fields(form)).status_code == 303
     assert _admin_audit_logs(settings.database_path)[0]["action"] == "retention.cleanup.completed"
+
+
+def test_retention_says_what_it_deleted(settings: TrainingHubSettings, admin: TestClient, member: TestClient) -> None:
+    def run() -> str:
+        return admin.get(_post(admin, "/admin/retention/run").headers["location"]).text
+
+    assert "No uploads, bundles, sessions, backups or audit log entries were old enough to delete." in run()
+
+    _upload(member, _case("case-a", "hello"))
+    _upload(member, _case("case-b", "hello"))
+    with sqlite3.connect(settings.database_path) as connection:
+        connection.execute("UPDATE uploads SET created_at = '2020-01-01T00:00:00Z'")
+        connection.execute("UPDATE sessions SET revoked_at = '2020-01-01T00:00:00Z' WHERE user_id = 2")
+        connection.commit()
+
+    assert "Old data deleted: 2 uploads, 1 session." in run()
+    # The audit log has every number.
+    details = _admin_audit_logs(settings.database_path)[0]["details"]
+    assert "Sessions: 1," in details and "Uploads: 2, Bundles: 0" in details and "Rate-limit rows: 0" in details
 
 
 def test_audit_log_shows_text_as_text_and_leaves_no_gaps(settings: TrainingHubSettings, admin: TestClient) -> None:

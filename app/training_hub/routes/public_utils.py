@@ -4,7 +4,7 @@ import html
 import logging
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, urlencode
 
 from fastapi import HTTPException, Path as PathParameter, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -39,6 +39,14 @@ def same_site_redirect(url: str) -> HTMLResponse:
         f'<link rel="stylesheet" href="{_HUB_CSS}"></head>'
         f'<body><a class="btn btn-gold passing" href="{target}">Continue</a></body></html>'
     )
+
+
+def redirect_with_message(path: str, **message: str) -> RedirectResponse:
+    """Answer a sent form with a page and its message. Reloading that page does not send the form again.
+
+    The message becomes part of an address, and the server logs addresses: it must not name anybody.
+    """
+    return RedirectResponse(url=f"{path}?{urlencode(message)}", status_code=303)
 
 
 def require_admin(request: Request) -> tuple[Any, RedirectResponse | None]:

@@ -15,7 +15,7 @@ from ..core.rendering import _render_admin
 from ..core.session_auth import _current_user_from_request
 from ..http.live_api_metrics import live_api_metrics_snapshot, merge_live_api_metrics_snapshots
 from ..http.persistent_api_metrics import combine_live_and_persistent_api_metrics
-
+from .public_utils import require_admin as _require_admin
 
 _STREAM_ACCESS_CHECK_SECONDS = 15
 
@@ -59,8 +59,9 @@ async def _combined_live_api_metrics_snapshot(app: FastAPI, settings: TrainingHu
         except Exception:
             persistent_snapshot = None
 
-    return combine_live_and_persistent_api_metrics(merged_live_snapshot, persistent_snapshot)
-from .public_utils import require_admin as _require_admin
+    snapshot = combine_live_and_persistent_api_metrics(merged_live_snapshot, persistent_snapshot)
+    snapshot["apiAnswers"] = remote_snapshot is not None or not internal_api_metrics_url
+    return snapshot
 
 
 def register_admin_analytics_routes(app: FastAPI, settings: TrainingHubSettings) -> None:

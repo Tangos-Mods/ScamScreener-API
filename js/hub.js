@@ -54,14 +54,6 @@
         }
     });
 
-    // Sort list on small screens, its options hold addresses
-    const sortSelect = document.querySelector("select[data-go]");
-    if (sortSelect) {
-        sortSelect.addEventListener("change", function () {
-            window.location.assign(sortSelect.value);
-        });
-    }
-
     // Upload box
     const box = document.querySelector("form.drop");
     if (!box) {

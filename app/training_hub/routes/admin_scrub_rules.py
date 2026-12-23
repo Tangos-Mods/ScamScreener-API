@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from urllib.parse import quote_plus
-
 from fastapi import FastAPI, Form, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 
 from ..config.settings import TrainingHubSettings
 from ..core.hub_core import (
@@ -14,7 +12,12 @@ from ..core.hub_core import (
     _render_admin,
     _validate_csrf_token,
 )
-from .public_utils import RowId, request_meta as _request_meta, require_admin as _require_admin
+from .public_utils import (
+    RowId,
+    redirect_with_message as _redirect_with_message,
+    request_meta as _request_meta,
+    require_admin as _require_admin,
+)
 
 
 def register_admin_scrub_rule_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
@@ -47,6 +50,7 @@ def register_admin_scrub_rule_routes(app: FastAPI, settings: TrainingHubSettings
             return redirect
         _validate_csrf_token(request, csrf_token)
 
+        is_regex = str(use_regex or "").strip().lower() in {"1", "true", "yes", "on"}
         try:
             created_rule = await run_in_threadpool(
                 _create_content_scrub_rule,
@@ -54,7 +58,7 @@ def register_admin_scrub_rule_routes(app: FastAPI, settings: TrainingHubSettings
                 actor_user_id=int(user["id"]),
                 pattern_text=pattern_text,
                 match_mode=match_mode,
-                use_regex=str(use_regex or "").strip().lower() in {"1", "true", "yes", "on"},
+                use_regex=is_regex,
             )
         except ValueError as exc:
             return await run_in_threadpool(
@@ -63,9 +67,16 @@ def register_admin_scrub_rule_routes(app: FastAPI, settings: TrainingHubSettings
                 templates=app.state.templates,
                 settings=settings,
                 user=user,
-                error=str(exc),
                 status_code=400,
                 page="scrub_rules",
+                extra_context={
+                    "new_rule": {
+                        "pattern_text": pattern_text,
+                        "match_mode": match_mode,
+                        "use_regex": is_regex,
+                        "error": str(exc),
+                    }
+                },
             )
 
         source_ip, user_agent = _request_meta(request, settings)
@@ -84,7 +95,7 @@ def register_admin_scrub_rule_routes(app: FastAPI, settings: TrainingHubSettings
             source_ip=source_ip,
             user_agent=user_agent,
         )
-        return RedirectResponse(url=f"/admin/scrub-rules?notice={quote_plus(details)}", status_code=303)
+        return _redirect_with_message("/admin/scrub-rules", notice="Rule added.")
 
     @app.post("/admin/scrub-rules/{rule_id}/delete", response_class=HTMLResponse)
     async def admin_delete_scrub_rule(request: Request, rule_id: RowId, csrf_token: str = Form(...)):
@@ -101,7 +112,7 @@ def register_admin_scrub_rule_routes(app: FastAPI, settings: TrainingHubSettings
                 templates=app.state.templates,
                 settings=settings,
                 user=user,
-                error="Content scrub rule not found.",
+                error="This rule does not exist any more.",
                 status_code=404,
                 page="scrub_rules",
             )
@@ -122,4 +133,4 @@ def register_admin_scrub_rule_routes(app: FastAPI, settings: TrainingHubSettings
             source_ip=source_ip,
             user_agent=user_agent,
         )
-        return RedirectResponse(url=f"/admin/scrub-rules?notice={quote_plus(details)}", status_code=303)
+        return _redirect_with_message("/admin/scrub-rules", notice="Rule deleted.")

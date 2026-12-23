@@ -8,10 +8,6 @@
     {%- else %}{{ ui.chip("grey", "clock", status|capitalize) }}{% endif %}
 {%- endmacro %}
 
-{% macro amount(number, word) -%}
-    {{ number|int_grouped }} {{ word }}{{ "s" if number != 1 }}
-{%- endmacro %}
-
 {% block title %}Training Hub Runs{% endblock %}
 {% block page_title %}Training runs{% endblock %}
 {% block page_intro %}Each run packs the cases into one file, the bundle that ScamScreener is trained with. Rejected and deleted cases stay out, cases that nobody has reviewed yet are in.{% endblock %}
@@ -26,7 +22,7 @@
 <section class="card" aria-labelledby="runs-title">
     <div class="card-head">
         <h2 id="runs-title">Bundles</h2>
-        {% if runs %}<span class="muted">{{ amount(run_count, "run") }}</span>{% endif %}
+        {% if runs %}<span class="muted">{{ ui.amount(run_count, "run") }}</span>{% endif %}
     </div>
     {% if runs %}
         <table class="list">
@@ -50,7 +46,7 @@
                         <span class="wide-only nowrap">{{ day }}, {{ time }}</span>
                         <span class="narrow-only nowrap">{{ day }}<span class="sub">{{ time }}, No. {{ row.id }}</span><span class="sub">by {{ row.started_by }}</span></span>
                     </th>
-                    <td>{{ state_chip(row.status) }}<span class="narrow-only sub">{{ amount(row.case_count, "case") }}</span><span class="narrow-only sub">{{ amount(row.upload_count, "upload") }}</span></td>
+                    <td>{{ state_chip(row.status) }}<span class="narrow-only sub">{{ ui.amount(row.case_count, "case") }}</span><span class="narrow-only sub">{{ ui.amount(row.upload_count, "upload") }}</span></td>
                     <td class="num wide-only">{{ row.upload_count|int_grouped }}</td>
                     <td class="num wide-only"><strong>{{ row.case_count|int_grouped }}</strong></td>
                     <td class="wide-only wrap">{{ row.started_by }}</td>

@@ -368,8 +368,10 @@ def test_backup_and_restore_through_the_admin_page(hub: Hub) -> None:
         files={"backup_file": ("backup.tar.gz", created.content, "application/gzip")},
     )
 
-    assert restored.status_code == 200
-    assert "Backup restore completed successfully." in restored.text
+    # Reloading the answer must not restore the old state a second time.
+    assert [answer.status_code for answer in restored.history] == [303]
+    assert restored.url.path == "/admin/system"
+    assert "The backup was restored." in restored.text
     after = _snapshot(hub)
     audit = hub.rows("SELECT * FROM audit_logs WHERE action = 'backup.restored'")
     assert [int(row["actor_user_id"]) for row in audit] == [owner]
@@ -391,7 +393,8 @@ def test_restore_by_an_admin_the_backup_does_not_know(hub: Hub) -> None:
         files={"backup_file": ("backup.tar.gz", created.content, "application/gzip")},
     )
 
-    assert restored.status_code == 200
+    assert restored.url.path == "/login"
+    assert "The backup was restored. Your account is not in it, so please sign in again." in restored.text
     audit = hub.rows("SELECT * FROM audit_logs WHERE action = 'backup.restored'")
     assert [row["actor_user_id"] for row in audit] == [None]
     assert "second" in audit[0]["details"]

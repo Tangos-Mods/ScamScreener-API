@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from urllib.parse import parse_qs, quote_plus, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi import FastAPI, Form, Request
 from fastapi.concurrency import run_in_threadpool
@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from ..config.settings import SESSION_COOKIE_NAME, TrainingHubSettings
 from ..core.access_policies import ACCESS_POLICY_DISABLE_LOGIN_NON_ADMIN, _access_policies
 from ..core.external_auth import (
+    ExternalAuthProfile,
     create_external_auth_redirect,
     complete_external_auth_exchange,
     external_auth_provider_display_name,
@@ -25,7 +26,14 @@ from ..core.hub_core import (
     _validate_csrf_token,
 )
 from ..core.mfa import _consume_auth_flow_by_id, _create_auth_flow, _load_auth_flow
-from .public_utils import CONFIRMATION_OVER, logger, request_meta as _request_meta, same_site_redirect
+from ..core.recovery_retention import _record_failed_sign_in
+from .public_utils import (
+    CONFIRMATION_OVER,
+    logger,
+    redirect_with_message,
+    request_meta as _request_meta,
+    same_site_redirect,
+)
 
 _ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
 _ACCOUNT_CONFIRM_TTL_MINUTES = 10
@@ -143,12 +151,9 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
             )
         except Exception:
             logger.exception("External auth start failed for provider=%s.", provider)
-            return RedirectResponse(url="/login?error=External+sign-in+could+not+be+started", status_code=303)
+            return redirect_with_message("/login", error="The sign-in could not be started. Please try again.")
         if not bool(redirect_result.get("ok")):
-            return RedirectResponse(
-                url=f"/login?error={quote_plus(str(redirect_result.get('error', 'External sign-in could not be started.')))}",
-                status_code=303,
-            )
+            return redirect_with_message("/login", error=str(redirect_result["error"]))
         return RedirectResponse(url=str(redirect_result["redirect_url"]), status_code=303)
 
     @app.get("/auth/external/{provider}/callback")
@@ -156,6 +161,19 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
         if not settings.external_auth_enabled:
             return RedirectResponse(url="/login?error=External+authentication+is+not+configured", status_code=303)
         source_ip, user_agent = _request_meta(request, settings)
+        provider_label = external_auth_provider_display_name(provider)
+
+        async def _refused(error: str, profile: ExternalAuthProfile | None) -> RedirectResponse:
+            identity = f" subject={profile.subject[:64]}" if profile is not None else ""
+            await run_in_threadpool(
+                _record_failed_sign_in,
+                settings,
+                details=f"Refused {provider_label} sign-in{identity}: {error}",
+                source_ip=source_ip,
+                user_agent=user_agent,
+            )
+            return redirect_with_message("/login", error=error)
+
         try:
             callback_result = await run_in_threadpool(
                 complete_external_auth_exchange,
@@ -168,13 +186,13 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
             )
         except Exception:
             logger.exception("External auth callback failed for provider=%s.", provider)
-            return RedirectResponse(url="/login?error=External+sign-in+failed", status_code=303)
+            return redirect_with_message("/login", error="The sign-in did not work. Please try again.")
         if not bool(callback_result.get("ok")):
-            error = str(callback_result.get("error", "External sign-in failed."))
+            error = str(callback_result["error"])
             if _step_up_confirm_token(str(callback_result.get("redirect_path", ""))):
                 # Still signed in, and the question is still open: back to it instead of to the login page.
-                return same_site_redirect(f"/account/confirm?error={quote_plus(error + ' Nothing was changed.')}")
-            return RedirectResponse(url=f"/login?error={quote_plus(error)}", status_code=303)
+                return same_site_redirect("/account/confirm?" + urlencode({"error": f"{error} Nothing was changed."}))
+            return await _refused(error, callback_result.get("profile"))
 
         redirect_path = str(callback_result.get("redirect_path", "/dashboard"))
         confirm_token = _step_up_confirm_token(redirect_path)
@@ -193,7 +211,10 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
             linked_result = await run_in_threadpool(lookup_external_identity_user, settings, profile)
             target_page = str(dict(flow.get("payload", {})).get("page", "security") or "security")
             target_user_id = int(flow["user_id"])
-            provider_label = external_auth_provider_display_name(provider)
+            other_account = (
+                f"/account/{target_page}?"
+                + urlencode({"error": f"You confirmed with a different {provider_label} account. Nothing was changed."})
+            )
             if not bool(linked_result.get("ok")):
                 await run_in_threadpool(
                     _create_audit_log,
@@ -206,9 +227,7 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
                     source_ip=source_ip,
                     user_agent=user_agent,
                 )
-                return same_site_redirect(
-                    f"/account/{target_page}?error=External+confirmation+did+not+match+this+account"
-                )
+                return same_site_redirect(other_account)
             if int(linked_result["user_id"]) != target_user_id:
                 await run_in_threadpool(
                     _create_audit_log,
@@ -224,9 +243,7 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
                     source_ip=source_ip,
                     user_agent=user_agent,
                 )
-                return same_site_redirect(
-                    f"/account/{target_page}?error=External+confirmation+did+not+match+this+account"
-                )
+                return same_site_redirect(other_account)
 
             await run_in_threadpool(_consume_auth_flow_by_id, settings, int(flow["id"]))
             response = _account_confirm_completion_response(
@@ -254,10 +271,7 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
         profile = callback_result["profile"]
         user_result = await run_in_threadpool(_upsert_external_identity_user, settings, profile)
         if not bool(user_result.get("ok")):
-            return RedirectResponse(
-                url=f"/login?error={quote_plus(str(user_result.get('error', 'External sign-in failed.')))}",
-                status_code=303,
-            )
+            return await _refused(str(user_result["error"]), profile)
 
         user_id = int(user_result["user_id"])
         user_row = await run_in_threadpool(_refresh_user, settings.database_path, user_id)
@@ -277,14 +291,11 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
                 source_ip=source_ip,
                 user_agent=user_agent,
             )
-            return RedirectResponse(url="/login?error=Login+is+currently+disabled+for+non-admin+accounts", status_code=303)
+            return redirect_with_message("/login", error="Only admins can sign in at the moment.")
 
         response = same_site_redirect(redirect_path)
         _set_session_cookie(response, settings, user_id, request)
-        label = external_auth_provider_display_name(provider)
-        details = f"Signed in with {label}."
-        if profile is not None:
-            details = f"Signed in with {label} subject={getattr(profile, 'subject', '')}."
+        details = f"Signed in with {provider_label} subject={profile.subject}."
         await run_in_threadpool(
             _create_audit_log,
             settings.database_path,

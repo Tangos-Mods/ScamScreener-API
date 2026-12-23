@@ -623,6 +623,10 @@ a:hover {
     font-weight: 500;
 }
 
+.input[aria-invalid="true"] {
+    border-color: var(--red);
+}
+
 .check {
     display: flex;
     align-items: center;

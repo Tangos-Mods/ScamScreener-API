@@ -283,7 +283,7 @@ def _delete_user_account_rows(connection, settings: TrainingHubSettings, user_id
     if pending_export is not None:
         return {
             "ok": False,
-            "error": "Wait until your pending data export request finishes before deleting the account.",
+            "error": "A data export of this account is still running. Try again when it is finished.",
             "status_code": 409,
         }
 

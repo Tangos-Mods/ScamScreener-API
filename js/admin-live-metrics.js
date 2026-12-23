@@ -264,6 +264,7 @@
         setAnimatedInteger(fields.playersUpstreamFailures, marketguardPlayers.upstreamFailures, animate);
 
         applyEndpointRows(entries, animate);
+        connectionState.querySelector("[data-api-down]").hidden = snapshot.apiAnswers;
     }
 
     try {

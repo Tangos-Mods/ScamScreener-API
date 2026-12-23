@@ -111,33 +111,6 @@ def _parse_utc_iso(value: str) -> datetime:
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
 
 
-def _format_utc_timestamp(value: Any) -> str:
-    if value is None:
-        return ""
-
-    candidate = value
-    if isinstance(candidate, datetime):
-        parsed = candidate
-    else:
-        raw = str(candidate or "").strip()
-        if not raw:
-            return ""
-        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-        try:
-            parsed = datetime.fromisoformat(normalized)
-        except ValueError:
-            return raw
-
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    else:
-        parsed = parsed.astimezone(timezone.utc)
-
-    if parsed.second or parsed.microsecond:
-        return parsed.strftime("%Y-%m-%d %H:%M:%S UTC")
-    return parsed.strftime("%Y-%m-%d %H:%M UTC")
-
-
 def _format_day_time(value: Any) -> str:
     """Short form for lists, e.g. "21 Dec 2026, 18:42". The column heading names the time zone."""
     raw = value.isoformat() if isinstance(value, datetime) else str(value or "").strip()

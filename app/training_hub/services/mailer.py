@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from ..config.settings import TrainingHubSettings
-from ..core.common import _format_utc_timestamp
+from ..core.common import _format_day_time
 
 
 class EmailDeliveryError(RuntimeError):
@@ -111,7 +111,7 @@ def send_account_data_export_email(
     size_bytes: int,
 ) -> None:
     subject = "ScamScreener account data export"
-    formatted_requested_at = _format_utc_timestamp(requested_at)
+    formatted_requested_at = f"{_format_day_time(requested_at)} UTC"
     message = _build_email_message(
         settings,
         recipient_email=recipient_email,
@@ -153,7 +153,7 @@ def send_account_deletion_email(
     deleted_at: str,
 ) -> None:
     subject = "ScamScreener account deleted"
-    formatted_deleted_at = _format_utc_timestamp(deleted_at)
+    formatted_deleted_at = f"{_format_day_time(deleted_at)} UTC"
     message = _build_email_message(
         settings,
         recipient_email=recipient_email,

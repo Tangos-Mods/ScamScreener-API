@@ -17,20 +17,21 @@
                 <div class="rule-fields">
                     <div>
                         <label class="field">Text to look for
-                            <input id="pattern_text" class="input" type="text" name="pattern_text" maxlength="{{ content_scrub_pattern_max_length }}" autocomplete="off" spellcheck="false" aria-describedby="pattern-hint" required>
+                            <input id="pattern_text" class="input" type="text" name="pattern_text" maxlength="{{ content_scrub_pattern_max_length }}" value="{{ new_rule.pattern_text }}" autocomplete="off" spellcheck="false"{% if new_rule.error %} aria-invalid="true"{% endif %} aria-describedby="{% if new_rule.error %}pattern-error {% endif %}pattern-hint" required>
                         </label>
+                        {% if new_rule.error %}<p class="field-error" id="pattern-error" role="alert">{{ new_rule.error }}</p>{% endif %}
                         <p class="hint" id="pattern-hint">Upper and lower case matter, and so do spaces.</p>
                     </div>
                     <label class="field">Kind of match
                         <select id="match_mode" class="input" name="match_mode" required>
                             {% for mode in content_scrub_match_modes %}
-                                <option value="{{ mode }}"{% if mode == "contains" %} selected{% endif %}>{{ mode|replace("_", " ")|capitalize }}</option>
+                                <option value="{{ mode }}"{% if mode == new_rule.match_mode %} selected{% endif %}>{{ mode|replace("_", " ")|capitalize }}</option>
                             {% endfor %}
                         </select>
                     </label>
                 </div>
                 <div>
-                    <label class="check"><input type="checkbox" name="use_regex" value="1" aria-describedby="regex-hint">This is a regular expression</label>
+                    <label class="check"><input type="checkbox" name="use_regex" value="1" aria-describedby="regex-hint"{% if new_rule.use_regex %} checked{% endif %}>This is a regular expression</label>
                     <p class="hint" id="regex-hint">The kind of match still counts. With “Exact”, for example, the expression has to cover a whole text, such as a complete chat message.</p>
                 </div>
                 <div class="form-actions"><button type="submit" class="btn btn-gold">Add rule</button></div>

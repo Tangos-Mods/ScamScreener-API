@@ -2,10 +2,6 @@
 {% import "_ui.html" as ui %}
 {% set active_page = "/admin" %}
 
-{% macro amount(number, word) -%}
-    {{ number|int_grouped }} {{ word }}{{ "s" if number != 1 }}
-{%- endmacro %}
-
 {% macro figure(name, value) %}
     <div><dt>{{ name }}</dt><dd>{{ value }}</dd></div>
 {% endmacro %}
@@ -15,14 +11,10 @@
 {% endmacro %}
 
 {% set totals = monitoring.totals %}
-{% set events = monitoring.events %}
+{% set failed_sign_ins = monitoring.events.login_failures_total %}
+{% set alarm = monitoring.alerts.failed_login_spike %}
 {% set settings = request.app.state.settings %}
 {% set waiting = totals.training_cases - totals.training_cases_approved - totals.training_cases_rejected %}
-{% set alarms = [
-    "failed sign-ins" if monitoring.alerts.failed_login_spike,
-    "failed MFA checks" if monitoring.alerts.mfa_failed_spike,
-    "password resets" if monitoring.alerts.password_reset_spike,
-]|select|list %}
 
 {% block title %}Training Hub Admin overview{% endblock %}
 {% block page_title %}Admin overview{% endblock %}
@@ -40,7 +32,7 @@
         <span class="tile">{{ ui.icon("clock" if waiting else "check") }}</span>
         <div>
             {% if waiting %}
-                <h2 id="waiting-title">{{ amount(waiting, "case") }} {{ "is" if waiting == 1 else "are" }} waiting for review</h2>
+                <h2 id="waiting-title">{{ ui.amount(waiting, "case") }} {{ "is" if waiting == 1 else "are" }} waiting for review</h2>
                 <p>Read the chat, then approve or reject it.</p>
                 <a class="btn btn-soft" href="/admin/cases?status=submitted">Review cases</a>
             {% else %}
@@ -50,18 +42,18 @@
             {% endif %}
         </div>
     </section>
-    <section class="card lead-card" data-state="{{ 'error' if alarms else 'done' }}" aria-labelledby="security-title">
-        <span class="tile">{{ ui.icon("warn" if alarms else "shield") }}</span>
-        <div{% if alarms %} role="alert"{% endif %}>
-            <h2 id="security-title">{{ "Many " ~ alarms|join(" and ") if alarms else "All quiet" }}</h2>
-            <p>
-                The audit log has {{ amount(events.login_failures_total, "failed sign-in") }},
-                {{ amount(events.mfa_failed, "failed MFA check") }} and
-                {{ amount(events.password_reset_requested, "password reset") }}
-                from the last {{ amount(monitoring.window_minutes, "minute") }}.
-            </p>
-            {% if alarms %}<p>Look through it before you change anything important.</p>{% endif %}
-            <a class="btn btn-soft" href="/admin/system">Open audit log</a>
+    <section class="card lead-card" data-state="{{ 'error' if alarm else 'done' }}" aria-labelledby="security-title">
+        <span class="tile">{{ ui.icon("warn" if alarm else "shield") }}</span>
+        <div{% if alarm %} role="alert"{% endif %}>
+            {% set window = "in the last " ~ ui.amount(monitoring.window_minutes, "minute") %}
+            {% if alarm %}
+                <h2 id="security-title">Many failed sign-ins</h2>
+                <p>At least {{ failed_sign_ins|int_grouped }} {{ window }}. The audit log has the addresses they came from.</p>
+            {% else %}
+                <h2 id="security-title">All quiet</h2>
+                <p>{% if failed_sign_ins %}{{ ui.amount(failed_sign_ins, "failed sign-in") }}{% else %}No failed sign-ins{% endif %} {{ window }}.</p>
+            {% endif %}
+            <a class="btn btn-soft" href="/admin/system#audit-title">Open audit log</a>
         </div>
     </section>
 </div>
@@ -91,7 +83,7 @@
                 <div>
                     <h3>Quarantine</h3>
                     {% if quarantine_summary.case_count %}
-                        <p>The content filter holds back {{ amount(quarantine_summary.case_count, "case") }} in {{ amount(quarantine_summary.file_count, "file") }}, {{ quarantine_summary.size_bytes|file_size }}.</p>
+                        <p>The content filter holds back {{ ui.amount(quarantine_summary.case_count, "case") }} in {{ ui.amount(quarantine_summary.file_count, "file") }}, {{ quarantine_summary.size_bytes|file_size }}.</p>
                     {% else %}
                         <p>The content filter holds back no cases right now.</p>
                     {% endif %}
@@ -127,7 +119,7 @@
             {{ area("Cases", totals.training_cases, "/admin/cases") }}
             {{ area("Filter rules", content_scrub_rules|length, "/admin/scrub-rules") }}
             {{ area("Runs", totals.training_runs, "/admin/runs") }}
-            {{ area("Audit entries", totals.audit_logs, "/admin/system") }}
+            {{ area("Audit entries", totals.audit_logs, "/admin/system#audit-title") }}
         </ul>
         <p>Monitoring tools can read the main numbers at <a href="/api/v1/metrics">/api/v1/metrics</a>, from the server's own network only.</p>
     </section>

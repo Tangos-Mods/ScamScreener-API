@@ -290,7 +290,7 @@ Container hardening defaults:
 - internal MariaDB transport stays on the private Compose network; use external MariaDB plus TLS settings if you need DB-layer encryption
 
 Supply-chain checks:
-- GitHub Actions workflow `.github/workflows/server-security.yml` runs the tests, `pip-audit` and `trivy`, builds the image, and validates the Compose file and the Caddyfile
+- GitHub Actions workflow `.github/workflows/server-security.yml` runs the tests on SQLite and MariaDB, `pip-audit` and `trivy`, builds the image, and validates the Compose file and the Caddyfile
 - Dependabot config `.github/dependabot.yml` enables weekly updates for Python packages, GitHub Actions, and Docker images; MariaDB stays on `11.4`
 
 ## 5) API endpoints

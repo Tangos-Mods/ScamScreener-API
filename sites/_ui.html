@@ -2,6 +2,10 @@
     <svg class="icon" aria-hidden="true"><use href="#i-{{ name }}"></use></svg>
 {%- endmacro %}
 
+{% macro amount(number, word) -%}
+    {{ "{:,}".format(number) }} {{ word }}{{ "s" if number != 1 }}
+{%- endmacro %}
+
 {% macro chip(tone, icon_name, text) -%}
     <span class="chip chip-{{ tone }}">{{ icon(icon_name) }}{{ text }}</span>
 {%- endmacro %}
@@ -29,9 +33,8 @@
 {% macro ask(label, action, csrf_token, button="Delete", icon_name="trash") -%}
     <details class="ask" name="ask">
         <summary class="icon-btn icon-btn-red" aria-label="{{ label }}" title="{{ label }}">{{ icon(icon_name) }}</summary>
-        <form method="post" action="{{ action }}" class="ask-box" role="group" aria-label="{{ label }}?">
+        <form method="post" action="{{ action }}" class="ask-box" aria-label="{{ label }}?">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            {% if caller is defined %}{{ caller() }}{% endif %}
             <strong class="ask-question">{{ label }}?</strong>
             <button type="submit" class="btn btn-red">{{ button }}</button>
             <button type="button" class="btn btn-soft" data-keep>Keep</button>
@@ -43,7 +46,7 @@
 {% macro ask_first(label, action, csrf_token, button="Delete", keep="Keep", tone="red", open=false, error="", enctype="") -%}
     <details class="ask ask-inline"{% if open %} open{% endif %}>
         <summary class="btn btn-{{ tone }}">{{ label }}</summary>
-        <form method="post" action="{{ action }}"{% if enctype %} enctype="{{ enctype }}"{% endif %} class="form" role="group" aria-label="{{ label|striptags }}?">
+        <form method="post" action="{{ action }}"{% if enctype %} enctype="{{ enctype }}"{% endif %} class="form" aria-label="{{ label|striptags }}?">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             {{ caller() }}
             {% if error %}<p id="question-error" class="field-error" role="alert">{{ error }}</p>{% endif %}

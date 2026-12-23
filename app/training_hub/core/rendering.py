@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import Request
 from fastapi.templating import Jinja2Templates
@@ -242,20 +243,31 @@ def _admin_context(
         context["content_scrub_rule_max_count"] = CONTENT_SCRUB_MAX_RULES
         context["content_scrub_pattern_max_length"] = CONTENT_SCRUB_PATTERN_MAX_LENGTH
         context["quarantine_summary"] = _quarantine_storage_summary(settings.quarantine_dir)
+        context["new_rule"] = {"pattern_text": "", "match_mode": "contains", "use_regex": False, "error": ""}
     elif page in {"analytics_statistics", "analytics_metrics"}:
         context["monitoring"] = _monitoring_snapshot(settings)
     return context
 
 
+def _case_list_query(request: Request) -> str:
+    """Filter and order of the case list. A case keeps them in its address, so the way back leads to the same list."""
+    query = request.query_params
+    return urlencode({key: query[key] for key in ("status", "label", "filter", "sort_by", "sort_dir") if query.get(key)})
+
+
 def _admin_cases_context(request: Request, settings: TrainingHubSettings) -> dict[str, Any]:
-    # Other routes show this page after an action. Their query parameters are not a filter.
-    query = request.query_params if request.url.path == "/admin/cases" else {}
+    query = request.query_params
     filter_query = " ".join(
         [f"{key}:{query[key]}" for key in ("status", "label") if query.get(key)] + [query.get("filter", "")]
     )
     sort_by, sort_dir = _normalize_admin_case_sort(query.get("sort_by", ""), query.get("sort_dir", ""))
+    cases, case_total = _admin_cases(
+        settings.database_path, filter_query=filter_query, sort_by=sort_by, sort_dir=sort_dir
+    )
     return {
-        "cases": _admin_cases(settings.database_path, filter_query=filter_query, sort_by=sort_by, sort_dir=sort_dir),
+        "cases": cases,
+        "case_total": case_total,
+        "list_query": _case_list_query(request),
         "case_filter": _parse_admin_case_filter(filter_query),
         "case_sort_by": sort_by,
         "case_sort_dir": sort_dir,

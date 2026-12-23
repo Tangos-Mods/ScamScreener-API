@@ -29,7 +29,7 @@
                 <th scope="col"><span class="wide-only">Device</span><span class="narrow-only">Device, times in UTC</span></th>
                 <th scope="col" class="wide-only">Signed in (UTC)</th>
                 <th scope="col" class="wide-only">Ends (UTC)</th>
-                <th scope="col" class="wide-only">IP address</th>
+                <th scope="col" class="wide-only roomy-only">IP address</th>
                 <th scope="col"><span class="visually-hidden">Action</span></th>
             </tr>
             </thead>
@@ -45,12 +45,12 @@
                         <span class="narrow-only">
                             <span class="sub">Since {{ row.created_at|day_time }}</span>
                             <span class="sub">Until {{ row.expires_at|day_time }}</span>
-                            <span class="sub">IP {{ address(row.remote_addr) }}</span>
                         </span>
+                        <span class="tight-only sub">IP {{ address(row.remote_addr) }}</span>
                     </th>
                     <td class="wide-only nowrap">{{ row.created_at|day_time }}</td>
                     <td class="wide-only nowrap">{{ row.expires_at|day_time }}</td>
-                    <td class="wide-only">{{ address(row.remote_addr) }}</td>
+                    <td class="wide-only roomy-only">{{ address(row.remote_addr) }}</td>
                     <td class="num nowrap">
                         {% if not row.is_current %}
                             <form method="post" action="/account/sessions/{{ row.id }}/revoke">

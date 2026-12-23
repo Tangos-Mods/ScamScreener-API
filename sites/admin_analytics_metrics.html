@@ -25,7 +25,7 @@
 {% macro endpoint_row(entry) %}
     <tr>
         <th scope="row"><span data-role="endpoint">{{ path(entry.endpoint) }}</span><span class="narrow-only sub" data-role="agent">{{ entry.agent }}</span></th>
-        <td class="wide-only" data-role="agent">{{ entry.agent }}</td>
+        <td class="wide-only wrap" data-role="agent">{{ entry.agent }}</td>
         <td class="num"><strong data-role="requestsLast10s">{{ entry.requestsLast10s|int_grouped }}</strong><span class="narrow-only sub" data-role="requestsLast60s">{{ entry.requestsLast60s|int_grouped }}</span></td>
         <td class="num wide-only" data-role="requestsLast60s">{{ entry.requestsLast60s|int_grouped }}</td>
         <td class="num"><span data-role="requestsToday">{{ entry.requestsToday|int_grouped }}</span><span class="narrow-only sub" data-role="totalSinceStart">{{ entry.totalSinceStart|int_grouped }}</span></td>
@@ -42,7 +42,6 @@
 {% set host = monitoring.operational.host %}
 {% set storage = monitoring.operational.storage %}
 {% set addresses = monitoring.operational.endpoints %}
-{% set events = monitoring.events %}
 
 {% block title %}Training Hub Metrics{% endblock %}
 {% block page_title %}Live metrics{% endblock %}
@@ -52,9 +51,10 @@
 <section class="card" id="live-api-metrics" aria-labelledby="requests-title" data-stream-url="/admin/analytics/metrics/stream" data-initial-snapshot='{{ live_api_metrics|tojson }}'>
     <div class="card-head">
         <h2 id="requests-title">Requests</h2>
-        <div id="live-state" role="status">
+        <div class="chips" id="live-state" role="status">
             <span class="chip chip-green" hidden><span class="dot"></span>Live</span>
             <span class="chip chip-gold" hidden>{{ ui.icon("again") }}Reconnecting</span>
+            <span class="chip chip-red" data-api-down{% if live_api_metrics.apiAnswers %} hidden{% endif %}>{{ ui.icon("warn") }}MarketGuard API: no answer</span>
         </div>
         <noscript class="muted">Live updates need JavaScript. Reload the page for new numbers.</noscript>
     </div>
@@ -146,13 +146,11 @@
     <section class="card" aria-labelledby="checks-title">
         <div class="card-head">
             <h2 id="checks-title">Checks</h2>
-            {{ ui.chip("red", "warn", "Alert") if 1 in monitoring.alerts.values() else ui.chip("green", "check", "No alerts") }}
+            {{ ui.chip("red", "warn", "Alert") if monitoring.alerts.failed_login_spike else ui.chip("green", "check", "No alerts") }}
         </div>
         <p class="muted">Audit log, last {{ monitoring.window_minutes }} minutes.</p>
         <dl class="rail">
-            {{ fact("Failed sign-ins", events.login_failures_total|int_grouped) }}
-            {{ fact("Failed MFA checks", events.mfa_failed|int_grouped) }}
-            {{ fact("Password resets", events.password_reset_requested|int_grouped) }}
+            {{ fact("Failed sign-ins", monitoring.events.login_failures_total|int_grouped) }}
         </dl>
         <p class="list-end">Monitoring tools can check the hub at <a href="{{ addresses.health_path }}">{{ addresses.health_path }}</a>, and Prometheus can read its numbers at <a href="{{ addresses.metrics_path }}">{{ addresses.metrics_path }}</a>. Both answer in the server's own network only.</p>
     </section>

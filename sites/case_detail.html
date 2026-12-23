@@ -10,8 +10,10 @@
     {{ fact(name ~ (" message" if values|length == 1 else " messages"), values|map("string")|map("replace", "", "#", 1)|join(", ")) }}
 {% endmacro %}
 
+{% set list_state = "?" ~ list_query if list_query else "" %}
+
 {% macro action(path, value, class, text, icon_name="") %}
-    <form method="post" action="/admin/cases/{{ details.id }}/{{ path }}">
+    <form method="post" action="/admin/cases/{{ details.id }}/{{ path }}{{ list_state }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="action" value="{{ value }}">
         <button type="submit" class="btn {{ class }}">{% if icon_name %}{{ ui.icon(icon_name) }}{% endif %}{{ text }}</button>
@@ -24,7 +26,7 @@
 
 {% block page_head %}
 <header class="case-head">
-    <a class="back" href="/admin/cases">{{ ui.icon("back") }}All cases</a>
+    <a class="back" href="/admin/cases{{ list_state }}">{{ ui.icon("back") }}All cases</a>
     <div class="page-head">
         <div>
             <h1>Case {{ details.display_case_id }}</h1>
@@ -40,7 +42,7 @@
                 {{ action("status", "approve", "btn-green", "Approve", "check") }}
                 {{ action("status", "reject", "", "Reject", "cross") }}
             {% else %}
-                <a class="btn btn-gold" href="/admin/cases">Back to the list</a>
+                <a class="btn btn-gold" href="/admin/cases{{ list_state }}">Back to the list</a>
             {% endif %}
         </div>
     </div>
@@ -93,7 +95,7 @@
                 <p class="muted">The mod sent no stage results for this case.</p>
             {% endif %}
         </section>
-        <div class="columns">
+        <div class="columns same-height">
             <section class="card" aria-labelledby="capture-title">
                 <h2 id="capture-title">At capture</h2>
                 <dl class="rail">
@@ -128,8 +130,7 @@
         <section class="card case-actions" aria-label="More actions">
             {% if details.label|lower != "safe" %}{{ action("label", "mark-safe", "btn-soft", "Mark as safe") }}{% endif %}
             {% if details.label|lower != "risk" %}{{ action("label", "mark-risk", "btn-soft", "Mark as risk") }}{% endif %}
-            {% call ui.ask_first("Delete case", "/admin/cases/" ~ details.id ~ "/delete", csrf_token) %}
-                <input type="hidden" name="return_to" value="detail">
+            {% call ui.ask_first("Delete case", "/admin/cases/" ~ details.id ~ "/delete" ~ list_state, csrf_token) %}
                 <p><strong>Delete this case from the list?</strong> It stays in the uploaded file and can come back with the next upload.</p>
             {% endcall %}
         </section>
