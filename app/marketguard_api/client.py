@@ -19,8 +19,13 @@ from .exceptions import (
     MojangUpstreamError,
 )
 from .models import AuctionPage, AuctionSnapshot, AuctionSnapshotSummary, BazaarProductSnapshot
+from .storage import is_storable_key
 
 logger = logging.getLogger(__name__)
+
+_MAX_BIGINT = 2**63 - 1  # upper bound of the MariaDB columns these numbers end up in
+# Share of the announced auctions that may be missing before a snapshot counts as incomplete.
+_MAX_MISSING_AUCTIONS_RATIO = 0.01
 
 
 class _HypixelKeyRateLimiter:
@@ -162,6 +167,7 @@ class HypixelAuctionClient:
         first_page = await self._fetch_page(0)
         total_pages = first_page.total_pages
         last_updated = first_page.last_updated
+        announced_auctions = first_page.announced_auctions or 0
         total_auctions = len(first_page.auctions)
         await consumer.add_page(first_page.auctions)
         # Drop the first page before fetching the rest; the counts above are
@@ -209,6 +215,12 @@ class HypixelAuctionClient:
                         worker.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
 
+        if total_auctions < announced_auctions * (1 - _MAX_MISSING_AUCTIONS_RATIO):
+            # An incomplete house looks valid but misses the cheapest listing of some items.
+            raise HypixelSnapshotDriftError(
+                f"Hypixel announced {announced_auctions} auctions but delivered {total_auctions}."
+            )
+
         return AuctionSnapshotSummary(
             total_pages=total_pages,
             last_updated=last_updated,
@@ -237,8 +249,10 @@ class HypixelAuctionClient:
 
         try:
             payload = response.json()
-        except ValueError as exc:
+        except (RecursionError, ValueError) as exc:
             raise HypixelUpstreamError("Hypixel API returned invalid JSON.") from exc
+        if not isinstance(payload, dict):
+            raise HypixelUpstreamError("Hypixel API returned an unexpected JSON document.")
 
         return self._parse_page_payload(payload, page_number)
 
@@ -247,14 +261,13 @@ class HypixelAuctionClient:
             cause = str(payload.get("cause", "unknown upstream error")).strip() or "unknown upstream error"
             raise HypixelUpstreamError(f"Hypixel API reported an unsuccessful response: {cause}.")
 
-        auctions_raw = payload.get("auctions", [])
+        auctions_raw = payload.get("auctions")
         if not isinstance(auctions_raw, list):
             raise HypixelUpstreamError("Hypixel API returned an invalid auctions payload.")
 
         try:
             total_pages = max(1, int(payload.get("totalPages", 1)))
-            last_updated = int(payload.get("lastUpdated"))
-        except (TypeError, ValueError) as exc:
+        except (OverflowError, TypeError, ValueError) as exc:
             raise HypixelUpstreamError("Hypixel API returned invalid pagination metadata.") from exc
 
         auctions: list[dict[str, Any]] = []
@@ -265,8 +278,9 @@ class HypixelAuctionClient:
         return AuctionPage(
             page_number=page_number,
             total_pages=total_pages,
-            last_updated=last_updated,
+            last_updated=_parse_last_updated(payload),
             auctions=auctions,
+            announced_auctions=_parse_non_negative_int(payload.get("totalAuctions")),
         )
 
 
@@ -321,8 +335,10 @@ class HypixelBazaarClient:
 
         try:
             payload = response.json()
-        except ValueError as exc:
+        except (RecursionError, ValueError) as exc:
             raise HypixelUpstreamError("Hypixel API returned invalid JSON.") from exc
+        if not isinstance(payload, dict):
+            raise HypixelUpstreamError("Hypixel API returned an unexpected JSON document.")
 
         return self._parse_payload(payload)
 
@@ -331,18 +347,13 @@ class HypixelBazaarClient:
             cause = str(payload.get("cause", "unknown upstream error")).strip() or "unknown upstream error"
             raise HypixelUpstreamError(f"Hypixel API reported an unsuccessful response: {cause}.")
 
-        try:
-            last_updated = int(payload.get("lastUpdated"))
-        except (TypeError, ValueError) as exc:
-            raise HypixelUpstreamError("Hypixel API returned invalid bazaar metadata.") from exc
-
         products_raw = payload.get("products")
         if not isinstance(products_raw, dict):
             raise HypixelUpstreamError("Hypixel API returned an invalid bazaar payload.")
 
         products: dict[str, dict[str, Any]] = {}
         for product_id, product_payload in products_raw.items():
-            if not isinstance(product_id, str) or not product_id:
+            if not is_storable_key(product_id):
                 continue
             if not isinstance(product_payload, dict):
                 continue
@@ -368,7 +379,7 @@ class HypixelBazaarClient:
                 "sellMovingWeek": sell_moving_week,
             }
 
-        return BazaarProductSnapshot(last_updated=last_updated, products=products)
+        return BazaarProductSnapshot(last_updated=_parse_last_updated(payload), products=products)
 
 
 class HypixelPlayerClient:
@@ -482,7 +493,7 @@ class HypixelPlayerClient:
     def _parse_success_payload(response: httpx.Response, *, resource: str) -> dict[str, Any]:
         try:
             payload = response.json()
-        except ValueError as exc:
+        except (RecursionError, ValueError) as exc:
             raise HypixelUpstreamError(f"Hypixel API returned invalid JSON for {resource}.") from exc
         if not isinstance(payload, dict):
             raise HypixelUpstreamError(f"Hypixel API returned an invalid {resource} payload.")
@@ -547,7 +558,7 @@ class MojangNameClient:
 
         try:
             payload = response.json()
-        except ValueError as exc:
+        except (RecursionError, ValueError) as exc:
             raise MojangUpstreamError("Minecraft name resolution returned invalid JSON.") from exc
         if not isinstance(payload, dict):
             raise MojangUpstreamError("Minecraft name resolution returned an invalid payload.")
@@ -559,10 +570,17 @@ class MojangNameClient:
         return player_uuid, resolved_name
 
 
+def _parse_last_updated(payload: dict[str, Any]) -> int:
+    last_updated = _parse_non_negative_int(payload.get("lastUpdated"))
+    if not last_updated:
+        raise HypixelUpstreamError("Hypixel API returned an invalid snapshot timestamp.")
+    return last_updated
+
+
 def _parse_finite_number(value: Any) -> float | None:
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
     if not math.isfinite(parsed):
         return None
@@ -572,9 +590,9 @@ def _parse_finite_number(value: Any) -> float | None:
 def _parse_non_negative_int(value: Any) -> int | None:
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
-    if parsed < 0:
+    if not 0 <= parsed <= _MAX_BIGINT:
         return None
     return parsed
 

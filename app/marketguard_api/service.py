@@ -13,7 +13,12 @@ from .config import MarketGuardSettings
 from .exceptions import HypixelUpstreamError, MarketGuardStorageError
 from .item_keys import resolve_auction_item
 from .models import BazaarSnapshot, LowestBinSnapshot, LowestBinV2Entry, LowestBinV2Snapshot
-from .storage import MarketGuardStorage, StoredLowestBinSnapshot, snapshot_day_from_last_updated
+from .storage import (
+    MarketGuardStorage,
+    StoredLowestBinSnapshot,
+    is_storable_key,
+    snapshot_day_from_last_updated,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +50,14 @@ class LowestBinIndexBuilder:
     currently in flight.
     """
 
-    __slots__ = ("lowest_bins", "auctioneer_uuids", "item_names", "stack_counts", "total_bin_auctions")
+    __slots__ = (
+        "lowest_bins",
+        "auctioneer_uuids",
+        "item_names",
+        "stack_counts",
+        "total_bin_auctions",
+        "skipped_bin_auctions",
+    )
 
     def __init__(self) -> None:
         self.reset()
@@ -56,11 +68,19 @@ class LowestBinIndexBuilder:
         self.item_names: dict[str, str] = {}
         self.stack_counts: dict[str, int] = {}
         self.total_bin_auctions = 0
+        self.skipped_bin_auctions = 0
 
     def add_page(self, auctions: list[dict[str, Any]]) -> None:
         fold_auctions_into_index(auctions, self)
 
     def build(self) -> LowestBinIndex:
+        if self.skipped_bin_auctions * 100 > self.total_bin_auctions:
+            # A handful is normal. More than that usually means Hypixel changed the item format.
+            logger.warning(
+                "Skipped %s auctions without a usable item; %s BIN listings were indexed.",
+                self.skipped_bin_auctions,
+                self.total_bin_auctions,
+            )
         return LowestBinIndex(
             lowest_bins=dict(sorted(self.lowest_bins.items(), key=lambda item: item[0].lower())),
             metadata=LowestBinSnapshotMetadata(
@@ -86,21 +106,29 @@ def fold_auctions_into_index(auctions: list[dict[str, Any]], accumulator: Lowest
     item_names = accumulator.item_names
     stack_counts = accumulator.stack_counts
     page_bin_auctions = 0
+    reported_unexpected_error = False
 
     for auction in auctions:
         if auction.get("bin") is not True:
             continue
 
-        resolved_item = resolve_auction_item(auction)
-        if resolved_item is None:
-            continue
-
+        try:
+            resolved_item = resolve_auction_item(auction)
+        except Exception:
+            # Last resort: a listing nobody foresaw must not cost the prices of all the others.
+            if not reported_unexpected_error:
+                logger.exception("Skipping an auction that could not be resolved.")
+                reported_unexpected_error = True
+            resolved_item = None
         auctioneer_uuid = _parse_auctioneer_uuid(auction.get("auctioneer"))
-        if auctioneer_uuid is None:
+        if resolved_item is None or auctioneer_uuid is None:
+            accumulator.skipped_bin_auctions += 1
             continue
 
         page_bin_auctions += 1
         for item_key in resolved_item.keys:
+            if not is_storable_key(item_key):
+                continue
             current_lowest = lowest_bins.get(item_key)
             if current_lowest is None or resolved_item.unit_price < current_lowest:
                 lowest_bins[item_key] = resolved_item.unit_price
@@ -279,6 +307,9 @@ class LowestBinService:
         consumer = _IndexingPageConsumer()
         summary = await self._client.stream_snapshot(consumer)
         index = consumer.build()
+        if not index.lowest_bins:
+            # Storing this would replace every known price with nothing and still report "ok".
+            raise HypixelUpstreamError("Hypixel API returned an auction snapshot without usable BIN listings.")
 
         snapshot = LowestBinSnapshot(
             generated_at=_clock_datetime(self._clock()),
@@ -415,6 +446,8 @@ class BazaarService:
 
     async def _refresh_snapshot(self) -> BazaarSnapshot:
         bazaar_snapshot = await self._client.fetch_snapshot()
+        if not bazaar_snapshot.products:
+            raise HypixelUpstreamError("Hypixel API returned a bazaar snapshot without usable products.")
         products: dict[str, dict[str, float | int | str]] = {}
 
         for product_id, quick_status in bazaar_snapshot.products.items():
@@ -474,7 +507,8 @@ def _parse_auctioneer_uuid(value: object) -> str | None:
 
 
 def _parse_item_name(value: object, fallback: str) -> str:
-    parsed = str(value or "").strip()
+    # JSON may carry lone surrogates, which neither MariaDB nor the response encoder accepts.
+    parsed = str(value or "").encode("utf-8", "replace").decode("utf-8").strip()
     return parsed or fallback
 
 

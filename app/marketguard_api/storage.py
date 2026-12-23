@@ -14,6 +14,7 @@ from .models import BazaarSnapshot, LowestBinSnapshot
 logger = logging.getLogger(__name__)
 
 _ROW_BATCH_SIZE = 250
+_MAX_KEY_LENGTH = 191  # item_key and product_id are VARCHAR(191)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,17 @@ def snapshot_day_from_last_updated(snapshot_last_updated: int) -> date:
         return datetime.fromtimestamp(normalized / 1000, tz=timezone.utc).date()
     except (OverflowError, OSError, ValueError) as exc:
         raise MarketGuardStorageError("Lowest BIN snapshot timestamp is out of range.") from exc
+
+
+def is_storable_key(key: str) -> bool:
+    """Whether ``key`` fits the item_key and product_id columns.
+
+    MariaDB rejects the whole statement for a single over-long or unencodable
+    key, and the case- and accent-insensitive collation turns two such keys into
+    a duplicate. SkyBlock identifiers are short ASCII, so anything else is
+    skipped instead of risking the snapshot.
+    """
+    return 0 < len(key) <= _MAX_KEY_LENGTH and key.isascii() and key.isprintable()
 
 
 class MarketGuardStorage:

@@ -19,6 +19,8 @@ class AuctionPage:
     total_pages: int
     last_updated: int
     auctions: list[dict[str, Any]]
+    # Hypixel's own count for the whole house, if it sent one.
+    announced_auctions: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
