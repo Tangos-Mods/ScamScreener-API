@@ -219,7 +219,6 @@ async def _render_account_action(
     action_error: str,
     status_code: int = 400,
     action_values: dict[str, str] | None = None,
-    pending_totp: dict | None = None,
 ):
     return await run_in_threadpool(
         _render_account,
@@ -230,7 +229,6 @@ async def _render_account_action(
         error="",
         status_code=status_code,
         page=page,
-        pending_totp=pending_totp,
         active_action=active_action,
         action_values=action_values,
         action_error=action_error,

@@ -361,6 +361,41 @@ def _global_stats(database_path: Path) -> dict[str, int]:
     return {"users": users, "uploads": uploads}
 
 
+def _user_upload_summary(database_path: Path, user_id: int, recent: int = 5) -> dict[str, Any]:
+    """Totals and the latest uploads of one user, for pages that do not list all of them."""
+    owned = """
+        up.user_id = ?
+        OR up.client_identity_id IN (SELECT id FROM client_identities WHERE linked_user_id = ?)
+    """
+    with sqlite3.connect(database_path) as connection:
+        connection.row_factory = sqlite3.Row
+        totals = connection.execute(
+            f"""
+            SELECT
+                COUNT(*) AS upload_count,
+                COALESCE(SUM(CASE WHEN LOWER(up.status) = 'accepted' THEN up.case_count ELSE 0 END), 0) AS accepted_case_count
+            FROM uploads up
+            WHERE {owned}
+            """,
+            (int(user_id), int(user_id)),
+        ).fetchone()
+        rows = connection.execute(
+            f"""
+            SELECT up.id, up.created_at, up.original_file_name, up.case_count, up.status
+            FROM uploads up
+            WHERE {owned}
+            ORDER BY up.created_at DESC, up.id DESC
+            LIMIT ?
+            """,
+            (int(user_id), int(user_id), int(recent)),
+        ).fetchall()
+    return {
+        "upload_count": int(totals["upload_count"]),
+        "accepted_case_count": int(totals["accepted_case_count"]),
+        "recent_uploads": [dict(row) for row in rows],
+    }
+
+
 def _user_uploads(database_path: Path, user_id: int) -> list[sqlite3.Row]:
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row

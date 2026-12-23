@@ -54,8 +54,11 @@ _EXACT_TEXT_COLUMNS = (
 
 # Indexes that were added after their table. CREATE TABLE IF NOT EXISTS does not add them to an existing table.
 _MARIADB_INDEXES = (
+    ("audit_logs", "idx_audit_logs_target", ("target_type", "target_id")),
     ("rate_limit_hits", "idx_rate_limit_bucket_start", ("bucket_start",)),
+    ("training_cases", "idx_training_cases_created_at", ("created_at",)),
     ("training_cases", "idx_training_cases_created_by_client_identity", ("created_by_client_identity_id",)),
+    ("training_cases", "idx_training_cases_updated_at", ("updated_at",)),
 )
 
 # Seconds. MariaDB waits for a whole day by default when another transaction still uses a table.

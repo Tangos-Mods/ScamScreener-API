@@ -17,6 +17,7 @@ from app.training_hub.core.content_scrubbing import _create_content_scrub_rule
 from app.training_hub.core.pipeline import _run_training_pipeline
 from app.training_hub.core.recovery import _run_retention_cleanup
 from app.training_hub.core.upload_workflow import _accept_training_upload
+from app.training_hub.infra import db as sqlite3
 from training_hub_support import Hub, case_payload, csrf_token, encode_cases, hub  # noqa: F401
 
 LONG_AGO = "2001-01-01T00:00:00Z"
@@ -258,6 +259,35 @@ def test_deleting_an_upload_keeps_reviews_of_cases_others_submitted_too(hub: Hub
     assert hub.rows("SELECT case_id, status, label, created_by_user_id FROM training_cases") == [
         {"case_id": "shared", "status": "approved", "label": "safe", "created_by_user_id": alice}
     ]
+
+
+def test_deleting_a_large_upload_updates_all_its_cases_in_batches(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    alice, bob, carol = (hub.add_user(name) for name in ("alice", "bob", "carol"))
+    shared = [case_payload(f"shared-{number:03d}") for number in range(410)]
+    changed = [case_payload(f"changed-{number:03d}", "first version") for number in range(5)]
+    own = [case_payload(f"own-{number:03d}") for number in range(205)]
+    from_alice = _upload(hub, *shared, *changed, *own, user_id=alice)
+    from_bob = _upload(hub, *shared[:250], *[case_payload(case["caseId"], "other version") for case in changed], user_id=bob)
+    from_carol = _upload(hub, *shared[250:], user_id=carol)
+    hub.execute("UPDATE training_cases SET status = 'approved'")
+    statements: list[str] = []
+    original = sqlite3._ConnectionWrapper.execute
+    monkeypatch.setattr(
+        sqlite3._ConnectionWrapper, "execute", lambda self, sql, *args: statements.append(sql) or original(self, sql, *args)
+    )
+
+    assert _delete_user_upload(hub.settings, alice, from_alice["upload_id"])["ok"] is True
+
+    monkeypatch.undo()
+    assert len(statements) < 80
+    rows = hub.rows("SELECT case_id, status, source_upload_id, created_by_user_id, payload_json FROM training_cases ORDER BY case_id")
+    assert [row["case_id"] for row in rows] == sorted(case["caseId"] for case in shared + changed)
+    for row in rows:
+        origin = (from_carol["upload_id"], carol) if row["case_id"] >= "shared-250" else (from_bob["upload_id"], bob)
+        assert (row["source_upload_id"], row["created_by_user_id"]) == origin
+        is_changed = row["case_id"].startswith("changed-")
+        assert row["status"] == ("submitted" if is_changed else "approved")
+        assert ("other version" in row["payload_json"]) == is_changed
 
 
 def test_deleted_rejected_content_does_not_return_when_uploads_are_deleted(hub: Hub) -> None:

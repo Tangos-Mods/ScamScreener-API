@@ -354,6 +354,12 @@ def _init_database_sqlite(database_path: Path | str) -> None:
         connection.execute("CREATE INDEX IF NOT EXISTS idx_client_identities_linked_user ON client_identities(linked_user_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_training_runs_created_at ON training_runs(created_at)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_training_cases_status ON training_cases(status)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_training_cases_created_at ON training_cases(created_at)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_training_cases_updated_at ON training_cases(updated_at)")
+        # MariaDB has an index on every foreign key already.
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_training_cases_source_upload ON training_cases(source_upload_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_training_cases_created_by_user ON training_cases(created_by_user_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_uploads_duplicate_of ON uploads(duplicate_of_upload_id)")
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_training_cases_created_by_client_identity ON training_cases(created_by_client_identity_id)"
         )
@@ -382,6 +388,7 @@ def _init_database_sqlite(database_path: Path | str) -> None:
         connection.execute("CREATE INDEX IF NOT EXISTS idx_uploads_source_ip ON uploads(source_ip)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON audit_logs(actor_user_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_target ON audit_logs(target_type, target_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_password_reset_user ON password_reset_tokens(user_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_password_reset_expires ON password_reset_tokens(expires_at)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_admin_mfa_user ON admin_mfa_challenges(user_id)")

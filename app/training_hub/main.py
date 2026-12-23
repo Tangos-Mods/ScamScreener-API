@@ -232,23 +232,27 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
             _apply_no_store_headers(rejected, request)
             return _apply_security_headers(rejected, settings.enforce_https, request.url.path)
 
-        request.state.user = await run_in_threadpool(_current_user_from_request, request, settings)
-        if request.state.user is not None and int(request.state.user.get("is_admin", 0)) == 1:
+        # These files are the same for everybody.
+        is_static_file = request.url.path.startswith(("/css/", "/js/"))
+        request.state.user = (
+            None if is_static_file else await run_in_threadpool(_current_user_from_request, request, settings)
+        )
+        if (
+            request.url.path.startswith("/admin")
+            and request.state.user is not None
+            and int(request.state.user.get("is_admin", 0)) == 1
+        ):
             requires_setup = await run_in_threadpool(
                 _user_requires_admin_mfa_setup,
                 settings,
                 int(request.state.user["id"]),
             )
-            path = request.url.path
-            if (
-                requires_setup
-                and path.startswith("/admin")
-            ):
+            if requires_setup:
                 redirect = RedirectResponse(url="/account/security?notice=Complete+account+authentication+setup", status_code=303)
                 _apply_no_store_headers(redirect, request)
                 return _apply_security_headers(redirect, settings.enforce_https, request.url.path)
 
-        should_manage_csrf_cookie = not request.url.path.startswith("/api/")
+        should_manage_csrf_cookie = not is_static_file and not request.url.path.startswith("/api/")
         csrf_token = str(request.cookies.get(CSRF_COOKIE_NAME, "")).strip() if should_manage_csrf_cookie else ""
         set_csrf_cookie = False
         if should_manage_csrf_cookie and len(csrf_token) < 24:

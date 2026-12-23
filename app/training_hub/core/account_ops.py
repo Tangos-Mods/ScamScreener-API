@@ -544,60 +544,70 @@ def _rebuild_training_cases(connection, affected_case_ids: set[str]) -> dict[str
     deleted = 0
     for batch in _batched(sorted(affected_case_ids), 200):
         case_rows = connection.execute(
-            f"""
-            SELECT id, case_id, status, content_deleted_at, payload_json
-            FROM training_cases
-            WHERE case_id IN ({_placeholders(len(batch))})
-            """,
+            f"SELECT id, case_id, status, content_deleted_at FROM training_cases WHERE case_id IN ({_placeholders(len(batch))})",
             tuple(batch),
         ).fetchall()
-        live_rows = [row for row in case_rows if not _is_tombstoned_case(row)]
-        versions = _remaining_case_versions(connection, [str(row["case_id"]) for row in live_rows])
-        for row in live_rows:
-            version = versions.get(str(row["case_id"]))
-            if version is None:
-                connection.execute("DELETE FROM training_cases WHERE id = ?", (int(row["id"]),))
-                deleted += 1
-                continue
+        live_ids = {str(row["case_id"]): int(row["id"]) for row in case_rows if not _is_tombstoned_case(row)}
+        versions = _remaining_case_versions(connection, list(live_ids))
 
-            first, latest = version
+        orphaned = [row_id for case_id, row_id in live_ids.items() if case_id not in versions]
+        if orphaned:
+            connection.execute(f"DELETE FROM training_cases WHERE id IN ({_placeholders(len(orphaned))})", tuple(orphaned))
+            deleted += len(orphaned)
+
+        # Most cases of a batch come from the same upload and get the same values.
+        cases_by_origin: dict[tuple[Any, ...], list[int]] = {}
+        for case_id, (first, latest) in versions.items():
+            origin = (str(first["created_at"]), first["user_id"], first["client_identity_id"], int(latest["upload_id"]))
+            cases_by_origin.setdefault(origin, []).append(live_ids[case_id])
+        for (created_at, owner_id, client_identity_id, upload_id), row_ids in cases_by_origin.items():
             connection.execute(
-                """
+                f"""
                 UPDATE training_cases
                 SET created_at = ?, updated_at = ?, created_by_user_id = ?, created_by_client_identity_id = ?,
                     source_upload_id = ?
+                WHERE id IN ({_placeholders(len(row_ids))})
+                """,
+                (created_at, now, owner_id, client_identity_id, upload_id, *row_ids),
+            )
+            updated += len(row_ids)
+        _restore_case_content(connection, {int(latest["id"]): live_ids[case_id] for case_id, (_, latest) in versions.items()})
+    return {"updated": updated, "deleted": deleted}
+
+
+def _restore_case_content(connection, training_case_ids_by_entry: dict[int, int]) -> None:
+    """Give each case the content of its upload entry. A case whose content changes has to be reviewed again."""
+    # One case can have a megabyte, so load only a few at once.
+    for batch in _batched(training_case_ids_by_entry, 50):
+        case_ids = tuple(training_case_ids_by_entry[entry_id] for entry_id in batch)
+        current = {
+            int(row["id"]): str(row["payload_json"])
+            for row in connection.execute(
+                f"SELECT id, payload_json FROM training_cases WHERE id IN ({_placeholders(len(case_ids))})", case_ids
+            ).fetchall()
+        }
+        entries = connection.execute(
+            f"SELECT id, label, outcome, tag_ids_json, payload_json FROM upload_cases WHERE id IN ({_placeholders(len(batch))})",
+            tuple(batch),
+        ).fetchall()
+        for entry in entries:
+            row_id = training_case_ids_by_entry[int(entry["id"])]
+            if str(entry["payload_json"]) == current[row_id]:
+                continue
+            connection.execute(
+                """
+                UPDATE training_cases
+                SET status = 'submitted', label = ?, outcome = ?, tag_ids_json = ?, payload_json = ?
                 WHERE id = ?
                 """,
                 (
-                    str(first["created_at"]),
-                    now,
-                    first["user_id"],
-                    first["client_identity_id"],
-                    int(latest["upload_id"]),
-                    int(row["id"]),
+                    str(entry["label"]),
+                    str(entry["outcome"]),
+                    str(entry["tag_ids_json"]),
+                    str(entry["payload_json"]),
+                    row_id,
                 ),
             )
-            content = connection.execute(
-                "SELECT label, outcome, tag_ids_json, payload_json FROM upload_cases WHERE id = ?",
-                (int(latest["id"]),),
-            ).fetchone()
-            if str(content["payload_json"]) != str(row["payload_json"]):
-                connection.execute(
-                    """
-                    UPDATE training_cases
-                    SET status = 'submitted', label = ?, outcome = ?, tag_ids_json = ?, payload_json = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        str(content["label"]),
-                        str(content["outcome"]),
-                        str(content["tag_ids_json"]),
-                        str(content["payload_json"]),
-                        int(row["id"]),
-                    ),
-                )
-            updated += 1
-    return {"updated": updated, "deleted": deleted}
 
 
 def _remaining_case_versions(connection, case_ids: list[str]) -> dict[str, tuple[Any, Any]]:

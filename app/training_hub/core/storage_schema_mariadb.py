@@ -156,6 +156,8 @@ def _init_database_mariadb(database_path: Path | str) -> None:
                 FOREIGN KEY (created_by_client_identity_id) REFERENCES client_identities(id),
                 FOREIGN KEY (source_upload_id) REFERENCES uploads(id),
                 KEY idx_training_cases_status (status),
+                KEY idx_training_cases_created_at (created_at),
+                KEY idx_training_cases_updated_at (updated_at),
                 KEY idx_training_cases_created_by_client_identity (created_by_client_identity_id)
             )
             """
@@ -207,7 +209,8 @@ def _init_database_mariadb(database_path: Path | str) -> None:
                 user_agent VARCHAR(300) NOT NULL DEFAULT '',
                 FOREIGN KEY (actor_user_id) REFERENCES users(id),
                 KEY idx_audit_logs_created_at (created_at),
-                KEY idx_audit_logs_actor (actor_user_id)
+                KEY idx_audit_logs_actor (actor_user_id),
+                KEY idx_audit_logs_target (target_type, target_id)
             )
             """
         )

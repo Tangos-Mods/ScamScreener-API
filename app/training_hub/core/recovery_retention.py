@@ -373,9 +373,13 @@ def _monitoring_snapshot(settings: TrainingHubSettings) -> dict[str, Any]:
     with sqlite3.connect(settings.database_path) as connection:
         users = int(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0])
         uploads = int(connection.execute("SELECT COUNT(*) FROM uploads").fetchone()[0])
-        cases = int(connection.execute("SELECT COUNT(*) FROM training_cases").fetchone()[0])
-        approved_cases = int(connection.execute("SELECT COUNT(*) FROM training_cases WHERE status = 'approved'").fetchone()[0])
-        rejected_cases = int(connection.execute("SELECT COUNT(*) FROM training_cases WHERE status = 'rejected'").fetchone()[0])
+        cases_by_status = {
+            str(row[0]): int(row[1])
+            for row in connection.execute("SELECT status, COUNT(*) FROM training_cases GROUP BY status").fetchall()
+        }
+        cases = sum(cases_by_status.values())
+        approved_cases = cases_by_status.get("approved", 0)
+        rejected_cases = cases_by_status.get("rejected", 0)
         runs = int(connection.execute("SELECT COUNT(*) FROM training_runs").fetchone()[0])
         audits = int(connection.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0])
         case_statistics = _training_case_statistics(connection, now, cases)
@@ -444,6 +448,7 @@ def _monitoring_snapshot(settings: TrainingHubSettings) -> dict[str, Any]:
             "login_failures_total": login_events,
             "mfa_failed": mfa_failed,
             "password_reset_requested": password_reset_requested,
+            "password_resets_total": password_reset_requested,
         },
         "alerts": alerts,
     }

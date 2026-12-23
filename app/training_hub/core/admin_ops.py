@@ -32,7 +32,7 @@ _ADMIN_CASE_FILTER_TOKEN_RE = re.compile(r"(?i)\b(?P<key>status|label):(?P<value
 _ADMIN_CASE_SORT_COLUMNS = {
     "id": "c.id",
     "case_id": "LOWER(c.case_id)",
-    "status": "LOWER(c.status)",
+    "status": "c.status",
     "label": "LOWER(COALESCE(c.label, ''))",
     "outcome": "LOWER(COALESCE(c.outcome, ''))",
     "updated": "c.updated_at",
@@ -40,6 +40,11 @@ _ADMIN_CASE_SORT_COLUMNS = {
 }
 _ADMIN_CASE_SORT_DEFAULT_BY = "updated"
 _ADMIN_CASE_SORT_DEFAULT_DIR = "desc"
+
+# How many entries the admin pages show.
+ADMIN_CASE_LIST_LIMIT = 200
+ADMIN_RUN_LIST_LIMIT = 50
+ADMIN_AUDIT_LOG_LIST_LIMIT = 200
 
 
 def _short_admin_case_id(case_id: str) -> str:
@@ -94,6 +99,8 @@ def _normalize_admin_case_sort(sort_by: str, sort_dir: str) -> tuple[str, str]:
 
 
 def _admin_users(database_path: Path) -> list[sqlite3.Row]:
+    # Collect the uploads of each owner first. Joining them with OR reads all uploads again for every user.
+    # UNION drops the second row of an upload that belongs to a user both directly and through a client.
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
         return connection.execute(
@@ -104,19 +111,24 @@ def _admin_users(database_path: Path) -> list[sqlite3.Row]:
                 u.email,
                 u.is_admin,
                 u.last_login_at,
-                COUNT(up.id) AS upload_count,
-                COALESCE(SUM(up.case_count), 0) AS case_count
+                COALESCE(owned.upload_count, 0) AS upload_count,
+                COALESCE(owned.case_count, 0) AS case_count
             FROM users u
-            LEFT JOIN uploads up ON (
-                up.user_id = u.id
-                OR EXISTS (
-                    SELECT 1
-                    FROM client_identities ci
-                    WHERE ci.id = up.client_identity_id AND ci.linked_user_id = u.id
-                )
-            )
-            GROUP BY u.id
-            ORDER BY u.created_at ASC
+            LEFT JOIN (
+                SELECT owner_id, COUNT(*) AS upload_count, SUM(case_count) AS case_count
+                FROM (
+                    SELECT user_id AS owner_id, id, case_count
+                    FROM uploads
+                    WHERE user_id IS NOT NULL
+                    UNION
+                    SELECT ci.linked_user_id, up.id, up.case_count
+                    FROM uploads up
+                    JOIN client_identities ci ON ci.id = up.client_identity_id
+                    WHERE ci.linked_user_id IS NOT NULL
+                ) owned_uploads
+                GROUP BY owner_id
+            ) owned ON owned.owner_id = u.id
+            ORDER BY u.created_at ASC, u.id ASC
             """
         ).fetchall()
 
@@ -138,7 +150,7 @@ def _admin_cases(
     conditions = ["c.content_deleted_at IS NULL"]
     params: list[Any] = []
     if parsed_filter["status"]:
-        conditions.append("LOWER(c.status) = ?")
+        conditions.append("c.status = ?")
         params.append(parsed_filter["status"])
     if parsed_filter["label"]:
         conditions.append("LOWER(c.label) = ?")
@@ -166,7 +178,7 @@ def _admin_cases(
             LEFT JOIN uploads up ON up.id = c.source_upload_id
             WHERE {where_clause}
             ORDER BY {order_clause}
-            LIMIT 200
+            LIMIT {ADMIN_CASE_LIST_LIMIT}
             """,
             tuple(params),
         ).fetchall()
@@ -177,6 +189,20 @@ def _admin_cases(
         item["mod_version"] = _admin_case_mod_version(str(row["source_user_agent"] or ""))
         cases.append(item)
     return cases
+
+
+def _admin_case_count(database_path: Path) -> int:
+    """Number of cases that the case page lists without a filter."""
+    with sqlite3.connect(database_path) as connection:
+        row = connection.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT 1 AS found FROM training_cases WHERE content_deleted_at IS NULL LIMIT ?
+            ) listed_cases
+            """,
+            (ADMIN_CASE_LIST_LIMIT,),
+        ).fetchone()
+    return int(row[0])
 
 
 def _case_text_search_patterns(text: str) -> list[str]:
@@ -425,7 +451,7 @@ def _message_classifications(
     return classifications
 
 
-def _admin_runs(database_path: Path) -> list[sqlite3.Row]:
+def _admin_runs(database_path: Path, limit: int = ADMIN_RUN_LIST_LIMIT) -> list[sqlite3.Row]:
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
         return connection.execute(
@@ -441,8 +467,9 @@ def _admin_runs(database_path: Path) -> list[sqlite3.Row]:
             FROM training_runs tr
             LEFT JOIN users u ON u.id = tr.started_by_user_id
             ORDER BY tr.created_at DESC
-            LIMIT 50
-            """
+            LIMIT ?
+            """,
+            (int(limit),),
         ).fetchall()
 
 
@@ -672,7 +699,7 @@ def _insert_audit_log(
     )
 
 
-def _admin_audit_logs(database_path: Path, limit: int = 200) -> list[sqlite3.Row]:
+def _admin_audit_logs(database_path: Path, limit: int = ADMIN_AUDIT_LOG_LIST_LIMIT) -> list[sqlite3.Row]:
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
         return connection.execute(

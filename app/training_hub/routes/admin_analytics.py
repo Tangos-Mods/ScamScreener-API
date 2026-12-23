@@ -11,7 +11,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 
 from ..config.settings import TrainingHubSettings
-from ..core.rendering import _admin_context
+from ..core.rendering import _render_admin
 from ..core.session_auth import _current_user_from_request
 from ..http.live_api_metrics import live_api_metrics_snapshot, merge_live_api_metrics_snapshots
 from ..http.persistent_api_metrics import combine_live_and_persistent_api_metrics
@@ -72,53 +72,38 @@ def register_admin_analytics_routes(app: FastAPI, settings: TrainingHubSettings)
         return user, None
 
     @app.get("/admin/analytics", response_class=HTMLResponse)
-    async def admin_analytics_statistics_alias(request: Request, notice: str = "", error: str = ""):
-        user, redirect = _require_admin(request)
-        if redirect is not None:
-            return redirect
-        context = await run_in_threadpool(
-            _admin_context,
-            request=request,
-            settings=settings,
-            user=user,
-            notice=notice,
-            error=error,
-        )
-        context["admin_page"] = "analytics_statistics"
-        return app.state.templates.TemplateResponse(request, "admin_analytics_statistics.html", context)
-
     @app.get("/admin/analytics/statistics", response_class=HTMLResponse)
     async def admin_analytics_statistics(request: Request, notice: str = "", error: str = ""):
         user, redirect = _require_admin(request)
         if redirect is not None:
             return redirect
-        context = await run_in_threadpool(
-            _admin_context,
+        return await run_in_threadpool(
+            _render_admin,
             request=request,
+            templates=app.state.templates,
             settings=settings,
             user=user,
             notice=notice,
             error=error,
+            page="analytics_statistics",
         )
-        context["admin_page"] = "analytics_statistics"
-        return app.state.templates.TemplateResponse(request, "admin_analytics_statistics.html", context)
 
     @app.get("/admin/analytics/metrics", response_class=HTMLResponse)
     async def admin_analytics_metrics(request: Request, notice: str = "", error: str = ""):
         user, redirect = _require_admin(request)
         if redirect is not None:
             return redirect
-        context = await run_in_threadpool(
-            _admin_context,
+        return await run_in_threadpool(
+            _render_admin,
             request=request,
+            templates=app.state.templates,
             settings=settings,
             user=user,
             notice=notice,
             error=error,
+            page="analytics_metrics",
+            extra_context={"live_api_metrics": await _combined_live_api_metrics_snapshot(request.app, settings)},
         )
-        context["admin_page"] = "analytics_metrics"
-        context["live_api_metrics"] = await _combined_live_api_metrics_snapshot(request.app, settings)
-        return app.state.templates.TemplateResponse(request, "admin_analytics_metrics.html", context)
 
     @app.get("/admin/analytics/metrics/stream")
     async def admin_analytics_metrics_stream(request: Request):

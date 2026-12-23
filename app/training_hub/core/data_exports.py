@@ -781,24 +781,26 @@ def _build_user_data_export_archive(
 
 def _case_pages(database_path: Path | str, condition: str, params: tuple[int, ...]) -> Iterator[list[dict[str, Any]]]:
     """Read cases in pages, newest first."""
-    last_id: int | None = None
-    while True:
+    with sqlite3.connect(database_path) as connection:
+        # Only the IDs: a page query with this condition would find and sort all cases of the user every time.
+        case_ids = [
+            int(row[0])
+            for row in connection.execute(f"SELECT id FROM training_cases WHERE {condition} ORDER BY id DESC", params).fetchall()
+        ]
+    for start in range(0, len(case_ids), _CASE_PAGE_SIZE):
+        page_ids = case_ids[start : start + _CASE_PAGE_SIZE]
         with sqlite3.connect(database_path) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 f"""
                 SELECT id, case_id, created_at, updated_at, status, label, outcome, tag_ids_json, payload_json, source_upload_id
                 FROM training_cases
-                WHERE ({condition}) AND id < ?
+                WHERE id IN ({", ".join("?" for _ in page_ids)})
                 ORDER BY id DESC
-                LIMIT ?
                 """,
-                (*params, last_id if last_id is not None else 2**63 - 1, _CASE_PAGE_SIZE),
+                tuple(page_ids),
             ).fetchall()
-        if not rows:
-            return
         yield [_serialize_case_row(row) for row in rows]
-        last_id = int(rows[-1]["id"])
 
 
 def _write_export_document(

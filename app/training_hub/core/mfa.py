@@ -416,6 +416,8 @@ def _mfa_state(settings: TrainingHubSettings, user_id: int) -> dict[str, Any]:
 
 
 def _user_requires_admin_mfa_setup(settings: TrainingHubSettings, user_id: int) -> bool:
+    if settings.external_auth_enabled or not settings.admin_mfa_required:
+        return False
     return bool(_mfa_state(settings, int(user_id)).get("admin_setup_required"))
 
 
