@@ -209,24 +209,19 @@
         }
     }
 
-    function setRowCount(count) {
-        while (rows.length > count) {
-            rows.pop().element.remove();
-        }
-        const added = document.createDocumentFragment();
-        while (rows.length < count) {
-            const element = document.importNode(rowTemplate.content, true).firstElementChild;
-            rows.push({
-                element,
-                cells: element.querySelectorAll("[data-cell]"),
-                deals: element.querySelectorAll(".deal"),
-                track: element.querySelector(".balance-track > svg"),
-                bar: element.querySelector(".balance-track > svg > rect"),
-                tone: "unknown",
-            });
-            added.append(element);
-        }
-        grid.append(added);
+    function addRow() {
+        const element = document.importNode(rowTemplate.content, true).firstElementChild;
+        const row = {
+            element,
+            cells: element.querySelectorAll("[data-cell]"),
+            deals: element.querySelectorAll(".deal"),
+            track: element.querySelector(".balance-track > svg"),
+            bar: element.querySelector(".balance-track > svg > rect"),
+            tone: "unknown",
+        };
+        rows.push(row);
+        grid.append(element);
+        return row;
     }
 
     function fillRow(row, item) {
@@ -297,18 +292,27 @@
             setText(emptyButton, "Try again");
         }
         table.setAttribute("aria-busy", "false");
-        showRows(0);
+        for (const row of rows.splice(Math.min(rowLimit, items.length))) {
+            row.element.remove();
+        }
+        void fillRows(0);
     }
 
-    function showRows(firstChanged) {
-        const shown = items.slice(0, rowLimit);
-        setRowCount(shown.length);
-        for (let index = firstChanged; index < shown.length; index += 1) {
-            fillRow(rows[index], shown[index]);
+    // Works in steps, so typing and scrolling stay smooth while hundreds of rows change.
+    async function fillRows(first) {
+        const current = items;
+        const end = Math.min(rowLimit, current.length);
+        sentinel.hidden = end === current.length;
+        moreNote.hidden = sentinel.hidden;
+        for (let index = first; index < end; index += 1) {
+            if (index > first && index % batchSize === 0) {
+                await new Promise((resolve) => window.setTimeout(resolve));
+                if (items !== current) {
+                    return;
+                }
+            }
+            fillRow(rows[index] || addRow(), current[index]);
         }
-        const hasMore = items.length > shown.length;
-        sentinel.hidden = !hasMore;
-        moreNote.hidden = !hasMore;
         if (observer) {
             // The observer only reports changes. In a high window the sentinel can stay within
             // its margin after a batch; observing it anew makes the next batch load as well.
@@ -331,7 +335,7 @@
 
     function showMore() {
         rowLimit += batchSize;
-        showRows(rows.length);
+        void fillRows(rows.length);
     }
 
     // Names of the sellers
@@ -548,7 +552,9 @@
     }
 
     applyFiltersAndSort();
-    setRowCount(placeholderRows);
+    for (let index = 0; index < placeholderRows; index += 1) {
+        addRow();
+    }
     showCountdown(true);
     void refresh();
     window.setInterval(tick, 1000);
