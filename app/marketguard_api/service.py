@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
@@ -17,8 +18,15 @@ from .exceptions import (
     MarketGuardStorageError,
     bounded_retry_after,
 )
-from .item_keys import resolve_auction_item
-from .models import BazaarSnapshot, LowestBinSnapshot, LowestBinV2Entry, LowestBinV2Snapshot
+from .item_cache import CachedItemResolver
+from .item_keys import AuctionItem, resolve_auction_item, resolve_item
+from .models import (
+    BazaarProductSnapshot,
+    BazaarSnapshot,
+    LowestBinSnapshot,
+    LowestBinV2Entry,
+    LowestBinV2Snapshot,
+)
 from .single_flight import SingleFlight
 from .storage import (
     MarketGuardStorage,
@@ -29,7 +37,9 @@ from .storage import (
 
 logger = logging.getLogger(__name__)
 
-SnapshotT = TypeVar("SnapshotT", StoredLowestBinSnapshot, BazaarSnapshot)
+SnapshotT = TypeVar("SnapshotT", LowestBinV2Snapshot, BazaarSnapshot)
+
+_COMPACT_UUID = re.compile(r"[0-9a-f]{32}")
 
 # Keys of the calls that concurrent requests share.
 _READ = "read"
@@ -76,12 +86,11 @@ class LowestBinIndexBuilder:
         "stack_counts",
         "total_bin_auctions",
         "skipped_bin_auctions",
+        "resolve_item",
     )
 
-    def __init__(self) -> None:
-        self.reset()
-
-    def reset(self) -> None:
+    def __init__(self, resolver: Callable[[str, str], AuctionItem | None] = resolve_item) -> None:
+        self.resolve_item = resolver
         self.lowest_bins: dict[str, float] = {}
         self.auctioneer_uuids: dict[str, str] = {}
         self.item_names: dict[str, str] = {}
@@ -132,7 +141,7 @@ def fold_auctions_into_index(auctions: list[dict[str, Any]], accumulator: Lowest
             continue
 
         try:
-            resolved_item = resolve_auction_item(auction)
+            resolved_item = resolve_auction_item(auction, accumulator.resolve_item)
         except Exception:
             # Last resort: a listing nobody foresaw must not cost the prices of all the others.
             if not reported_unexpected_error:
@@ -172,13 +181,16 @@ def build_lowestbin_index(auctions: list[dict[str, Any]]) -> LowestBinIndex:
 class _IndexingPageConsumer:
     """Feeds streamed auction pages into a :class:`LowestBinIndexBuilder`."""
 
-    __slots__ = ("_builder",)
+    __slots__ = ("_builder", "_resolver")
 
-    def __init__(self) -> None:
-        self._builder = LowestBinIndexBuilder()
+    def __init__(self, resolver: CachedItemResolver) -> None:
+        self._resolver = resolver
+        self.reset()
 
     def reset(self) -> None:
-        self._builder.reset()
+        # A new builder instead of an emptied one: a page of the failed attempt
+        # may still be decoding in its thread and must not end up in the new index.
+        self._builder = LowestBinIndexBuilder(self._resolver.resolve)
 
     async def add_page(self, auctions: list[dict[str, Any]]) -> None:
         # Decoding ~100k NBT item payloads is seconds of CPU; keep it off the
@@ -219,20 +231,14 @@ class _SnapshotService(Generic[SnapshotT]):
         # a slow refresh into an outage for every other caller.
         self._inline_refresh_enabled = True
 
-    # What the datasets do differently. _read and _write block and run in a worker thread.
+    # What the datasets do differently.
 
     def _read(self) -> SnapshotT | None:
+        """Load the stored snapshot. Blocks, so it runs in a worker thread."""
         raise NotImplementedError
 
-    def _write(self, snapshot: SnapshotT) -> SnapshotT:
-        """Persist ``snapshot`` and return it with everything a response needs."""
-        raise NotImplementedError
-
-    async def _fetch(self) -> SnapshotT:
-        raise NotImplementedError
-
-    @staticmethod
-    def _as_stale(snapshot: SnapshotT) -> SnapshotT:
+    async def _fetch_and_store(self) -> SnapshotT:
+        """Get a new snapshot from Hypixel and persist it."""
         raise NotImplementedError
 
     @property
@@ -249,12 +255,12 @@ class _SnapshotService(Generic[SnapshotT]):
         await self._flights.aclose()
         await self._client.aclose()
 
-    async def _refresh(self) -> SnapshotT:
+    async def refresh(self) -> SnapshotT:
         """Fetch a new snapshot from Hypixel, joining a refresh that is already running.
 
         Entry point for the background refresher and, without one, for requests.
         """
-        return await self._flights.run(_REFRESH, self._fetch_and_persist)
+        return await self._flights.run(_REFRESH, self._run_refresh)
 
     async def _load(self) -> SnapshotT:
         """Serve the current snapshot, waiting for Hypixel only when nothing else is left."""
@@ -270,17 +276,17 @@ class _SnapshotService(Generic[SnapshotT]):
         ):
             # Somebody is on it, or Hypixel just failed. The last good snapshot
             # beats making the caller wait for upstream.
-            return self._as_stale(current)
+            return replace(current, is_stale=True)
         if recent_failure is not None:
             raise recent_failure
 
         try:
-            return await self._refresh()
+            return await self.refresh()
         except (HypixelUpstreamError, MarketGuardStorageError):
             if not servable:
                 raise
             logger.warning("Serving stale MarketGuard %s data after a failed refresh.", self._dataset)
-            return self._as_stale(current)
+            return replace(current, is_stale=True)
 
     async def _current_snapshot(self) -> SnapshotT | None:
         """The snapshot in memory, or a newer one from MariaDB once that one is no longer fresh."""
@@ -303,9 +309,9 @@ class _SnapshotService(Generic[SnapshotT]):
         if stored is not None and (self._current is None or stored.generated_at > self._current.generated_at):
             self._current = stored
 
-    async def _fetch_and_persist(self) -> SnapshotT:
+    async def _run_refresh(self) -> SnapshotT:
         try:
-            snapshot = await asyncio.to_thread(self._write, await self._fetch())
+            snapshot = await self._fetch_and_store()
         except HypixelUpstreamError as exc:
             self._remember_failure(exc)
             raise
@@ -367,16 +373,58 @@ class LowestBinService(_SnapshotService[StoredLowestBinSnapshot]):
         storage: MarketGuardStorage | None = None,
     ) -> None:
         super().__init__(settings, client or HypixelAuctionClient(settings), clock, storage)
-
-    async def refresh(self) -> LowestBinSnapshot:
-        return (await self._refresh()).snapshot
-
-    async def get_lowest_bins(self) -> LowestBinSnapshot:
-        return (await self._load()).snapshot
+        self._item_resolver = CachedItemResolver()
 
     async def get_lowest_bins_v2(self) -> LowestBinV2Snapshot:
-        stored = await self._load()
+        return await self._load()
+
+    async def _fetch_and_store(self) -> LowestBinV2Snapshot:
+        # Stream the auction house instead of collecting it: the payloads only
+        # matter while they are being decoded, and holding all of them at once
+        # is what made the host OOM-kill this process.
+        consumer = _IndexingPageConsumer(self._item_resolver)
+        summary = await self._client.stream_snapshot(consumer)
+        index = consumer.build()
+        if not index.lowest_bins:
+            # Storing this would replace every known price with nothing and still report "ok".
+            raise HypixelUpstreamError("Hypixel API returned an auction snapshot without usable BIN listings.")
+        self._item_resolver.finish_refresh()
+
+        stored = StoredLowestBinSnapshot(
+            snapshot=LowestBinSnapshot(
+                generated_at=_clock_datetime(self._clock()),
+                snapshot_last_updated=summary.last_updated,
+                total_pages=summary.total_pages,
+                total_auctions=summary.total_auctions,
+                total_bin_auctions=index.total_bin_auctions,
+                items=index.lowest_bins,
+                is_stale=False,
+            ),
+            auctioneer_uuids=index.metadata.auctioneer_uuids,
+            item_names=index.metadata.item_names,
+            stack_counts=index.metadata.stack_counts,
+        )
+        return await asyncio.to_thread(self._store, stored)
+
+    def _store(self, stored: StoredLowestBinSnapshot) -> LowestBinV2Snapshot:
+        self._storage.write_lowestbin_snapshot(
+            stored.snapshot,
+            auctioneer_uuids=stored.auctioneer_uuids,
+            item_names=stored.item_names,
+            stack_counts=stored.stack_counts,
+        )
+        return self._with_averages(stored)
+
+    def _read(self) -> LowestBinV2Snapshot | None:
+        stored = self._storage.read_lowestbin_snapshot()
+        return None if stored is None else self._with_averages(stored)
+
+    def _with_averages(self, stored: StoredLowestBinSnapshot) -> LowestBinV2Snapshot:
         snapshot = stored.snapshot
+        averages = self._storage.get_averages(
+            list(snapshot.items),
+            anchor_day=snapshot_day_from_last_updated(snapshot.snapshot_last_updated),
+        )
         items: dict[str, LowestBinV2Entry] = {}
 
         for item_key, price in snapshot.items.items():
@@ -384,7 +432,7 @@ class LowestBinService(_SnapshotService[StoredLowestBinSnapshot]):
             if not auctioneer_uuid:
                 logger.warning("Missing auctioneer UUID for Lowest BIN key %s at price %s.", item_key, price)
                 continue
-            average_window = stored.averages.get(item_key)
+            average_window = averages.get(item_key)
             items[item_key] = LowestBinV2Entry(
                 price=price,
                 auctioneer_uuid=auctioneer_uuid,
@@ -401,57 +449,6 @@ class LowestBinService(_SnapshotService[StoredLowestBinSnapshot]):
             total_auctions=snapshot.total_auctions,
             total_bin_auctions=snapshot.total_bin_auctions,
             items=items,
-            is_stale=snapshot.is_stale,
-        )
-
-    def _read(self) -> StoredLowestBinSnapshot | None:
-        stored = self._storage.read_lowestbin_snapshot()
-        return None if stored is None else self._with_averages(stored)
-
-    def _write(self, snapshot: StoredLowestBinSnapshot) -> StoredLowestBinSnapshot:
-        self._storage.write_lowestbin_snapshot(
-            snapshot.snapshot,
-            auctioneer_uuids=snapshot.auctioneer_uuids,
-            item_names=snapshot.item_names,
-            stack_counts=snapshot.stack_counts,
-        )
-        return self._with_averages(snapshot)
-
-    def _with_averages(self, stored: StoredLowestBinSnapshot) -> StoredLowestBinSnapshot:
-        averages = self._storage.get_averages(
-            list(stored.snapshot.items),
-            anchor_day=snapshot_day_from_last_updated(stored.snapshot_last_updated),
-        )
-        return replace(stored, averages=averages)
-
-    @staticmethod
-    def _as_stale(snapshot: StoredLowestBinSnapshot) -> StoredLowestBinSnapshot:
-        return replace(snapshot, snapshot=replace(snapshot.snapshot, is_stale=True))
-
-    async def _fetch(self) -> StoredLowestBinSnapshot:
-        # Stream the auction house instead of collecting it: the payloads only
-        # matter while they are being decoded, and holding all of them at once
-        # is what made the host OOM-kill this process.
-        consumer = _IndexingPageConsumer()
-        summary = await self._client.stream_snapshot(consumer)
-        index = consumer.build()
-        if not index.lowest_bins:
-            # Storing this would replace every known price with nothing and still report "ok".
-            raise HypixelUpstreamError("Hypixel API returned an auction snapshot without usable BIN listings.")
-
-        return StoredLowestBinSnapshot(
-            snapshot=LowestBinSnapshot(
-                generated_at=_clock_datetime(self._clock()),
-                snapshot_last_updated=summary.last_updated,
-                total_pages=summary.total_pages,
-                total_auctions=summary.total_auctions,
-                total_bin_auctions=index.total_bin_auctions,
-                items=index.lowest_bins,
-                is_stale=False,
-            ),
-            auctioneer_uuids=index.metadata.auctioneer_uuids,
-            item_names=index.metadata.item_names,
-            stack_counts=index.metadata.stack_counts,
         )
 
 
@@ -467,25 +464,16 @@ class BazaarService(_SnapshotService[BazaarSnapshot]):
     ) -> None:
         super().__init__(settings, client or HypixelBazaarClient(settings), clock, storage)
 
-    async def refresh(self) -> BazaarSnapshot:
-        return await self._refresh()
-
     async def get_bazaar(self) -> BazaarSnapshot:
         return await self._load()
 
     def _read(self) -> BazaarSnapshot | None:
         return self._storage.read_bazaar_snapshot()
 
-    def _write(self, snapshot: BazaarSnapshot) -> BazaarSnapshot:
-        self._storage.write_bazaar_snapshot(snapshot)
-        return snapshot
+    async def _fetch_and_store(self) -> BazaarSnapshot:
+        return await asyncio.to_thread(self._store, await self._client.fetch_snapshot())
 
-    @staticmethod
-    def _as_stale(snapshot: BazaarSnapshot) -> BazaarSnapshot:
-        return replace(snapshot, is_stale=True)
-
-    async def _fetch(self) -> BazaarSnapshot:
-        bazaar_snapshot = await self._client.fetch_snapshot()
+    def _store(self, bazaar_snapshot: BazaarProductSnapshot) -> BazaarSnapshot:
         if not bazaar_snapshot.products:
             raise HypixelUpstreamError("Hypixel API returned a bazaar snapshot without usable products.")
         products: dict[str, dict[str, float | int | str]] = {}
@@ -512,12 +500,14 @@ class BazaarService(_SnapshotService[BazaarSnapshot]):
                 "sellMovingWeek": sell_moving_week,
             }
 
-        return BazaarSnapshot(
+        snapshot = BazaarSnapshot(
             generated_at=_clock_datetime(self._clock()),
             snapshot_last_updated=bazaar_snapshot.last_updated,
             products=dict(sorted(products.items(), key=lambda item: item[0].lower())),
             is_stale=False,
         )
+        self._storage.write_bazaar_snapshot(snapshot)
+        return snapshot
 
 
 def _decimal_difference(left: float, right: float) -> float:
@@ -541,9 +531,7 @@ def _spread_percentage(spread: float, sell_price: float) -> float:
 
 def _parse_auctioneer_uuid(value: object) -> str | None:
     parsed = str(value or "").strip().lower()
-    if len(parsed) != 32 or not all(character in "0123456789abcdef" for character in parsed):
-        return None
-    return parsed
+    return parsed if _COMPACT_UUID.fullmatch(parsed) else None
 
 
 def _parse_item_name(value: object, fallback: str) -> str:
@@ -570,5 +558,5 @@ def _clock_datetime(clock_value: float) -> datetime:
     return datetime.fromtimestamp(float(clock_value), tz=timezone.utc)
 
 
-def _age_seconds(snapshot: StoredLowestBinSnapshot | BazaarSnapshot, now: float) -> float:
+def _age_seconds(snapshot: LowestBinV2Snapshot | BazaarSnapshot, now: float) -> float:
     return now - snapshot.generated_at.timestamp()

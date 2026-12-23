@@ -33,7 +33,7 @@ from app.marketguard_api.models import AuctionPage
 from app.marketguard_api.config import MarketGuardSettings
 from app.marketguard_api.item_keys import resolve_auction_item
 from app.marketguard_api.main import create_marketguard_app
-from app.marketguard_api.models import BazaarSnapshot, LowestBinSnapshot
+from app.marketguard_api.models import BazaarSnapshot, LowestBinSnapshot, LowestBinV2Snapshot
 from app.marketguard_api.nbt import parse_inventory_nbt
 from app.marketguard_api.player_service import PlayerService
 from app.marketguard_api.refresher import MarketSnapshotRefresher, build_refresh_supervisor
@@ -1822,9 +1822,9 @@ def test_lowestbin_returns_stale_cache_when_refresh_fails() -> None:
     service = _marketguard_service(settings, _handler, clock=lambda: clock[0])
 
     async def _exercise_service() -> tuple[Any, Any]:
-        first_snapshot = await service.get_lowest_bins()
+        first_snapshot = await service.get_lowest_bins_v2()
         clock[0] = 6.0
-        second_snapshot = await service.get_lowest_bins()
+        second_snapshot = await service.get_lowest_bins_v2()
         await service.aclose()
         return first_snapshot, second_snapshot
 
@@ -1832,7 +1832,7 @@ def test_lowestbin_returns_stale_cache_when_refresh_fails() -> None:
 
     assert first.is_stale is False
     assert second.is_stale is True
-    assert second.items == {"HYPERION": 99_000_000.0}
+    assert _prices(second) == {"HYPERION": 99_000_000.0}
     assert request_count == 2
 
 
@@ -2678,6 +2678,10 @@ def _training_hub_settings(
     )
 
 
+def _prices(snapshot: LowestBinV2Snapshot) -> dict[str, float]:
+    return {item_key: entry.price for item_key, entry in snapshot.items.items()}
+
+
 class _MemoryMarketGuardStorage:
     def __init__(self, *, retention_days: int) -> None:
         self._retention_days = max(31, int(retention_days))
@@ -3035,7 +3039,7 @@ def test_background_refresher_keeps_requests_off_the_upstream_path() -> None:
 
         # Snapshot is now past its TTL, but the refresher owns refreshing it.
         clock[0] = 60.0
-        snapshot = await service.get_lowest_bins()
+        snapshot = await service.get_lowest_bins_v2()
         served_without_upstream = request_count
 
         await refresher.stop()
@@ -3045,7 +3049,7 @@ def test_background_refresher_keeps_requests_off_the_upstream_path() -> None:
     snapshot, after_first_refresh, served_without_upstream = asyncio.run(_exercise())
 
     assert after_first_refresh >= 1
-    assert snapshot.items == {"HYPERION": 100_000_000.0}
+    assert _prices(snapshot) == {"HYPERION": 100_000_000.0}
     assert snapshot.is_stale is True
     # The request served the stored snapshot instead of paying for a fetch.
     assert served_without_upstream == after_first_refresh
@@ -3229,13 +3233,13 @@ def test_concurrent_lowestbin_requests_trigger_a_single_upstream_refresh() -> No
     service = _marketguard_service(settings, _handler, clock=lambda: 0.0)
 
     async def _exercise() -> list[Any]:
-        snapshots = await asyncio.gather(*(service.get_lowest_bins() for _ in range(8)))
+        snapshots = await asyncio.gather(*(service.get_lowest_bins_v2() for _ in range(8)))
         await service.aclose()
         return snapshots
 
     snapshots = asyncio.run(_exercise())
 
-    assert all(snapshot.items == {"HYPERION": 100_000_000.0} for snapshot in snapshots)
+    assert all(_prices(snapshot) == {"HYPERION": 100_000_000.0} for snapshot in snapshots)
     assert request_count == 1
 
 
@@ -3466,9 +3470,9 @@ def test_lowestbin_refresh_indexes_every_page() -> None:
     assert snapshot.total_pages == 3
     assert snapshot.total_auctions == 3
     assert snapshot.total_bin_auctions == 3
-    assert snapshot.items["ITEM_0"] == 1_000.0
-    assert snapshot.items["ITEM_1"] == 2_000.0
-    assert snapshot.items["ITEM_2"] == 3_000.0
+    assert snapshot.items["ITEM_0"].price == 1_000.0
+    assert snapshot.items["ITEM_1"].price == 2_000.0
+    assert snapshot.items["ITEM_2"].price == 3_000.0
 
 
 def test_auction_snapshot_drift_discards_the_partial_index() -> None:

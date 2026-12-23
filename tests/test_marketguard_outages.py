@@ -192,7 +192,7 @@ def test_snapshot_from_the_future_does_not_block_refreshes(dataset: str) -> None
 
         build = _marketguard_service if dataset == "lowestbin" else _marketguard_bazaar_service
         service = build(_marketguard_settings(), _handler, clock=lambda: clock[0])
-        read = service.get_lowest_bins if dataset == "lowestbin" else service.get_bazaar
+        read = service.get_lowest_bins_v2 if dataset == "lowestbin" else service.get_bazaar
         await read()
         clock[0] = _NOW
         snapshot = await read()

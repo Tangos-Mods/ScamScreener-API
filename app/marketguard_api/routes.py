@@ -5,8 +5,11 @@ import hashlib
 import ipaddress
 import json
 import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -24,7 +27,10 @@ from .exceptions import (
 from .models import (
     ApiErrorResponse,
     BazaarResponse,
+    BazaarSnapshot,
+    LowestBinV2Entry,
     LowestBinV2Response,
+    LowestBinV2Snapshot,
     LowestBinQueryRequest,
     PlayerFinanceQuery,
     PlayerFinanceResponse,
@@ -35,16 +41,59 @@ from .models import (
 from .player_service import PlayerService
 from .player_metrics import PlayerQueryMetrics
 from .service import BazaarService, LowestBinService
+from .single_flight import SingleFlight
 
 _RATE_LIMIT_RETRY_AFTER_EXAMPLE = "60"
-_CACHE_KEY_LOWESTBIN_V2 = "lowestbin:v2"
-_CACHE_KEY_BAZAAR_V1 = "bazaar:v1"
 _CACHE_KEY_PLAYERS_V1_PREFIX = "players:v1:"
 _CACHE_KEY_PLAYER_FINANCE_V1_PREFIX = "player-finance:v1:"
 _READINESS_OK_DETAIL = "All MarketGuard datasets are fresh and available."
 _READINESS_DEGRADED_DETAIL = "At least one MarketGuard dataset is stale."
 _READINESS_UNAVAILABLE_DETAIL = "At least one MarketGuard dataset is unavailable."
 _HYPIXEL_KEY_ERROR_DETAIL = "Hypixel API key is missing or invalid."
+
+
+@dataclass(frozen=True, slots=True)
+class _EncodedProducts:
+    source: Mapping[str, Any]
+    products: Mapping[str, Any]
+    json: bytes
+
+
+class _ProductsEncoder:
+    """Encodes the products of a dataset once per snapshot instead of once per request.
+
+    They make up half a megabyte of JSON, and every client polls all of it.
+    """
+
+    def __init__(self, to_products: Callable[[Mapping[str, Any]], Mapping[str, Any]]) -> None:
+        self._to_products = to_products
+        self._latest: _EncodedProducts | None = None
+        self._flights: SingleFlight[_EncodedProducts] = SingleFlight()
+
+    async def encode(self, source: Mapping[str, Any]) -> _EncodedProducts:
+        latest = self._latest
+        if latest is None or latest.source is not source:
+            latest = await self._flights.run(f"encode-{id(source)}", lambda: asyncio.to_thread(self._encode, source))
+            self._latest = latest
+        return latest
+
+    def _encode(self, source: Mapping[str, Any]) -> _EncodedProducts:
+        products = self._to_products(source)
+        return _EncodedProducts(source=source, products=products, json=JSONResponse(products).body)
+
+
+def _lowestbin_products(items: Mapping[str, LowestBinV2Entry]) -> dict[str, dict[str, object]]:
+    return {
+        item_key: {
+            "price": entry.price,
+            "auctioneerUuid": entry.auctioneer_uuid,
+            "item_name": entry.item_name,
+            "count": entry.stack_count,
+            "avg7d": _round_lowestbin_average(entry.avg_7d),
+            "avg30d": _round_lowestbin_average(entry.avg_30d),
+        }
+        for item_key, entry in items.items()
+    }
 
 
 def _round_lowestbin_average(value: float | None) -> int | None:
@@ -89,6 +138,8 @@ def register_marketguard_routes(
     marketguard_service = service or LowestBinService(marketguard_settings, storage=shared_storage)
     marketguard_bazaar_service = bazaar_service or BazaarService(marketguard_settings, storage=shared_storage)
     marketguard_player_service = player_service or PlayerService(marketguard_settings)
+    lowestbin_encoder = _ProductsEncoder(_lowestbin_products)
+    bazaar_encoder = _ProductsEncoder(lambda products: products)
     player_query_metrics = PlayerQueryMetrics()
     player_query_inflight: dict[str, asyncio.Task[dict[str, object]]] = {}
     player_query_inflight_lock = asyncio.Lock()
@@ -157,13 +208,7 @@ def register_marketguard_routes(
 
         return await asyncio.shield(task)
 
-    async def _load_lowestbin_payload(request: Request) -> tuple[dict[str, object], bool]:
-        cached_response = await _read_cached_response(request, _CACHE_KEY_LOWESTBIN_V2)
-        if cached_response is not None:
-            return (
-                _marketguard_payload_with_status(cached_response.payload, is_stale=cached_response.is_stale),
-                cached_response.is_stale,
-            )
+    async def _load_lowestbin() -> tuple[LowestBinV2Snapshot, _EncodedProducts]:
         try:
             snapshot = await marketguard_service.get_lowest_bins_v2()
         except HypixelRateLimitError as exc:
@@ -178,24 +223,7 @@ def register_marketguard_routes(
                 status_code=503,
                 detail="Lowest BIN data is temporarily unavailable.",
             ) from exc
-
-        payload: dict[str, object] = {
-            "status": _marketguard_top_level_status(snapshot.is_stale),
-            "lastUpdated": snapshot.snapshot_last_updated,
-            "products": {
-                item_key: {
-                    "price": entry.price,
-                    "auctioneerUuid": entry.auctioneer_uuid,
-                    "item_name": entry.item_name,
-                    "count": entry.stack_count,
-                    "avg7d": _round_lowestbin_average(entry.avg_7d),
-                    "avg30d": _round_lowestbin_average(entry.avg_30d),
-                }
-                for item_key, entry in snapshot.items.items()
-            },
-        }
-        await _write_cached_response(request, _CACHE_KEY_LOWESTBIN_V2, payload, is_stale=snapshot.is_stale)
-        return payload, snapshot.is_stale
+        return snapshot, await lowestbin_encoder.encode(snapshot.items)
 
     @app.get(
         "/api/v2/lowestbin",
@@ -205,15 +233,15 @@ def register_marketguard_routes(
             503: _error_response_docs("Lowest BIN data is temporarily unavailable.", retry_after=True),
         },
     )
-    async def lowestbin_v2(request: Request, response: Response) -> JSONResponse:
+    async def lowestbin_v2(request: Request) -> Response:
         await _apply_rate_limit(
             request,
             route_key="lowestbin",
             max_requests=int(marketguard_settings.lowestbin_rate_limit_per_minute),
             trusted_proxies=marketguard_settings.trusted_proxies,
         )
-        payload, is_stale = await _load_lowestbin_payload(request)
-        return _json_cache_response(marketguard_settings, payload, is_stale=is_stale)
+        snapshot, encoded = await _load_lowestbin()
+        return _market_data_response(marketguard_settings, snapshot, encoded)
 
     @app.api_route(
         "/api/v2/lowestbin",
@@ -231,14 +259,15 @@ def register_marketguard_routes(
             max_requests=int(marketguard_settings.lowestbin_rate_limit_per_minute),
             trusted_proxies=marketguard_settings.trusted_proxies,
         )
-        payload, is_stale = await _load_lowestbin_payload(request)
-        products = payload.get("products")
-        if not isinstance(products, dict):
-            raise HTTPException(status_code=503, detail="Lowest BIN data is temporarily unavailable.")
-        requested = dict.fromkeys(query.products)
-        filtered_payload = dict(payload)
-        filtered_payload["products"] = {key: products[key] for key in requested if key in products}
-        return _json_cache_response(marketguard_settings, filtered_payload, is_stale=is_stale)
+        snapshot, encoded = await _load_lowestbin()
+        payload: dict[str, object] = {
+            "status": _marketguard_top_level_status(snapshot.is_stale),
+            "lastUpdated": snapshot.snapshot_last_updated,
+            "products": {
+                key: encoded.products[key] for key in dict.fromkeys(query.products) if key in encoded.products
+            },
+        }
+        return _json_cache_response(marketguard_settings, payload, is_stale=snapshot.is_stale)
 
     @app.get(
         "/api/v1/bazaar",
@@ -248,20 +277,13 @@ def register_marketguard_routes(
             503: _error_response_docs("Bazaar data is temporarily unavailable.", retry_after=True),
         },
     )
-    async def bazaar(request: Request, response: Response) -> JSONResponse:
+    async def bazaar(request: Request) -> Response:
         await _apply_rate_limit(
             request,
             route_key="bazaar",
             max_requests=int(marketguard_settings.lowestbin_rate_limit_per_minute),
             trusted_proxies=marketguard_settings.trusted_proxies,
         )
-        cached_response = await _read_cached_response(request, _CACHE_KEY_BAZAAR_V1)
-        if cached_response is not None:
-            return _json_cache_response(
-                marketguard_settings,
-                _marketguard_payload_with_status(cached_response.payload, is_stale=cached_response.is_stale),
-                is_stale=cached_response.is_stale,
-            )
         try:
             snapshot = await marketguard_bazaar_service.get_bazaar()
         except HypixelRateLimitError as exc:
@@ -277,13 +299,7 @@ def register_marketguard_routes(
                 detail="Bazaar data is temporarily unavailable.",
             ) from exc
 
-        payload = {
-            "status": _marketguard_top_level_status(snapshot.is_stale),
-            "lastUpdated": snapshot.snapshot_last_updated,
-            "products": snapshot.products,
-        }
-        await _write_cached_response(request, _CACHE_KEY_BAZAAR_V1, payload, is_stale=snapshot.is_stale)
-        return _json_cache_response(marketguard_settings, payload, is_stale=snapshot.is_stale)
+        return _market_data_response(marketguard_settings, snapshot, await bazaar_encoder.encode(snapshot.products))
 
     @app.api_route(
         "/api/v1/players",
@@ -513,6 +529,20 @@ def _cache_headers(settings: MarketGuardSettings, *, is_stale: bool) -> dict[str
         "X-Data-Stale": "true" if is_stale else "false",
         "X-API-Provider": "Pankraz01",
     }
+
+
+def _market_data_response(
+    settings: MarketGuardSettings,
+    snapshot: LowestBinV2Snapshot | BazaarSnapshot,
+    encoded: _EncodedProducts,
+) -> Response:
+    status = _marketguard_top_level_status(snapshot.is_stale)
+    head = f'{{"status":"{status}","lastUpdated":{int(snapshot.snapshot_last_updated)},"products":'
+    return Response(
+        content=b"".join((head.encode("ascii"), encoded.json, b"}")),
+        media_type="application/json",
+        headers=_cache_headers(settings, is_stale=snapshot.is_stale),
+    )
 
 
 def _json_cache_response(settings: MarketGuardSettings, payload: dict[str, object], *, is_stale: bool) -> JSONResponse:

@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 _MAX_BIGINT = 2**63 - 1  # upper bound of the MariaDB columns these numbers end up in
 # Share of the announced auctions that may be missing before a snapshot counts as incomplete.
 _MAX_MISSING_AUCTIONS_RATIO = 0.01
+# What the Lowest BIN index reads from an auction.
+_AUCTION_FIELDS = ("auctioneer", "bin", "item_bytes", "item_name", "starting_bid")
 
 
 class _HypixelKeyRateLimiter:
@@ -168,7 +170,9 @@ class _JsonApiClient:
     ) -> _Answer:
         try:
             async with self._get_client().stream("GET", path, params=params, headers=headers) as response:
-                body = await response.aread()
+                # Collected here because an httpx response is part of a reference cycle: its
+                # own copy of the body would stay in memory until the garbage collector runs.
+                body = b"".join([chunk async for chunk in response.aiter_bytes()])
         except httpx.TimeoutException as exc:
             raise self._upstream_error(f"Timed out while fetching {resource}.") from exc
         except httpx.HTTPError as exc:
@@ -321,7 +325,13 @@ class HypixelAuctionClient(_JsonApiClient):
         except (OverflowError, TypeError, ValueError) as exc:
             raise HypixelUpstreamError("Hypixel API returned invalid pagination metadata.") from exc
 
-        auctions = [auction for auction in auctions_raw if isinstance(auction, dict)]
+        # Up to max_parallel_pages pages wait for the consumer at a time. Most of
+        # their size is lore and bid history that nobody reads, so let go of it here.
+        auctions = [
+            {field: auction[field] for field in _AUCTION_FIELDS if field in auction}
+            for auction in auctions_raw
+            if isinstance(auction, dict)
+        ]
 
         return AuctionPage(
             page_number=page_number,

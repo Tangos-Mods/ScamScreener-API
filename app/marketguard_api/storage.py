@@ -29,15 +29,6 @@ class StoredLowestBinSnapshot:
     auctioneer_uuids: dict[str, str]
     item_names: dict[str, str]
     stack_counts: dict[str, int] = field(default_factory=dict)
-    averages: dict[str, LowestBinAverageWindow] = field(default_factory=dict)
-
-    @property
-    def generated_at(self) -> datetime:
-        return self.snapshot.generated_at
-
-    @property
-    def snapshot_last_updated(self) -> int:
-        return self.snapshot.snapshot_last_updated
 
 
 def snapshot_day_from_last_updated(snapshot_last_updated: int) -> date:
@@ -267,48 +258,39 @@ class MarketGuardStorage:
         if not normalized_keys:
             return {}
 
-        anchor_day_iso = anchor_day.isoformat()
         day_7d_iso = (anchor_day - timedelta(days=6)).isoformat()
         day_30d_iso = (anchor_day - timedelta(days=29)).isoformat()
-        sums_7d: dict[str, float] = {item_key: 0.0 for item_key in normalized_keys}
-        sums_30d: dict[str, float] = {item_key: 0.0 for item_key in normalized_keys}
-        counts_7d: dict[str, int] = {item_key: 0 for item_key in normalized_keys}
-        counts_30d: dict[str, int] = {item_key: 0 for item_key in normalized_keys}
 
         try:
             with self._connect() as connection:
-                for batch in _iter_batches(normalized_keys, _ROW_BATCH_SIZE):
-                    placeholders = ", ".join("?" for _ in batch)
-                    rows = connection.execute(
-                        f"""
-                        SELECT item_key, snapshot_day, price_sum, sample_count
-                        FROM marketguard_lowestbin_daily_aggregates
-                        WHERE snapshot_day >= ?
-                          AND snapshot_day <= ?
-                          AND item_key IN ({placeholders})
-                        """,
-                        (day_30d_iso, anchor_day_iso, *batch),
-                    ).fetchall()
-                    for row in rows:
-                        item_key = str(row["item_key"])
-                        snapshot_day = str(row["snapshot_day"])
-                        price_sum = float(row["price_sum"])
-                        sample_count = int(row["sample_count"])
-                        sums_30d[item_key] += price_sum
-                        counts_30d[item_key] += sample_count
-                        if snapshot_day >= day_7d_iso:
-                            sums_7d[item_key] += price_sum
-                            counts_7d[item_key] += sample_count
+                # MariaDB adds up the days: one row per item instead of thirty to transfer and decode.
+                rows = connection.execute(
+                    """
+                    SELECT
+                        item_key,
+                        SUM(CASE WHEN snapshot_day >= ? THEN price_sum ELSE 0 END) AS price_sum_7d,
+                        SUM(CASE WHEN snapshot_day >= ? THEN sample_count ELSE 0 END) AS sample_count_7d,
+                        SUM(price_sum) AS price_sum_30d,
+                        SUM(sample_count) AS sample_count_30d
+                    FROM marketguard_lowestbin_daily_aggregates
+                    WHERE snapshot_day >= ?
+                      AND snapshot_day <= ?
+                    GROUP BY item_key
+                    """,
+                    (day_7d_iso, day_7d_iso, day_30d_iso, anchor_day.isoformat()),
+                ).fetchall()
         except Exception as exc:
             raise MarketGuardStorageError("Failed to query Lowest BIN averages.") from exc
 
-        return {
-            item_key: LowestBinAverageWindow(
-                avg_7d=_average_or_none(sums_7d[item_key], counts_7d[item_key]),
-                avg_30d=_average_or_none(sums_30d[item_key], counts_30d[item_key]),
+        averages = {
+            str(row["item_key"]): LowestBinAverageWindow(
+                avg_7d=_average_or_none(float(row["price_sum_7d"]), int(row["sample_count_7d"])),
+                avg_30d=_average_or_none(float(row["price_sum_30d"]), int(row["sample_count_30d"])),
             )
-            for item_key in normalized_keys
+            for row in rows
         }
+        no_history = LowestBinAverageWindow(avg_7d=None, avg_30d=None)
+        return {item_key: averages.get(item_key, no_history) for item_key in normalized_keys}
 
     def write_bazaar_snapshot(self, snapshot: BazaarSnapshot) -> None:
         generated_at_epoch_ms = _datetime_to_epoch_millis(snapshot.generated_at)

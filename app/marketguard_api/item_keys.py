@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,23 +16,23 @@ _PET_LEVEL_PATTERN = re.compile(r"\[Lvl (?P<level>\d+)]", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
+class AuctionItem:
+    """What an item payload says about the item, independent of the price."""
+
+    keys: tuple[str, ...]
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
 class ResolvedAuctionItem:
     keys: tuple[str, ...]
     unit_price: float
     count: int
 
 
-def resolve_auction_item(auction: dict[str, Any]) -> ResolvedAuctionItem | None:
-    item_bytes = str(auction.get("item_bytes", "") or "").strip()
-    if not item_bytes:
-        return None
-
+def resolve_item(item_bytes: str, item_name: str) -> AuctionItem | None:
     parsed_item = parse_item_bytes_nbt(item_bytes)
     if parsed_item is None:
-        return None
-
-    price = _parse_unit_price(auction.get("starting_bid"), parsed_item.count)
-    if price is None:
         return None
 
     internal_name = _resolve_internal_name(parsed_item.extra_attributes)
@@ -40,13 +41,31 @@ def resolve_auction_item(auction: dict[str, Any]) -> ResolvedAuctionItem | None:
 
     keys: list[str] = [internal_name]
 
-    if _is_pet(parsed_item.extra_attributes) and _is_level_100_pet(str(auction.get("item_name", "") or "")):
+    if _is_pet(parsed_item.extra_attributes) and _is_level_100_pet(item_name):
         keys.append(f"{internal_name}+100")
 
     attribute_keys = _resolve_attribute_keys(internal_name, parsed_item.extra_attributes.get("attributes"))
     keys.extend(attribute_keys)
 
-    return ResolvedAuctionItem(keys=tuple(dict.fromkeys(keys)), unit_price=price, count=max(1, int(parsed_item.count)))
+    return AuctionItem(keys=tuple(dict.fromkeys(keys)), count=max(1, int(parsed_item.count)))
+
+
+def resolve_auction_item(
+    auction: dict[str, Any],
+    resolver: Callable[[str, str], AuctionItem | None] = resolve_item,
+) -> ResolvedAuctionItem | None:
+    item_bytes = str(auction.get("item_bytes", "") or "").strip()
+    if not item_bytes:
+        return None
+
+    item = resolver(item_bytes, str(auction.get("item_name", "") or ""))
+    if item is None:
+        return None
+
+    unit_price = _parse_unit_price(auction.get("starting_bid"), item.count)
+    if unit_price is None:
+        return None
+    return ResolvedAuctionItem(keys=item.keys, unit_price=unit_price, count=item.count)
 
 
 def _resolve_internal_name(extra_attributes: dict[str, Any]) -> str | None:
