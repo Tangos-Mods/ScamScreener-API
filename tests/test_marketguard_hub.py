@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+import shutil
+import subprocess
 from collections.abc import Callable, Sequence
+from pathlib import Path
+from urllib.parse import urljoin
 
 import httpx
 import pytest
@@ -12,6 +17,9 @@ from fastapi.testclient import TestClient
 from app.marketguard_hub.config import MarketGuardHubSettings
 from app.marketguard_hub.main import create_marketguard_hub_app
 from app.marketguard_hub.mojang import MojangProfileResolver, ProfileLookup
+
+PRICE_LIST_SCRIPT = Path(__file__).resolve().parents[1] / "js" / "marketguard-hub.js"
+needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
 
 def test_marketguard_hub_root_renders_lowestbin_page() -> None:
@@ -25,7 +33,7 @@ def test_marketguard_hub_root_renders_lowestbin_page() -> None:
     assert 'data-api-url="/api/v2/lowestbin"' in response.text
     assert 'href="/market/"' in response.text
     assert 'href="/market/bazaar"' in response.text
-    assert '/market/assets/css/bootstrap.min.css' in response.text
+    assert '/market/assets/css/hub.css' in response.text
     assert '/market/assets/css/marketguard-hub.css' in response.text
     assert '/market/assets/js/marketguard-hub.js' in response.text
     assert 'id="market-last-updated"' in response.text
@@ -34,11 +42,13 @@ def test_marketguard_hub_root_renders_lowestbin_page() -> None:
     assert 'id="market-refresh-button"' in response.text
     assert 'id="market-refresh-countdown"' in response.text
     assert 'id="market-search-input"' in response.text
-    assert 'id="market-search-field"' in response.text
     assert 'id="market-sort-field"' in response.text
-    assert 'id="market-sort-direction"' in response.text
-    assert 'class="market-hero-status"' not in response.text
-    assert 'class="market-toolbar"' not in response.text
+    assert 'id="market-alert-slot"' in response.text
+    assert 'id="market-empty-state"' in response.text
+    assert '<tbody id="market-grid">' in response.text
+    assert 'id="market-more-button"' in response.text
+    assert "The price list needs JavaScript." in response.text
+    assert "bootstrap" not in response.text
     assert "Content-Security-Policy" in response.headers
     assert "connect-src 'self'" in response.headers["content-security-policy"]
     assert response.headers["cache-control"] == "no-store, max-age=0"
@@ -69,7 +79,7 @@ def test_marketguard_hub_prefixed_routes_render_without_caddy_strip_prefix() -> 
     assert bazaar_response.status_code == 200
     assert 'data-view="bazaar"' in bazaar_response.text
     assert asset_response.status_code == 200
-    assert "--market-radius: 4px;" in asset_response.text
+    assert ".market-head" in asset_response.text
 
 
 def test_marketguard_hub_serves_assets_and_internal_health() -> None:
@@ -81,11 +91,10 @@ def test_marketguard_hub_serves_assets_and_internal_health() -> None:
         health_response = client.get("/internal/health")
 
     assert css_response.status_code == 200
-    assert "--market-radius: 4px;" in css_response.text
-    assert "text-overflow: ellipsis;" in css_response.text
-    assert "market-refresh-button" in css_response.text
-    assert "market-search-row" in css_response.text
-    assert "market-sort-panel" in css_response.text
+    assert ".market-head" in css_response.text
+    assert "market-refresh-countdown" in css_response.text
+    assert ".tools-sort" in css_response.text
+    assert ".tools-state" in css_response.text
     assert js_response.status_code == 200
     assert "IntersectionObserver" in js_response.text
     assert "formatCompactNumber" in js_response.text
@@ -145,8 +154,11 @@ def test_marketguard_hub_answers_head_requests(path: str) -> None:
 def test_marketguard_hub_assets_are_revalidated_instead_of_sent_again() -> None:
     with TestClient(create_marketguard_hub_app(_settings())) as client:
         assets = re.findall(r'(?:href|src)="(/market/assets/[^"]+)"', client.get("/").text)
-        assert len(assets) == 3
-        for asset in assets:
+        assert len(assets) == 10
+        assert len([asset for asset in assets if "?v=" in asset]) == 3, "two style sheets and the script"
+        fonts = re.findall(r'url\("([^"]+)"\)', client.get("/market/assets/css/hub.css").text)
+        assert fonts
+        for asset in assets + [urljoin("/market/assets/css/hub.css", font) for font in fonts]:
             response = client.get(asset)
             assert response.headers["cache-control"] == "public, no-cache"
             assert "pragma" not in response.headers
@@ -165,6 +177,211 @@ def test_marketguard_hub_limits_name_lookups_per_client() -> None:
         assert [_lookup(client, "203.0.113.1").status_code for _ in range(3)] == [200, 200, 429]
         assert int(_lookup(client, "203.0.113.1").headers["retry-after"]) >= 1
         assert _lookup(client, "203.0.113.2").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("path", "heading", "intro", "first_order"),
+    [
+        (
+            "/market/",
+            "Lowest BIN",
+            "The cheapest Buy It Now offers on Hypixel SkyBlock, compared with their usual price.",
+            '<option value="deal:desc">Best deal</option>',
+        ),
+        (
+            "/market/bazaar",
+            "Bazaar",
+            "What Bazaar items cost right now, and how far buy and sell prices are apart.",
+            '<option value="spreadPercentage:desc">Widest spread</option>',
+        ),
+    ],
+)
+def test_marketguard_hub_pages_say_what_they_show_and_start_with_the_most_useful_order(
+    path: str, heading: str, intro: str, first_order: str
+) -> None:
+    with TestClient(create_marketguard_hub_app(_settings())) as client:
+        page = client.get(path).text
+
+    assert f"<h1>{heading}</h1>" in page
+    assert f"<p>{intro}</p>" in page
+    assert re.search(r"<option.*</option>", page).group() == first_order
+    assert '<a href="/legal-notice">' in page
+    assert '<a href="/privacy">' in page
+
+
+@pytest.mark.parametrize(("seconds", "words"), [(60, "every minute."), (90, "every 90 seconds.")])
+def test_marketguard_hub_names_the_real_refresh_interval(seconds: int, words: str) -> None:
+    with TestClient(create_marketguard_hub_app(MarketGuardHubSettings(refresh_interval_seconds=seconds))) as client:
+        page = client.get("/").text
+
+    assert f"Prices come from Hypixel SkyBlock and refresh {words}" in page
+    assert f'data-refresh-interval-ms="{seconds * 1000}"' in page
+
+
+@needs_node
+@pytest.mark.parametrize("path", ["/", "/bazaar"])
+def test_price_list_can_sort_by_every_column_head_in_both_directions(path: str) -> None:
+    with TestClient(create_marketguard_hub_app(_settings())) as client:
+        page = client.get(path).text
+
+    heads = re.findall(r'data-sort="(\w+)"', page)
+    orders = re.findall(r'<option value="(\w+):(\w+)">', page)
+    assert len(heads) >= 5
+    assert sorted(orders) == sorted((head, direction) for head in heads for direction in ("asc", "desc"))
+
+    product = _bazaar_product() if path == "/bazaar" else _offer(avg7d=1, avg30d=1)
+    item = _in_node(f"buildItems({json.dumps({'ITEM': product})})[0]")
+    assert all(item[head] is not None for head in heads)
+
+
+@needs_node
+def test_price_list_shortens_numbers_without_rounding_into_the_wrong_unit() -> None:
+    numbers = {
+        1_421_300_000: "1.42B",
+        2_500_000_000_000: "2,500B",
+        999_995_000: "1B",
+        999_994_000: "999.99M",
+        149_500_000: "149.5M",
+        139_000_000: "139M",
+        999_950: "1M",
+        999_949: "999.9k",
+        64_200: "64.2k",
+        10_000: "10k",
+        9_999.6: "10k",
+        9_999.4: "9,999",
+        4_400: "4,400",
+        999.6: "1,000",
+        512.4: "512",
+        40.25: "40.3",
+        1.5: "1.5",
+        0.015625: "0.02",
+        0: "0",
+        -0.001: "0",
+        -10: "-10",
+        -1_250_000: "-1.25M",
+    }
+
+    assert _in_node(f"{json.dumps(list(numbers))}.map(formatCompactNumber)") == list(numbers.values())
+    assert _in_node("[null, undefined, NaN, Infinity].map(formatCompactNumber)") == ["-"] * 4
+    assert _in_node("[-0, -0.004, 0.004].map(formatCompactNumber)") == ["0"] * 3
+
+
+@needs_node
+def test_price_list_shows_the_price_of_the_whole_stack() -> None:
+    """The API price is per item, `count` is the stack size of the listing behind it."""
+    products = {"KAT_FLOWER": _offer(price=2_400_000, count=8), "HYPERION": _offer(price=1_421_000_000, count=1)}
+
+    stack, single = _in_node(f"buildItems({json.dumps(products)}).map(lowestBinTexts)")
+
+    assert (stack["price"], stack["stack"]) == ("2.4M", "each, 8\u00a0for\u00a019.2M")
+    assert (single["price"], single["stack"]) == ("1.42B", "")
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("price", "average", "words", "bar"),
+    [
+        (21_900_000, 26_100_000, "16% below", ["below", 80]),
+        (7_400_000, 7_100_000, "4% above", ["above", 20]),
+        (512, 512, "same as usual", ["same", 0]),
+        (99_700, 100_000, "same as usual", ["same", 0]),
+        (100_300, 100_000, "same as usual", ["same", 0]),
+        (60, 100, "40% below", ["below", 100]),
+        (1, 5_000_000, "99% below", ["below", 100]),
+        (5_400, 1_200, "350% above", ["above", 100]),
+        (100_000_000, 1_000, "999%+ above", ["above", 100]),
+        (99_999, 1_000_000_000, "99% below", ["below", 100]),
+        (88_000_000, None, "No average yet", ["unknown", 0]),
+        (0.3, 0, "No average yet", ["unknown", 0]),
+    ],
+)
+def test_price_list_compares_the_price_with_the_usual_one(
+    price: float, average: int | None, words: str, bar: list[object]
+) -> None:
+    products = {"ITEM": _offer(price=price, avg7d=average)}
+
+    assert _in_node(f"buildItems({json.dumps(products)}).map(i => describeDeal(i.deal))") == [
+        {"text": words, "tone": bar[0], "width": bar[1]}
+    ]
+
+
+@needs_node
+def test_price_list_sorts_both_ways_and_keeps_items_without_a_value_at_the_end() -> None:
+    products = {
+        "DEARER": _offer(price=150, avg7d=100),
+        "NEW_B": _offer(price=10, avg7d=None),
+        "CHEAPER": _offer(price=60, avg7d=100),
+        "SAME": _offer(price=100, avg7d=100),
+        "NEW_A": _offer(price=900, avg7d=0),
+        "SAME_TOO": _offer(price=7, avg7d=7),
+    }
+
+    def _order(field: str, direction: str) -> list[str]:
+        return _in_node(f"sortItems(buildItems({json.dumps(products)}), '{field}', '{direction}').map(i => i.key)")
+
+    assert _order("deal", "desc") == ["CHEAPER", "SAME", "SAME_TOO", "DEARER", "NEW_A", "NEW_B"]
+    assert _order("deal", "asc") == ["DEARER", "SAME", "SAME_TOO", "CHEAPER", "NEW_A", "NEW_B"]
+    assert _order("price", "desc") == ["NEW_A", "DEARER", "SAME", "CHEAPER", "NEW_B", "SAME_TOO"]
+    assert _order("price", "asc") == ["SAME_TOO", "NEW_B", "CHEAPER", "SAME", "DEARER", "NEW_A"]
+    assert _order("avg7d", "asc") == ["SAME_TOO", "CHEAPER", "DEARER", "SAME", "NEW_A", "NEW_B"]
+    assert _order("title", "asc") == sorted(products)
+    assert _order("title", "desc") == sorted(products, reverse=True)
+
+
+@needs_node
+def test_price_list_searches_names_and_ids_at_once() -> None:
+    products = {
+        "BAT_WAND": _offer(item_name="Spirit Sceptre"),
+        "SPIRIT_BOW": _offer(item_name="Spirit Bow"),
+        "TRICKY_ITEM": _offer(item_name="<b>Tricky</b> (.*)"),
+    }
+
+    def _find(query: str) -> list[str]:
+        return _in_node(f"findItems(buildItems({json.dumps(products)}), {json.dumps(query)}).map(i => i.key)")
+
+    assert _find("spirit") == ["BAT_WAND", "SPIRIT_BOW"]
+    assert _find("  bat_w ") == ["BAT_WAND"]
+    assert _find("(.*)") == ["TRICKY_ITEM"]
+    assert _find("zzz") == []
+    assert len(_find("")) == 3
+
+
+@needs_node
+def test_price_list_knows_which_items_need_their_id_to_be_told_apart() -> None:
+    products = {
+        "SHARPNESS;6": _offer(item_name="Enchanted Book"),
+        "GROWTH;6": _offer(item_name="Enchanted Book"),
+        "HYPERION": _offer(item_name="Hyperion"),
+    }
+
+    assert _in_node(f"buildItems({json.dumps(products)}).map(i => i.isNameShared)") == [True, True, False]
+
+
+@needs_node
+def test_price_list_uses_the_spread_of_the_api() -> None:
+    products = {
+        "SUPERIOR_FRAGMENT": _bazaar_product(),
+        "NOBODY_SELLS_THIS": _bazaar_product(buy=40.0, sell=0.0, spread=40.0, spreadPercentage=0.0),
+    }
+
+    fragment, unsold = _in_node(f"buildItems({json.dumps(products)}).map(bazaarTexts)")
+
+    assert fragment == {
+        "title": "Superior Dragon Fragment",
+        "key": "SUPERIOR_FRAGMENT",
+        "buy": "64.2k",
+        "sell": "59.8k",
+        "spread": "4,400",
+        "spreadPercentage": "7.4%",
+        "buyVolume": "903k",
+        "sellVolume": "761k",
+    }
+    assert (unsold["sell"], unsold["spreadPercentage"]) == ("0", "0%")
+    assert _in_node("[-0, -0.04, 4997.519].map(p => bazaarTexts({ spreadPercentage: p }).spreadPercentage)") == [
+        "0%",
+        "0%",
+        "4,998%",
+    ]
 
 
 _UPSTREAM_FAILURES: dict[str, Callable[[httpx.Request], httpx.Response]] = {
@@ -271,6 +488,31 @@ def test_resolver_keeps_a_bounded_number_of_names() -> None:
         assert len(resolver._cache) == 50
 
     asyncio.run(_exercise())
+
+
+def _in_node(expression: str) -> object:
+    """Runs a part of the price list that needs no browser."""
+    code = f"const market = require({json.dumps(str(PRICE_LIST_SCRIPT))}); with (market) console.log(JSON.stringify({expression}));"
+    result = subprocess.run(["node", "-e", code], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def _offer(**fields: object) -> dict[str, object]:
+    return {"price": 1.0, "auctioneerUuid": "b" * 32, "count": 1, "avg7d": None, "avg30d": None, **fields}
+
+
+def _bazaar_product(**fields: object) -> dict[str, object]:
+    return {
+        "item_name": "Superior Dragon Fragment",
+        "buy": 64_200.0,
+        "sell": 59_800.0,
+        "spread": 4_400.0,
+        "spreadPercentage": 7.357859531772575,
+        "buyVolume": 903_000,
+        "sellVolume": 761_000,
+        **fields,
+    }
 
 
 def _uuid(number: int) -> str:
