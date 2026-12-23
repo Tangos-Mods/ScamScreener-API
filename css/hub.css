@@ -318,6 +318,13 @@ a:hover {
     height: 16px;
 }
 
+.dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: currentColor;
+}
+
 .chip-blue {
     background: #dceefd;
     color: var(--deep);
@@ -614,6 +621,28 @@ a:hover {
     height: 22px;
     margin: 0;
     accent-color: var(--focus);
+}
+
+.form {
+    display: grid;
+    gap: 14px;
+}
+
+.form-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.hint {
+    color: var(--muted);
+    font-size: 15px;
+    font-weight: 500;
+}
+
+.field-error {
+    color: var(--red);
+    font-weight: 700;
 }
 
 /* Header and footer of the pages with the sky */

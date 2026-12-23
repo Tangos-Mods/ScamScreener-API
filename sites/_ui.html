@@ -39,6 +39,22 @@
     </details>
 {%- endmacro %}
 
+{# The same question inside the page: a button that opens a small form with its own text and fields. #}
+{% macro ask_first(label, action, csrf_token, button="Delete", keep="Keep", tone="red", open=false, error="", enctype="") -%}
+    <details class="ask ask-inline"{% if open %} open{% endif %}>
+        <summary class="btn btn-{{ tone }}">{{ label }}</summary>
+        <form method="post" action="{{ action }}"{% if enctype %} enctype="{{ enctype }}"{% endif %} class="form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            {{ caller() }}
+            {% if error %}<p class="field-error" role="alert">{{ error }}</p>{% endif %}
+            <div class="form-actions">
+                <button type="submit" class="btn btn-{{ 'red' if tone == 'red' else 'gold' }}">{{ button }}</button>
+                <button type="button" class="btn btn-soft" data-keep>{{ keep }}</button>
+            </div>
+        </form>
+    </details>
+{%- endmacro %}
+
 {% macro foot() -%}
     <div class="foot-text">
         <p>ScamScreener © 2026 Pankraz01. Not affiliated with Minecraft, Microsoft or Mojang.</p>

@@ -746,6 +746,10 @@
     text-align: right;
 }
 
+.ask-cell > .ask {
+    display: inline-block;
+}
+
 .row-actions {
     display: inline-flex;
     gap: 8px;
@@ -985,7 +989,7 @@
 .facts a {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 8px;
     min-height: 48px;
     border-top: 1px solid var(--line);
     color: var(--ink);
@@ -997,10 +1001,9 @@
 }
 
 .facts strong {
-    min-width: 0;
     margin-left: auto;
     text-align: right;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
 }
 
 .facts .icon {
@@ -1242,12 +1245,12 @@
     width: 100%;
 }
 
-.ask-inline p {
-    margin: 4px 8px 10px;
+.case-actions .ask p {
+    margin: 4px 8px 0;
 }
 
-.ask-inline form .btn + .btn {
-    margin-top: 10px;
+.ask-inline summary {
+    display: inline-flex;
 }
 
 @media (scripting: enabled) {

@@ -34,12 +34,13 @@
     };
     document.querySelectorAll(".ask").forEach(function (question) {
         const keep = question.querySelector("[data-keep]");
+        const field = question.querySelector("input:not([type=hidden]), select");
         keep.addEventListener("click", function () {
             closeQuestion(question);
         });
         question.addEventListener("toggle", function () {
             if (question.open) {
-                keep.focus();
+                (field || keep).focus();
             }
         });
     });

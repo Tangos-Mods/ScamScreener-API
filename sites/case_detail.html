@@ -128,16 +128,10 @@
         <section class="card case-actions" aria-label="More actions">
             {% if details.label|lower != "safe" %}{{ action("label", "mark-safe", "btn-soft", "Mark as safe") }}{% endif %}
             {% if details.label|lower != "risk" %}{{ action("label", "mark-risk", "btn-soft", "Mark as risk") }}{% endif %}
-            <details class="ask ask-inline">
-                <summary class="btn btn-red">Delete case</summary>
-                <form method="post" action="/admin/cases/{{ details.id }}/delete">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <input type="hidden" name="return_to" value="detail">
-                    <p><strong>Delete this case from the list?</strong> It stays in the uploaded file and can come back with the next upload.</p>
-                    <button type="submit" class="btn btn-red">Delete</button>
-                    <button type="button" class="btn btn-soft" data-keep>Keep</button>
-                </form>
-            </details>
+            {% call ui.ask_first("Delete case", "/admin/cases/" ~ details.id ~ "/delete", csrf_token) %}
+                <input type="hidden" name="return_to" value="detail">
+                <p><strong>Delete this case from the list?</strong> It stays in the uploaded file and can come back with the next upload.</p>
+            {% endcall %}
         </section>
     </div>
 </div>
