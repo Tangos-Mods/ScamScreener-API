@@ -431,16 +431,15 @@ If git says `not a git repository`, the files were uploaded, as this document us
 
 ```bash
 git clone --no-checkout https://github.com/Tangos-Mods/scamscreener-api.git ~/scamscreener-clone &&
+  git -C ~/scamscreener-clone reset --quiet e662263 &&
   mv ~/scamscreener-clone/.git /srv/scamscreener/
 ```
 
 ```bash
-cd /srv/scamscreener &&
-  git reset --quiet e662263 &&
-  git status --short
+cd /srv/scamscreener && git status --short
 ```
 
-`e662263` is the last release that was meant to be uploaded. The list at the end shows how your files differ from it, which should only be your own changes and the permissions in `scripts/`. If it shows far more, an older release is running: repeat `git reset --quiet` with the commit of that one. Then update as above.
+`e662263` is the last release that was meant to be uploaded. The list shows how your files differ from it, which should only be your own changes and the permissions in `scripts/`. If it shows far more, another release is running: run `git reset --quiet` in `/srv/scamscreener` with the commit of that one. Then update as above.
 
 ## 15) Logs And Restarts
 
