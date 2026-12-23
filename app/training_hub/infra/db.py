@@ -131,6 +131,9 @@ def _mariadb_params_from_dsn(dsn: str) -> dict[str, object]:
         if ssl_mode == "verify-full":
             ssl_params["check_hostname"] = True
         params["ssl"] = ssl_params
+    elif _query_first(query, "ssl").lower() not in {"1", "true", "yes", "on", "required"}:
+        # Without this, PyMySQL encrypts with every server that offers it, which makes connecting ten times slower.
+        params["ssl_disabled"] = True
     return params
 
 
