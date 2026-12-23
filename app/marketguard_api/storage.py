@@ -6,6 +6,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
+import pymysql
+
 from app.training_hub.infra import db
 
 from .exceptions import MarketGuardStorageError
@@ -15,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 _ROW_BATCH_SIZE = 250
 _MAX_KEY_LENGTH = 191  # item_key and product_id are VARCHAR(191)
+# Every statement in here takes well below a second.
+_CONNECTION_TIMEOUTS = {"connect_timeout": 5, "read_timeout": 20, "write_timeout": 20}
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +98,11 @@ class MarketGuardStorage:
             item_rows.append((normalized_item_key, normalized_price, auctioneer_uuid, item_name[:255], stack_count))
 
         snapshot_day = snapshot_day_from_last_updated(snapshot.snapshot_last_updated).isoformat()
-        prune_before = (date.fromisoformat(snapshot_day) - timedelta(days=self._retention_days - 1)).isoformat()
+        prune_before = _oldest_kept_day(
+            date.fromisoformat(snapshot_day),
+            retention_days=self._retention_days,
+            today=datetime.now(timezone.utc).date(),
+        )
         generated_at_epoch_ms = _datetime_to_epoch_millis(snapshot.generated_at)
         processed_at_epoch_ms = _utc_now_epoch_millis()
 
@@ -418,7 +426,10 @@ class MarketGuardStorage:
         )
 
     def _connect(self):
-        connection = db.connect(self._database_url)
+        # db.connect() has no way to pass timeouts. Without them, a connection that dies
+        # silently blocks its thread, and with it the whole dataset, until the next restart.
+        raw_connection = pymysql.connect(**db._mariadb_params_from_dsn(self._database_url), **_CONNECTION_TIMEOUTS)
+        connection = db._ConnectionWrapper(raw_connection, "mariadb")
         connection.row_factory = db.Row
         return connection
 
@@ -538,6 +549,11 @@ def _insert_many(connection, sql_prefix: str, row_template: str, rows: Sequence[
 def _iter_batches(values: Sequence[Sequence[object]] | Sequence[str], batch_size: int):
     for start in range(0, len(values), batch_size):
         yield values[start : start + batch_size]
+
+
+def _oldest_kept_day(snapshot_day: date, *, retention_days: int, today: date) -> str:
+    """First day whose aggregates stay. A snapshot dated in the future must not push older days out."""
+    return (min(snapshot_day, today) - timedelta(days=retention_days - 1)).isoformat()
 
 
 def _average_or_none(price_sum: float, sample_count: int) -> float | None:

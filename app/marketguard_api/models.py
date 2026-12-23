@@ -129,7 +129,7 @@ class LowestBinV2Response(BaseModel):
 
 
 class LowestBinQueryRequest(BaseModel):
-    products: list[constr(strip_whitespace=True, min_length=1, max_length=64)] = Field(
+    products: list[constr(strip_whitespace=True, min_length=1, max_length=191)] = Field(
         ...,
         min_length=1,
         max_length=100,

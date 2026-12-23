@@ -29,6 +29,11 @@ logger = logging.getLogger(__name__)
 _MAX_BIGINT = 2**63 - 1  # upper bound of the MariaDB columns these numbers end up in
 # Share of the announced auctions that may be missing before a snapshot counts as incomplete.
 _MAX_MISSING_AUCTIONS_RATIO = 0.01
+# The HTTP timeout starts anew with every received byte. This one limits a whole answer.
+_TOTAL_TIMEOUT_FACTOR = 3
+# Attempts that one snapshot may spend on pages that failed once.
+_MAX_PAGE_RETRIES = 3
+_PAGE_RETRY_PAUSE_SECONDS = 1.0
 # What the Lowest BIN index reads from an auction.
 _AUCTION_FIELDS = ("auctioneer", "bin", "item_bytes", "item_name", "starting_bid")
 
@@ -169,11 +174,14 @@ class _JsonApiClient:
         headers: Mapping[str, str] | None = None,
     ) -> _Answer:
         try:
-            async with self._get_client().stream("GET", path, params=params, headers=headers) as response:
+            async with (
+                asyncio.timeout(self._settings.request_timeout_seconds * _TOTAL_TIMEOUT_FACTOR),
+                self._get_client().stream("GET", path, params=params, headers=headers) as response,
+            ):
                 # Collected here because an httpx response is part of a reference cycle: its
                 # own copy of the body would stay in memory until the garbage collector runs.
                 body = b"".join([chunk async for chunk in response.aiter_bytes()])
-        except httpx.TimeoutException as exc:
+        except (TimeoutError, httpx.TimeoutException) as exc:
             raise self._upstream_error(f"Timed out while fetching {resource}.") from exc
         except httpx.HTTPError as exc:
             raise self._upstream_error(f"Failed to fetch {resource}.") from exc
@@ -252,6 +260,23 @@ class HypixelAuctionClient(_JsonApiClient):
             # Consumption is serialised: the consumer folds into one shared
             # index, and two folds at once would corrupt it.
             consume_lock = asyncio.Lock()
+            retries_left = _MAX_PAGE_RETRIES
+
+            async def _fetch_with_retry(page_number: int) -> AuctionPage:
+                # One hiccup among ~50 pages should not cost the whole snapshot. The
+                # small shared budget keeps a real outage from taking any longer.
+                nonlocal retries_left
+                try:
+                    return await self._fetch_page(page_number)
+                except (HypixelRateLimitError, HypixelSnapshotDriftError):
+                    raise
+                except HypixelUpstreamError as exc:
+                    if retries_left <= 0:
+                        raise
+                    retries_left -= 1
+                    logger.warning("Asking again for Hypixel auction page %s: %s", page_number, exc)
+                await asyncio.sleep(_PAGE_RETRY_PAUSE_SECONDS)
+                return await self._fetch_page(page_number)
 
             async def _worker() -> None:
                 nonlocal total_auctions
@@ -259,7 +284,7 @@ class HypixelAuctionClient(_JsonApiClient):
                 # workers on one thread and never preempts between the next()
                 # and the await that follows it.
                 for page_number in page_numbers:
-                    page = await self._fetch_page(page_number)
+                    page = await _fetch_with_retry(page_number)
                     if page.last_updated != last_updated:
                         raise HypixelSnapshotDriftError(
                             f"Hypixel snapshot drift detected between page 0 and page {page_number}."
