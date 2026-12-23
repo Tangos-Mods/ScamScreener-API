@@ -288,14 +288,17 @@ class _SnapshotService(Generic[SnapshotT]):
             logger.warning("Serving stale MarketGuard %s data after a failed refresh.", self._dataset)
             return replace(current, is_stale=True)
 
-    async def has_servable_snapshot(self) -> bool:
-        """Whether a request gets data right away, even if stale, instead of having to wait for Hypixel."""
+    async def refuses_requests(self) -> bool:
+        """Whether requests get an error, because MariaDB cannot be read or a refresh failed and the data is too old."""
         try:
             current = await self._current_snapshot()
         except MarketGuardStorageError:
+            return True
+        if self._failure is None:
+            # Old data alone is no error: the next request waits for Hypixel and gets new data.
             return False
         now = self._clock()
-        return current is not None and (self._is_fresh(current, now) or self._is_servable_while_stale(current, now))
+        return current is None or not (self._is_fresh(current, now) or self._is_servable_while_stale(current, now))
 
     async def _current_snapshot(self) -> SnapshotT | None:
         """The snapshot in memory, or a newer one from MariaDB once that one is no longer fresh."""

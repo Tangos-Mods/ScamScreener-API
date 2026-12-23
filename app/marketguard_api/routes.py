@@ -395,7 +395,7 @@ def register_marketguard_routes(
             (marketguard_service, lowestbin_component),
             (marketguard_bazaar_service, bazaar_component),
         ):
-            if component["status"] != "down" and not await dataset_service.has_servable_snapshot():
+            if component["status"] != "down" and await dataset_service.refuses_requests():
                 component["status"] = "down"
 
         payload: dict[str, object] = {

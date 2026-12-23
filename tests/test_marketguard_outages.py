@@ -264,10 +264,15 @@ def test_snapshot_from_the_future_does_not_block_refreshes(dataset: str) -> None
     assert asyncio.run(_exercise()) == (False, 2)
 
 
-def test_readiness_does_not_call_data_healthy_that_requests_no_longer_get() -> None:
-    """With a TTL as long as the stale limit, the grace period ends after the data was already refused."""
+@pytest.mark.parametrize(
+    ("stale_if_error_seconds", "status_code", "status"), [(300, 503, "down"), (600, 200, "ok")]
+)
+def test_readiness_agrees_with_the_answers_after_a_failed_refresh(
+    stale_if_error_seconds: int, status_code: int, status: str
+) -> None:
+    """With a stale limit as short as the TTL, requests get an error although the grace period is not over yet."""
     settings = _marketguard_settings(
-        cache_ttl_seconds=300, stale_if_error_seconds=300, readiness_fresh_grace_seconds=120
+        cache_ttl_seconds=300, stale_if_error_seconds=stale_if_error_seconds, readiness_fresh_grace_seconds=120
     )
     storage = _MemoryMarketGuardStorage(retention_days=45)
     generated_at = _relative_snapshot_time(330)
@@ -279,22 +284,50 @@ def test_readiness_does_not_call_data_healthy_that_requests_no_longer_get() -> N
     hypixel.status_code = 503
     lowestbin_service = _marketguard_service(settings, hypixel, storage=storage)
     bazaar_service = _marketguard_bazaar_service(settings, hypixel, storage=storage)
-    for service in (lowestbin_service, bazaar_service):
-        service.disable_inline_refresh()
 
     def _get(path: str) -> httpx.Response:
         # Only the services remember something here, so no cache of an app hides their state.
         app = create_marketguard_app(settings=settings, service=lowestbin_service, bazaar_service=bazaar_service)
         return _request_without_lifespan(app, "GET", path, {})
 
-    # The scheduled refresh is due, and until it has failed nothing is wrong with the data.
+    # Until a refresh has failed nothing is wrong with the data, neither without the background refresher ...
+    assert _get("/api/v1/ready").status_code == 200
+    # ... nor with it.
+    for service in (lowestbin_service, bazaar_service):
+        service.disable_inline_refresh()
     assert (_get("/api/v2/lowestbin").status_code, _get("/api/v1/ready").status_code) == (200, 200)
 
-    with pytest.raises(HypixelUpstreamError):
-        asyncio.run(lowestbin_service.refresh())
-    ready = _get("/api/v1/ready")
-    assert (_get("/api/v2/lowestbin").status_code, ready.status_code) == (503, 503)
-    assert [ready.json()[dataset]["status"] for dataset in ("lowestbinV2", "bazaar")] == ["down", "ok"]
+    for service, path, expected in (
+        (lowestbin_service, "/api/v2/lowestbin", [status, "ok"]),
+        (bazaar_service, "/api/v1/bazaar", [status, status]),
+    ):
+        with pytest.raises(HypixelUpstreamError):
+            asyncio.run(service.refresh())
+        ready = _get("/api/v1/ready")
+        assert (_get(path).status_code, ready.status_code) == (status_code, status_code)
+        assert [ready.json()[dataset]["status"] for dataset in ("lowestbinV2", "bazaar")] == expected
+
+
+def test_readiness_notices_that_requests_cannot_read_the_averages() -> None:
+    """Right after a start, requests need them as well. The age of the snapshot alone looked fine."""
+    settings = _marketguard_settings()
+    storage = _MemoryMarketGuardStorage(retention_days=45)
+    _seed_lowestbin_snapshot(storage, snapshot_last_updated=1, item_prices={"HYPERION": 5.0})
+    _seed_bazaar_snapshot(storage, snapshot_last_updated=1)
+
+    def _down(*_args: Any, **_kwargs: Any) -> None:
+        raise MarketGuardStorageError("MariaDB is overloaded.")
+
+    storage.get_averages = _down
+    app = create_marketguard_app(
+        settings=settings,
+        service=_marketguard_service(settings, _Hypixel(), storage=storage),
+        bazaar_service=_marketguard_bazaar_service(settings, _Hypixel(), storage=storage),
+    )
+
+    assert _request_without_lifespan(app, "GET", "/api/v2/lowestbin", {}).status_code == 503
+    ready = _request_without_lifespan(app, "GET", "/api/v1/ready", {})
+    assert (ready.status_code, ready.json()["lowestbinV2"]["status"]) == (503, "down")
 
 
 def test_mariadb_restart_does_not_interrupt_the_price_data() -> None:

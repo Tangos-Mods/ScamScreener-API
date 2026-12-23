@@ -2790,8 +2790,8 @@ class _ReadinessLowestBinService:
     async def get_lowest_bins_v2(self):
         raise AssertionError("Readiness route must not call get_lowest_bins_v2().")
 
-    async def has_servable_snapshot(self) -> bool:
-        return True
+    async def refuses_requests(self) -> bool:
+        return False
 
     async def aclose(self) -> None:
         return None
@@ -2804,8 +2804,8 @@ class _ReadinessBazaarService:
     async def get_bazaar(self) -> BazaarSnapshot:
         raise AssertionError("Readiness route must not call get_bazaar().")
 
-    async def has_servable_snapshot(self) -> bool:
-        return True
+    async def refuses_requests(self) -> bool:
+        return False
 
     async def aclose(self) -> None:
         return None
