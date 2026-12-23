@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import replace
 from pathlib import Path
+from sqlite3 import OperationalError
 
 import pytest
 from fastapi.testclient import TestClient
@@ -363,6 +364,25 @@ def test_several_waiting_cases_can_be_approved_from_the_list(settings: TrainingH
     entry = dict(_admin_audit_logs(settings.database_path)[0])
     assert (entry["action"], entry["actor_username"]) == ("case.approved", "boss")
     assert entry["details"] == "Approved 2 cases in the case list (ID 1, 3)."
+
+
+def test_a_busy_database_does_not_cost_the_audit_entry(
+    settings: TrainingHubSettings, admin: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _upload(admin, _case("case-a", "hello"))
+    page = admin.get("/admin/cases").text
+    original, conflicts = admin_ops._insert_audit_log, [OperationalError("database is locked")]
+
+    def _insert(*args: object, **fields: object) -> None:
+        if conflicts:
+            raise conflicts.pop()
+        original(*args, **fields)
+
+    monkeypatch.setattr(admin_ops, "_insert_audit_log", _insert)
+    response = _approve_selected(admin, page, "case-a")
+
+    assert response.status_code == 303
+    assert _admin_audit_logs(settings.database_path)[0]["details"] == "Approved 1 case in the case list (ID 1)."
 
 
 def test_a_full_list_can_be_approved_at_once(settings: TrainingHubSettings, admin: TestClient) -> None:

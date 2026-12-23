@@ -756,8 +756,9 @@ def _create_audit_log(
     source_ip: str = "",
     user_agent: str = "",
 ) -> None:
-    with sqlite3.connect(database_path) as connection:
-        _insert_audit_log(
+    sqlite3.run_in_transaction(
+        database_path,
+        lambda connection: _insert_audit_log(
             connection,
             actor_user_id=actor_user_id,
             action=action,
@@ -766,8 +767,8 @@ def _create_audit_log(
             details=details,
             source_ip=source_ip,
             user_agent=user_agent,
-        )
-        connection.commit()
+        ),
+    )
 
 
 def _insert_audit_log(
