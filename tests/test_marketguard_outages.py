@@ -440,9 +440,9 @@ class _HypixelPlayers:
         return httpx.Response(200, json={"success": True, **self.answers[request.url.path]})
 
 
-def _player_api(hypixel, *, mojang_status: int = 404):
+def _player_api(hypixel, *, mojang: httpx.Response | None = None):
     async def _mojang(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(mojang_status)
+        return mojang or httpx.Response(404)
 
     settings = _marketguard_settings(hypixel_api_key="test-hypixel-key", players_rate_limit_per_minute=0)
     lowestbin_service, bazaar_service = _noop_marketguard_services(settings)
@@ -539,10 +539,28 @@ def test_name_without_a_player_costs_neither_hypixel_requests_nor_the_other_answ
     _limit_hypixel_key(monkeypatch, max_requests=2)
     hypixel = _HypixelPlayers()
 
-    answer = _look_up(_player_api(hypixel, mojang_status=mojang_status), "Somebody", "a" * 32)
+    answer = _look_up(_player_api(hypixel, mojang=httpx.Response(mojang_status)), "Somebody", "a" * 32)
 
     assert [player["status"] for player in answer.json()["players"]] == [expected_status, "profile_not_found"]
     assert len(hypixel.sent) == 2
+
+
+@pytest.mark.parametrize(
+    ("mojang", "uuid", "name"),
+    [
+        (httpx.Response(200, json={"id": "c" * 32, "name": "Somebody"}), "c" * 32, "Somebody"),
+        (httpx.Response(503), None, None),
+    ],
+)
+def test_unavailable_player_has_a_uuid_or_no_name_either(mojang: httpx.Response, uuid: str, name: str) -> None:
+    """MarketGuard looks up the UUID in the blacklist. With nothing but a name it showed "Not on your blacklist"."""
+
+    async def _hypixel(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    [player] = _look_up(_player_api(_hypixel, mojang=mojang), "somebody").json()["players"]
+
+    assert (player["status"], player["uuid"], player["name"]) == ("unavailable", uuid, name)
 
 
 @pytest.mark.parametrize(

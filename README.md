@@ -409,6 +409,8 @@ Example successful player result:
 }
 ```
 
+If the lookup of a player failed, `status` is `unavailable`. The result still has the `uuid` if it is known; otherwise `name` is `null` as well.
+
 Example `GET /api/v2/lowestbin` response:
 
 ```json

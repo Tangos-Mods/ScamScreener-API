@@ -83,11 +83,11 @@ class PlayerService:
                 raise
             except (HypixelUpstreamError, MojangUpstreamError):
                 logger.warning("Player lookup is temporarily unavailable.")
-                return key, self._unavailable_result(query)
+                return key, self._unavailable_result(query, identity)
             except Exception:
                 # One player nobody foresaw must not cost the other players of the batch their answer.
                 logger.exception("Player lookup failed on an unexpected upstream payload.")
-                return key, self._unavailable_result(query)
+                return key, self._unavailable_result(query, identity)
 
         looked_up = await asyncio.gather(
             *(
@@ -182,12 +182,15 @@ class PlayerService:
         }
 
     @staticmethod
-    def _unavailable_result(query: PlayerProfileQuery) -> dict[str, object]:
-        player_uuid = _normalize_uuid(query.player)
+    def _unavailable_result(
+        query: PlayerProfileQuery, identity: _PlayerIdentity | BaseException | None = None
+    ) -> dict[str, object]:
+        known = identity if isinstance(identity, _PlayerIdentity) else None
         return {
             "status": "unavailable",
-            "uuid": player_uuid,
-            "name": None if player_uuid is not None else query.player,
+            "uuid": known.uuid if known else _normalize_uuid(query.player),
+            # MarketGuard takes a name without a UUID for an answer and shows "Not on your blacklist".
+            "name": known.name if known else None,
             "firstJoin": None,
             "fetchedAt": None,
             "source": None,
