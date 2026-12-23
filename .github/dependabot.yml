@@ -9,3 +9,20 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+
+  # Images are pinned to exact versions, so security releases arrive as pull requests.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "docker-compose"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    ignore:
+      # MariaDB stays on the 11.4 LTS line: a newer server upgrades the data directory for good.
+      - dependency-name: "mariadb"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"

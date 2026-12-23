@@ -39,7 +39,7 @@ services:
   scamscreener-redis:
     profiles:
       - marketguard-redis
-    image: redis:7.4-alpine
+    image: redis:8.12.2-alpine
     container_name: scamscreener-redis
     env_file:
       - ${ENV_FILE:-.env.production}
@@ -199,7 +199,7 @@ services:
       - scamscreener_net
 
   caddy:
-    image: caddy:2.8
+    image: caddy:2.11.9
     container_name: scamscreener-caddy
     env_file:
       - ${ENV_FILE:-.env.production}
