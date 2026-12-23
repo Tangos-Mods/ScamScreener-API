@@ -55,10 +55,10 @@ def test_limiter_survives_a_clock_jump(clock: list[float], jump: int) -> None:
         ("10.1.2.3", "203.0.113.7", "203.0.113.7"),
         ("198.51.100.1", "203.0.113.7", "198.51.100.1"),
         ("172.31.255.10", "", "172.31.255.10"),
-        # One IPv6 line usually has a whole /64, so its addresses count as one client.
-        ("172.31.255.10", "2001:db8:1:2:aaaa::1", "2001:db8:1:2::/64"),
-        ("172.31.255.10", "2001:DB8:1:2:bbbb::2", "2001:db8:1:2::/64"),
-        ("2001:db8:1:2::9", "", "2001:db8:1:2::/64"),
+        # One IPv6 line usually has a whole /56, so its addresses count as one client.
+        ("172.31.255.10", "2001:db8:1:200:aaaa::1", "2001:db8:1:200::/56"),
+        ("172.31.255.10", "2001:DB8:1:2ff:bbbb::2", "2001:db8:1:200::/56"),
+        ("2001:db8:1:300::9", "", "2001:db8:1:300::/56"),
         ("172.31.255.10", "::ffff:203.0.113.7", "203.0.113.7"),
         # Free text would give every request its own limit.
         ("172.31.255.10", "anything", "172.31.255.10"),

@@ -172,6 +172,8 @@ Behind Cloudflare, the edge proxy also has to pass on the address that Cloudflar
 
 Replace `CLOUDFLARE_RANGES` with the ranges from the `trusted_proxies` line of the `Caddyfile` in this repository. `grep -o '173\.245\.48\.0/20.*' Caddyfile` prints them.
 
+A Caddyfile can only have one such block at its top. If yours already has one, for example with your `email`, add just the `servers` part to it. This needs Caddy 2.8 or newer. Run `caddy validate --config /etc/caddy/Caddyfile` in the container of the edge proxy before you restart it, because a Caddy with a broken file does not start again.
+
 Create the deployment directory:
 
 ```bash

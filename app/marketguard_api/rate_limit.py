@@ -61,7 +61,7 @@ async def enforce_rate_limit(
 
 
 def client_identity(request: Request, trusted_proxies: Collection[str]) -> str:
-    """The client a request counts for: its IPv4 address or its IPv6 /64 network."""
+    """The client a request counts for: its IPv4 address or its IPv6 /56 network."""
     peer = request.client.host.strip().lower() if request.client is not None and request.client.host else ""
     if _is_trusted_proxy(peer, trusted_proxies):
         forwarded_client = _parse_address(request.headers.get("x-forwarded-for", "").split(",")[0])
@@ -80,8 +80,8 @@ def _parse_address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address 
 
 
 def _network_of(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
-    # One IPv6 customer usually gets a whole /64 and can use any address in it.
-    return str(address) if address.version == 4 else str(ipaddress.ip_network((address, 64), strict=False))
+    # One IPv6 line usually gets a whole /56 and can use any address in it.
+    return str(address) if address.version == 4 else str(ipaddress.ip_network((address, 56), strict=False))
 
 
 def _is_trusted_proxy(peer: str, trusted_proxies: Collection[str]) -> bool:

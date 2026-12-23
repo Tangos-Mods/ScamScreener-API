@@ -635,7 +635,6 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 settings,
                 provider=normalized_provider,
                 next_path=f"/account/confirm/complete?confirm_token={quote_plus(confirm_token)}",
-                reauth=True,
                 source_ip=source_ip,
                 user_agent=user_agent,
             )
