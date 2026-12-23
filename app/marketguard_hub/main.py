@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.asset_version import asset_version
+from app.marketguard_api.exceptions import invalid_request_response
 from app.marketguard_api.rate_limit import InMemoryRateLimiter, enforce_rate_limit
 
 from .config import MarketGuardHubSettings
@@ -68,6 +70,7 @@ def create_marketguard_hub_app(
     if runtime_settings.allowed_hosts:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(runtime_settings.allowed_hosts))
 
+    app.add_exception_handler(RequestValidationError, invalid_request_response)
     app.state.settings = runtime_settings
     app.state.profile_resolver = runtime_profile_resolver
     app.state.rate_limiter = InMemoryRateLimiter()
