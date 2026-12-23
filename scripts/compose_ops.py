@@ -247,18 +247,19 @@ print("local" if register_status != 404 or forgot_status != 404 else "external")
     return mode if mode in {"local", "external"} else "unknown"
 
 
+def explicit_project_name(context: ComposeContext) -> str:
+    return os.getenv("COMPOSE_PROJECT_NAME", "").strip() or read_env_value(context.env_file, "COMPOSE_PROJECT_NAME")
+
+
 def compose_project_name(context: ComposeContext) -> str:
     """Best-effort name of the Compose project this deployment belongs to.
 
     Mirrors how Docker Compose itself picks the project name, so volume
     lookups can be scoped to this stack on hosts that run several projects.
     """
-    from_env = os.getenv("COMPOSE_PROJECT_NAME", "").strip()
-    if from_env:
-        return from_env
-    from_env_file = read_env_value(context.env_file, "COMPOSE_PROJECT_NAME")
-    if from_env_file:
-        return from_env_file
+    explicit = explicit_project_name(context)
+    if explicit:
+        return explicit
     if context.compose_file.is_file():
         for line in context.compose_file.read_text(encoding="utf-8").splitlines():
             match = re.match(r"^name:\s*(\S+)\s*$", line)
@@ -275,6 +276,10 @@ def list_docker_volumes(*, cwd: Path) -> list[str]:
 def resolve_named_volumes(context: ComposeContext) -> dict[str, str]:
     available = list_docker_volumes(cwd=context.repo_root)
     project = compose_project_name(context)
+    if explicit_project_name(context):
+        # The project is known for certain, so volumes of other stacks are never meant.
+        owned = {logical_name: f"{project}_{logical_name}" for logical_name in _LOGICAL_VOLUME_NAMES}
+        return {logical_name: name for logical_name, name in owned.items() if name in available}
     resolved: dict[str, str] = {}
     for logical_name in _LOGICAL_VOLUME_NAMES:
         exact_matches = [name for name in available if name == logical_name]

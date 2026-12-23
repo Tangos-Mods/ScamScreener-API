@@ -275,6 +275,20 @@ def test_failed_update_names_the_way_back(
     assert "run this script again" in capsys.readouterr().err
 
 
+def test_named_project_never_touches_volumes_of_other_stacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    compose_ops = _load_script_module("scamscreener_volumes_test", "compose_ops.py")
+    context = _compose_context(compose_ops, tmp_path)
+    context.env_file.write_text("COMPOSE_PROJECT_NAME=fresh\n", encoding="utf-8")
+    monkeypatch.delenv("COMPOSE_PROJECT_NAME", raising=False)
+    volumes = ["edge_caddy_data", "staging_scamscreener_data", "other_scamscreener_data"]
+    monkeypatch.setattr(compose_ops, "list_docker_volumes", lambda *, cwd: volumes)
+
+    assert compose_ops.resolve_named_volumes(context) == {}
+
+    volumes.append("fresh_scamscreener_data")
+    assert compose_ops.resolve_named_volumes(context) == {"scamscreener_data": "fresh_scamscreener_data"}
+
+
 def test_update_rejects_running_legacy_local_auth_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     update_module = _load_script_module("scamscreener_update_legacy_auth_test", "update.py")
     compose_ops = update_module.compose_ops
