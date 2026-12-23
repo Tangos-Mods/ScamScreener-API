@@ -115,23 +115,26 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
         app.state.data_export_wake = asyncio.Event()
 
         async def _data_export_worker() -> None:
-            app.state.data_export_wake.set()
-            try:
-                interrupted = await run_in_threadpool(_fail_interrupted_data_export_requests, settings.database_path)
-                if interrupted:
-                    logger.warning("Marked %s interrupted account data export requests as failed.", interrupted)
-            except Exception:
-                logger.exception("Interrupted account data export requests could not be closed.")
+            wake: asyncio.Event = app.state.data_export_wake
+            close_unfinished = True
             while True:
                 try:
-                    processed = await run_in_threadpool(_process_next_data_export_request, settings)
-                    if processed:
-                        await asyncio.sleep(0)
+                    if close_unfinished:
+                        interrupted = await run_in_threadpool(
+                            _fail_interrupted_data_export_requests, settings.database_path
+                        )
+                        close_unfinished = False
+                        if interrupted:
+                            logger.warning("Marked %s interrupted account data export requests as failed.", interrupted)
+                    if await run_in_threadpool(_process_next_data_export_request, settings):
                         continue
                 except Exception:
                     logger.exception("Account data export worker failed.")
-                await app.state.data_export_wake.wait()
-                app.state.data_export_wake.clear()
+                    close_unfinished = True
+                # Without the timeout, a request would wait for the next one after a database error.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(wake.wait(), timeout=60)
+                wake.clear()
 
         app.state.data_export_task = asyncio.create_task(_data_export_worker(), name="account-data-export-worker")
         app.state.persistent_api_metrics_task = asyncio.create_task(
