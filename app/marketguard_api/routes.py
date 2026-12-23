@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import ipaddress
 import json
 import time
 from collections.abc import Callable, Mapping
@@ -40,6 +39,7 @@ from .models import (
 )
 from .player_service import PlayerService
 from .player_metrics import PlayerQueryMetrics
+from .rate_limit import enforce_rate_limit
 from .service import BazaarService, LowestBinService
 from .single_flight import SingleFlight
 
@@ -234,7 +234,7 @@ def register_marketguard_routes(
         },
     )
     async def lowestbin_v2(request: Request) -> Response:
-        await _apply_rate_limit(
+        await enforce_rate_limit(
             request,
             route_key="lowestbin",
             max_requests=int(marketguard_settings.lowestbin_rate_limit_per_minute),
@@ -253,7 +253,7 @@ def register_marketguard_routes(
         },
     )
     async def lowestbin_v2_query(request: Request, query: LowestBinQueryRequest) -> JSONResponse:
-        await _apply_rate_limit(
+        await enforce_rate_limit(
             request,
             route_key="lowestbin",
             max_requests=int(marketguard_settings.lowestbin_rate_limit_per_minute),
@@ -278,7 +278,7 @@ def register_marketguard_routes(
         },
     )
     async def bazaar(request: Request) -> Response:
-        await _apply_rate_limit(
+        await enforce_rate_limit(
             request,
             route_key="bazaar",
             max_requests=int(marketguard_settings.lowestbin_rate_limit_per_minute),
@@ -314,7 +314,7 @@ def register_marketguard_routes(
     async def players_query(request: Request, query: PlayersQueryRequest) -> JSONResponse:
         if not marketguard_settings.hypixel_api_key.strip():
             raise HTTPException(status_code=419, detail=_HYPIXEL_KEY_ERROR_DETAIL)
-        await _apply_rate_limit(
+        await enforce_rate_limit(
             request,
             route_key="players",
             max_requests=int(marketguard_settings.players_rate_limit_per_minute),
@@ -373,7 +373,7 @@ def register_marketguard_routes(
     async def player_finance_query(request: Request, query: PlayerFinanceQuery) -> JSONResponse:
         if not marketguard_settings.hypixel_api_key.strip():
             raise HTTPException(status_code=419, detail=_HYPIXEL_KEY_ERROR_DETAIL)
-        await _apply_rate_limit(
+        await enforce_rate_limit(
             request,
             route_key="player-finance",
             max_requests=int(marketguard_settings.players_rate_limit_per_minute),
@@ -456,68 +456,6 @@ def register_marketguard_routes(
     async def readiness_head() -> Response:
         _payload, status_code, headers = await _readiness_payload()
         return Response(status_code=status_code, headers=headers)
-
-
-async def _apply_rate_limit(
-    request: Request,
-    *,
-    route_key: str,
-    max_requests: int,
-    trusted_proxies: set[str],
-) -> None:
-    limiter = getattr(request.app.state, "rate_limiter", None)
-    if max_requests <= 0 or limiter is None:
-        return
-
-    client_ip = _resolve_client_ip(request, trusted_proxies)
-    allowed, retry_after = await run_in_threadpool(
-        limiter.allow,
-        f"marketguard.{route_key}:ip:{client_ip}",
-        max_requests,
-        60,
-    )
-    if not allowed:
-        raise HTTPException(
-            status_code=429,
-            detail="Too many requests.",
-            headers={"Retry-After": str(retry_after)},
-        )
-
-
-def _resolve_client_ip(request: Request, trusted_proxies: set[str]) -> str:
-    client_host = ""
-    if request.client is not None and request.client.host:
-        client_host = request.client.host.strip().lower()
-
-    trusted_proxy = False
-    if client_host:
-        if "*" in trusted_proxies or client_host in trusted_proxies:
-            trusted_proxy = True
-        else:
-            try:
-                client_ip = ipaddress.ip_address(client_host)
-            except ValueError:
-                client_ip = None
-            if client_ip is not None:
-                for candidate in trusted_proxies:
-                    normalized = str(candidate or "").strip().lower()
-                    if "/" not in normalized:
-                        continue
-                    try:
-                        if client_ip in ipaddress.ip_network(normalized, strict=False):
-                            trusted_proxy = True
-                            break
-                    except ValueError:
-                        continue
-
-    if trusted_proxy:
-        forwarded_for = str(request.headers.get("x-forwarded-for", "")).strip()
-        if forwarded_for:
-            first_hop = forwarded_for.split(",")[0].strip()
-            if first_hop:
-                return first_hop
-
-    return client_host or "unknown"
 
 
 def _cache_headers(settings: MarketGuardSettings, *, is_stale: bool) -> dict[str, str]:
