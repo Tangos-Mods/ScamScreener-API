@@ -120,6 +120,10 @@
     overflow-wrap: anywhere;
 }
 
+.market noscript .empty {
+    margin: 8px 0 16px;
+}
+
 /* The list */
 
 .market .list {
@@ -155,7 +159,7 @@
 }
 
 .lowestbin th:nth-child(3) {
-    width: 26%;
+    width: 25.5%;
 }
 
 .lowestbin th:nth-child(6) {
@@ -221,7 +225,15 @@
 
 @media (max-width: 1040px) {
     .market .list tr > :not(:last-child) {
-        padding-right: 10px;
+        padding-right: 8px;
+    }
+
+    .lowestbin th:nth-child(2) {
+        width: 13%;
+    }
+
+    .lowestbin th:nth-child(6) {
+        width: 18.5%;
     }
 }
 

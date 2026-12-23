@@ -120,7 +120,7 @@
             title: item.title,
             key: item.key,
             price: formatCompactNumber(item.price),
-            stack: item.count > 1 ? `each, ${item.count}\u00a0for\u00a0${formatCompactNumber(item.price * item.count)}` : "",
+            stack: item.count > 1 ? `each, ${item.count} for\u00a0${formatCompactNumber(item.price * item.count)}` : "",
             deal: deal.text,
             avg7d,
             avg30d,
@@ -303,7 +303,7 @@
         const current = items;
         const end = Math.min(rowLimit, current.length);
         sentinel.hidden = end === current.length;
-        moreNote.hidden = sentinel.hidden;
+        moreNote.hidden = sentinel.hidden || !observer || batchesLeft === 0;
         for (let index = first; index < end; index += 1) {
             if (index > first && index % batchSize === 0) {
                 await new Promise((resolve) => window.setTimeout(resolve));

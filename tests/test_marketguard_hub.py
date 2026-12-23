@@ -273,7 +273,7 @@ def test_price_list_shows_the_price_of_the_whole_stack() -> None:
 
     stack, single = _in_node(f"buildItems({json.dumps(products)}).map(lowestBinTexts)")
 
-    assert (stack["price"], stack["stack"]) == ("2.4M", "each, 8\u00a0for\u00a019.2M")
+    assert (stack["price"], stack["stack"]) == ("2.4M", "each, 8 for\u00a019.2M")
     assert (single["price"], single["stack"]) == ("1.42B", "")
 
 
