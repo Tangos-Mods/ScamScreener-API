@@ -24,7 +24,7 @@ This repository contains two separate applications in one repo:
 - Public Bazaar endpoint at `/api/v1/bazaar`
 - Public player/profile QUERY endpoint at `/api/v1/players`
 - Admin button to:
-  - build one training bundle from the stored cases, each in its current version, without rejected and deleted ones
+  - build one training bundle from the approved cases, each in its current version
 - Audit log also records upload and bundle downloads
 
 Data/state:

@@ -33,7 +33,7 @@
         <div>
             {% if waiting %}
                 <h2 id="waiting-title">{{ ui.amount(waiting, "case") }} {{ "is" if waiting == 1 else "are" }} waiting for review</h2>
-                <p>Read the chat, then approve or reject it.</p>
+                <p>Read the chat, then approve or reject it. Only approved cases go into a training bundle.</p>
                 <a class="btn btn-soft" href="/admin/cases?status=submitted">Review cases</a>
             {% else %}
                 <h2 id="waiting-title">Nothing is waiting for review</h2>

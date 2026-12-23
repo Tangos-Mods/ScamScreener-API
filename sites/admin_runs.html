@@ -10,7 +10,7 @@
 
 {% block title %}Training Hub Runs{% endblock %}
 {% block page_title %}Training runs{% endblock %}
-{% block page_intro %}Each run packs the cases into one file, the bundle that ScamScreener is trained with. Rejected and deleted cases stay out, cases that nobody has reviewed yet are in.{% endblock %}
+{% block page_intro %}Each run packs the approved cases into one file, the bundle that ScamScreener is trained with. All other cases stay out.{% endblock %}
 {% block page_actions %}
 <form method="post" action="/admin/train">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -63,7 +63,7 @@
     {% else %}
         <div class="empty empty-start">
             <img src="/css/img/island-training.svg" alt="" width="640" height="520">
-            <p><strong>No bundles yet</strong>Build the first one as soon as players have shared some cases.</p>
+            <p><strong>No bundles yet</strong>Approve some cases, then build the first one.</p>
         </div>
     {% endif %}
 </section>
