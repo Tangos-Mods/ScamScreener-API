@@ -327,6 +327,17 @@ def _delete_user_account(settings: TrainingHubSettings, user_id: int) -> dict[st
         connection.execute("DELETE FROM user_totp_factors WHERE user_id = ?", (int(user_id),))
         connection.execute("DELETE FROM user_passkeys WHERE user_id = ?", (int(user_id),))
         connection.execute("DELETE FROM user_backup_codes WHERE user_id = ?", (int(user_id),))
+        connection.execute("DELETE FROM external_identities WHERE user_id = ?", (int(user_id),))
+        connection.execute("UPDATE access_policies SET updated_by_user_id = NULL WHERE updated_by_user_id = ?", (int(user_id),))
+        # The rules of the content filter have to stay, another admin takes them over
+        connection.execute(
+            """
+            UPDATE content_scrub_rules
+            SET created_by_user_id = (SELECT MIN(id) FROM users WHERE is_admin = 1 AND id != ?)
+            WHERE created_by_user_id = ?
+            """,
+            (int(user_id), int(user_id)),
+        )
         if export_request_ids:
             _delete_rows_for_ids(connection, "data_export_requests", "id", export_request_ids)
         connection.execute(

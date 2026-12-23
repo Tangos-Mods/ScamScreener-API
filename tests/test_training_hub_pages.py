@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 
 from app.training_hub.config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TrainingHubSettings
 from app.training_hub.core import common
+from app.training_hub.core.access_policies import ACCESS_POLICY_DISABLE_SIGNUP, _set_access_policy
+from app.training_hub.core.account_ops import _delete_user_account
 from app.training_hub.core.content_scrubbing import _create_content_scrub_rule
 from app.training_hub.core.session_auth import _create_session
 from app.training_hub.infra import db as sqlite3
@@ -277,3 +279,23 @@ def test_numbers_dates_and_sizes_are_easy_to_read() -> None:
     assert common._format_file_size(512) == "512 B"
     assert common._format_file_size(829_440) == "810 KB"
     assert common._format_file_size(1_258_291) == "1.2 MB"
+
+
+def test_deleted_accounts_leave_no_row_that_points_to_them(settings: TrainingHubSettings, admin: TestClient) -> None:
+    # MariaDB refuses to delete a user while such a row exists, SQLite only lists it
+    _signed_in(settings, username="second-boss", is_admin=True)
+    _upload(admin, _case("case-a", "hello"))
+    with sqlite3.connect(settings.database_path) as connection:
+        user_id = connection.execute("SELECT id FROM users WHERE username = 'boss'").fetchone()[0]
+    _create_content_scrub_rule(
+        settings.database_path, actor_user_id=user_id, pattern_text="spam", match_mode="contains", use_regex=False
+    )
+    _set_access_policy(
+        settings.database_path, policy_key=ACCESS_POLICY_DISABLE_SIGNUP, enabled=True, actor_user_id=user_id
+    )
+
+    assert _delete_user_account(settings, user_id)["ok"]
+
+    with sqlite3.connect(settings.database_path) as connection:
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("SELECT COUNT(*) FROM content_scrub_rules").fetchone()[0] == 1
