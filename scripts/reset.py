@@ -55,7 +55,7 @@ def run_reset(context: compose_ops.ComposeContext, args: argparse.Namespace) -> 
     if not _confirm_reset(args.yes):
         raise RuntimeError("Reset aborted by user.")
 
-    down_args = ["down", "--volumes", "--remove-orphans"]
+    down_args = [*compose_ops.ALL_PROFILES, "down", "--volumes", "--remove-orphans"]
     if args.prune_images:
         down_args.extend(["--rmi", "local"])
 

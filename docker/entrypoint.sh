@@ -38,23 +38,29 @@ fi
 
 is_true() {
     case "${1:-}" in
-        1|true|TRUE|yes|YES|on|ON) return 0 ;;
+        1|[Tt]rue|TRUE|[Yy]es|YES|[Oo]n|ON) return 0 ;;
         *) return 1 ;;
     esac
 }
 
-wait_for_file() {
+file_appears() {
     file_path="$1"
-    timeout_seconds="${2:-60}"
+    timeout_seconds="$2"
     elapsed=0
     while [ ! -s "${file_path}" ]; do
         if [ "${elapsed}" -ge "${timeout_seconds}" ]; then
-            echo "Required file not available after ${timeout_seconds}s: ${file_path}" >&2
-            exit 1
+            return 1
         fi
         sleep 1
         elapsed=$((elapsed + 1))
     done
+}
+
+wait_for_file() {
+    if ! file_appears "$1" "${2:-60}"; then
+        echo "Required file not available after ${2:-60}s: $1" >&2
+        exit 1
+    fi
 }
 
 wait_for_tcp() {
@@ -146,12 +152,16 @@ configure_managed_marketguard_redis() {
     export MARKETGUARD_REDIS_DB="${MARKETGUARD_REDIS_DB:-0}"
     export MARKETGUARD_REDIS_REQUIRE_TLS="${MARKETGUARD_REDIS_REQUIRE_TLS:-false}"
 
+    # Redis is only a cache, so its absence must not keep the API offline. The app copes with
+    # an unreachable Redis on its own; it just needs the password that Redis creates.
     if [ -z "${MARKETGUARD_REDIS_PASSWORD:-}" ]; then
-        wait_for_file "${REDIS_PASSWORD_FILE}" 120
+        if ! file_appears "${REDIS_PASSWORD_FILE}" 30; then
+            echo "Starting without the Redis cache: Redis has not created ${REDIS_PASSWORD_FILE}." >&2
+            export MARKETGUARD_REDIS_ENABLED=false
+            return
+        fi
         export MARKETGUARD_REDIS_PASSWORD="$(cat "${REDIS_PASSWORD_FILE}")"
     fi
-
-    wait_for_tcp "${MARKETGUARD_REDIS_HOST}" "${MARKETGUARD_REDIS_PORT}" 120
 }
 
 configure_training_hub_runtime() {

@@ -73,6 +73,28 @@ def test_api_entrypoint_disables_tls_for_managed_internal_db(tmp_path: Path) -> 
     assert output["MARKETGUARD_DB_SSL_CA"] == ""
 
 
+@pytest.mark.parametrize(("password_exists", "enabled"), [(True, "true"), (False, "false")])
+def test_api_starts_without_its_optional_cache(tmp_path: Path, password_exists: bool, enabled: str) -> None:
+    """Redis only saves work. While it was down, no API container came up again."""
+    password_file = tmp_path / "redis-password"
+    if password_exists:
+        password_file.write_text("redis-pass", encoding="utf-8")
+    output = _run_entrypoint(
+        tmp_path,
+        {
+            "SCAMSCREENER_APP_MODE": "api",
+            "SCAMSCREENER_REDIS_MANAGED": "true",
+            "MARKETGUARD_REDIS_ENABLED": "true",
+            "SCAMSCREENER_REDIS_PASSWORD_FILE": str(password_file),
+        },
+        ["MARKETGUARD_REDIS_ENABLED"],
+        python_exit_code=1,  # what the entrypoint's connection check reports for a closed port
+    )
+
+    assert output["UVICORN_ARGS"].startswith("app.marketguard_api.main:create_app ")
+    assert output["MARKETGUARD_REDIS_ENABLED"] == enabled
+
+
 def test_marketguard_hub_entrypoint_uses_market_app_mode(tmp_path: Path) -> None:
     output = _run_entrypoint(
         tmp_path,
@@ -179,7 +201,9 @@ def _run_database_entrypoint(tmp_path: Path, service: str, extra_env: dict[str, 
     return result.stdout
 
 
-def _run_entrypoint(tmp_path: Path, extra_env: dict[str, str], keys: list[str]) -> dict[str, str]:
+def _run_entrypoint(
+    tmp_path: Path, extra_env: dict[str, str], keys: list[str], *, python_exit_code: int = 0
+) -> dict[str, str]:
     runtime_dir = tmp_path / "runtime" / "mariadb"
     runtime_dir.mkdir(parents=True)
     (runtime_dir / "app-password").write_text("db-pass", encoding="utf-8")
@@ -187,12 +211,13 @@ def _run_entrypoint(tmp_path: Path, extra_env: dict[str, str], keys: list[str]) 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
 
-    (bin_dir / "python").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (bin_dir / "python").write_text(f"#!/bin/sh\nexit {python_exit_code}\n", encoding="utf-8")
+    (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     uvicorn_lines = ["#!/bin/sh", 'printf "UVICORN_ARGS=%s\\n" "$*"']
     uvicorn_lines.extend(f'printf "{key}=%s\\n" "${{{key}:-}}"' for key in keys)
     (bin_dir / "uvicorn").write_text("\n".join(uvicorn_lines) + "\n", encoding="utf-8")
 
-    for path in (bin_dir / "python", bin_dir / "uvicorn"):
+    for path in bin_dir.iterdir():
         path.chmod(0o755)
 
     env = os.environ.copy()
