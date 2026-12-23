@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
@@ -16,6 +18,7 @@ from .exceptions import (
     HypixelRateLimitError,
     HypixelSnapshotDriftError,
     HypixelUpstreamError,
+    MarketGuardError,
     MojangUpstreamError,
 )
 from .models import AuctionPage, AuctionSnapshot, AuctionSnapshotSummary, BazaarProductSnapshot
@@ -91,7 +94,30 @@ class _CollectingConsumer:
         self.auctions.extend(auctions)
 
 
-class HypixelAuctionClient:
+@dataclass(frozen=True, slots=True)
+class _Answer:
+    status_code: int
+    retry_after_seconds: int | None
+    body: bytes
+
+    @property
+    def is_error(self) -> bool:
+        return self.status_code >= 400
+
+    def json_object(self) -> dict[str, Any] | None:
+        """The JSON object in the body, or None if there is anything else in it."""
+        try:
+            payload = json.loads(self.body)
+        except (RecursionError, ValueError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+
+class _JsonApiClient:
+    """One pooled HTTP client for an upstream JSON API."""
+
+    _upstream_error: type[MarketGuardError] = HypixelUpstreamError
+
     def __init__(
         self,
         settings: MarketGuardSettings,
@@ -102,31 +128,68 @@ class HypixelAuctionClient:
         self._client = client
         self._close_client = (client is None) if close_client is None else close_client
 
-    def _build_client(self) -> httpx.AsyncClient:
-        connection_pool_size = max(4, self._settings.max_parallel_pages + 2)
-        return httpx.AsyncClient(
-            base_url=self._settings.hypixel_api_base_url,
-            follow_redirects=False,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": self._settings.http_user_agent,
-            },
-            timeout=httpx.Timeout(self._settings.request_timeout_seconds),
-            limits=httpx.Limits(
-                max_connections=connection_pool_size,
-                max_keepalive_connections=connection_pool_size,
-            ),
-        )
+    @property
+    def _base_url(self) -> str:
+        return self._settings.hypixel_api_base_url
+
+    @property
+    def _max_connections(self) -> int:
+        return 4
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = self._build_client()
+            self._client = httpx.AsyncClient(
+                base_url=self._base_url,
+                follow_redirects=False,
+                headers={
+                    "Accept": "application/json",
+                    "User-Agent": self._settings.http_user_agent,
+                },
+                timeout=httpx.Timeout(self._settings.request_timeout_seconds),
+                limits=httpx.Limits(
+                    max_connections=self._max_connections,
+                    max_keepalive_connections=self._max_connections,
+                ),
+            )
         return self._client
 
     async def aclose(self) -> None:
         if self._client is not None and self._close_client:
             await self._client.aclose()
             self._client = None
+
+    async def _get(
+        self,
+        path: str,
+        *,
+        resource: str,
+        params: Mapping[str, str | int] | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> _Answer:
+        try:
+            async with self._get_client().stream("GET", path, params=params, headers=headers) as response:
+                body = await response.aread()
+        except httpx.TimeoutException as exc:
+            raise self._upstream_error(f"Timed out while fetching {resource}.") from exc
+        except httpx.HTTPError as exc:
+            raise self._upstream_error(f"Failed to fetch {resource}.") from exc
+        return _Answer(
+            status_code=response.status_code,
+            retry_after_seconds=_parse_retry_after(response.headers.get("Retry-After")),
+            body=body,
+        )
+
+
+def _parse_retry_after(value: str | None) -> int | None:
+    # isascii(): int() refuses some characters that isdigit() accepts, such as a superscript two.
+    normalized = str(value or "").strip()
+    return int(normalized) if normalized.isascii() and normalized.isdigit() else None
+
+
+class HypixelAuctionClient(_JsonApiClient):
+    @property
+    def _max_connections(self) -> int:
+        return max(4, self._settings.max_parallel_pages + 2)
 
     async def stream_snapshot(self, consumer: AuctionPageConsumer) -> AuctionSnapshotSummary:
         """Fetch one consistent snapshot, handing each page to ``consumer``.
@@ -228,32 +291,20 @@ class HypixelAuctionClient:
         )
 
     async def _fetch_page(self, page_number: int) -> AuctionPage:
-        client = self._get_client()
-        try:
-            response = await client.get("/skyblock/auctions", params={"page": page_number})
-        except httpx.TimeoutException as exc:
-            raise HypixelUpstreamError("Timed out while fetching Hypixel auctions.") from exc
-        except httpx.HTTPError as exc:
-            raise HypixelUpstreamError("Failed to fetch Hypixel auctions.") from exc
-
-        retry_after_header = str(response.headers.get("Retry-After", "")).strip()
-        retry_after = int(retry_after_header) if retry_after_header.isdigit() else None
-        if response.status_code == 429:
-            raise HypixelRateLimitError("Hypixel API rate limited the request.", retry_after_seconds=retry_after)
-        if response.status_code == 404 and page_number > 0:
-            raise HypixelSnapshotDriftError(f"Hypixel auction page {page_number} no longer exists.")
-        if response.is_error:
-            raise HypixelUpstreamError(
-                f"Hypixel API returned HTTP {response.status_code} for auctions page {page_number}."
+        answer = await self._get("/skyblock/auctions", params={"page": page_number}, resource="Hypixel auctions")
+        if answer.status_code == 429:
+            raise HypixelRateLimitError(
+                "Hypixel API rate limited the request.", retry_after_seconds=answer.retry_after_seconds
             )
-
-        try:
-            payload = response.json()
-        except (RecursionError, ValueError) as exc:
-            raise HypixelUpstreamError("Hypixel API returned invalid JSON.") from exc
-        if not isinstance(payload, dict):
-            raise HypixelUpstreamError("Hypixel API returned an unexpected JSON document.")
-
+        if answer.status_code == 404 and page_number > 0:
+            raise HypixelSnapshotDriftError(f"Hypixel auction page {page_number} no longer exists.")
+        if answer.is_error:
+            raise HypixelUpstreamError(
+                f"Hypixel API returned HTTP {answer.status_code} for auctions page {page_number}."
+            )
+        payload = answer.json_object()
+        if payload is None:
+            raise HypixelUpstreamError("Hypixel API returned invalid JSON.")
         return self._parse_page_payload(payload, page_number)
 
     def _parse_page_payload(self, payload: dict[str, Any], page_number: int) -> AuctionPage:
@@ -270,10 +321,7 @@ class HypixelAuctionClient:
         except (OverflowError, TypeError, ValueError) as exc:
             raise HypixelUpstreamError("Hypixel API returned invalid pagination metadata.") from exc
 
-        auctions: list[dict[str, Any]] = []
-        for auction in auctions_raw:
-            if isinstance(auction, dict):
-                auctions.append(auction)
+        auctions = [auction for auction in auctions_raw if isinstance(auction, dict)]
 
         return AuctionPage(
             page_number=page_number,
@@ -284,62 +332,18 @@ class HypixelAuctionClient:
         )
 
 
-class HypixelBazaarClient:
-    def __init__(
-        self,
-        settings: MarketGuardSettings,
-        client: httpx.AsyncClient | None = None,
-        close_client: bool | None = None,
-    ) -> None:
-        self._settings = settings
-        self._client = client
-        self._close_client = (client is None) if close_client is None else close_client
-
-    def _build_client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
-            base_url=self._settings.hypixel_api_base_url,
-            follow_redirects=False,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": self._settings.http_user_agent,
-            },
-            timeout=httpx.Timeout(self._settings.request_timeout_seconds),
-            limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
-        )
-
-    def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = self._build_client()
-        return self._client
-
-    async def aclose(self) -> None:
-        if self._client is not None and self._close_client:
-            await self._client.aclose()
-            self._client = None
-
+class HypixelBazaarClient(_JsonApiClient):
     async def fetch_snapshot(self) -> BazaarProductSnapshot:
-        client = self._get_client()
-        try:
-            response = await client.get("/skyblock/bazaar")
-        except httpx.TimeoutException as exc:
-            raise HypixelUpstreamError("Timed out while fetching Hypixel bazaar data.") from exc
-        except httpx.HTTPError as exc:
-            raise HypixelUpstreamError("Failed to fetch Hypixel bazaar data.") from exc
-
-        retry_after_header = str(response.headers.get("Retry-After", "")).strip()
-        retry_after = int(retry_after_header) if retry_after_header.isdigit() else None
-        if response.status_code == 429:
-            raise HypixelRateLimitError("Hypixel API rate limited the request.", retry_after_seconds=retry_after)
-        if response.is_error:
-            raise HypixelUpstreamError(f"Hypixel API returned HTTP {response.status_code} for bazaar data.")
-
-        try:
-            payload = response.json()
-        except (RecursionError, ValueError) as exc:
-            raise HypixelUpstreamError("Hypixel API returned invalid JSON.") from exc
-        if not isinstance(payload, dict):
-            raise HypixelUpstreamError("Hypixel API returned an unexpected JSON document.")
-
+        answer = await self._get("/skyblock/bazaar", resource="Hypixel bazaar data")
+        if answer.status_code == 429:
+            raise HypixelRateLimitError(
+                "Hypixel API rate limited the request.", retry_after_seconds=answer.retry_after_seconds
+            )
+        if answer.is_error:
+            raise HypixelUpstreamError(f"Hypixel API returned HTTP {answer.status_code} for bazaar data.")
+        payload = answer.json_object()
+        if payload is None:
+            raise HypixelUpstreamError("Hypixel API returned invalid JSON.")
         return self._parse_payload(payload)
 
     def _parse_payload(self, payload: dict[str, Any]) -> BazaarProductSnapshot:
@@ -382,38 +386,10 @@ class HypixelBazaarClient:
         return BazaarProductSnapshot(last_updated=_parse_last_updated(payload), products=products)
 
 
-class HypixelPlayerClient:
-    def __init__(
-        self,
-        settings: MarketGuardSettings,
-        client: httpx.AsyncClient | None = None,
-        close_client: bool | None = None,
-    ) -> None:
-        self._settings = settings
-        self._client = client
-        self._close_client = (client is None) if close_client is None else close_client
-
-    def _build_client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
-            base_url=self._settings.hypixel_api_base_url,
-            follow_redirects=False,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": self._settings.http_user_agent,
-            },
-            timeout=httpx.Timeout(self._settings.request_timeout_seconds),
-            limits=httpx.Limits(max_connections=8, max_keepalive_connections=8),
-        )
-
-    def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = self._build_client()
-        return self._client
-
-    async def aclose(self) -> None:
-        if self._client is not None and self._close_client:
-            await self._client.aclose()
-            self._client = None
+class HypixelPlayerClient(_JsonApiClient):
+    @property
+    def _max_connections(self) -> int:
+        return 8
 
     async def fetch_player(self, player_uuid: str) -> dict[str, Any] | None:
         payload = await self._fetch_authenticated("/player", params={"uuid": player_uuid})
@@ -446,16 +422,10 @@ class HypixelPlayerClient:
         return await self._fetch_authenticated("/skyblock/museum", params={"profile": profile_id})
 
     async def fetch_skyblock_skills(self) -> dict[str, dict[str, Any]]:
-        client = self._get_client()
-        try:
-            response = await client.get("/resources/skyblock/skills")
-        except httpx.TimeoutException as exc:
-            raise HypixelUpstreamError("Timed out while fetching Hypixel SkyBlock skill definitions.") from exc
-        except httpx.HTTPError as exc:
-            raise HypixelUpstreamError("Failed to fetch Hypixel SkyBlock skill definitions.") from exc
-
-        self._raise_for_upstream_status(response, resource="SkyBlock skill definitions")
-        payload = self._parse_success_payload(response, resource="SkyBlock skill definitions")
+        payload = self._parse_success_payload(
+            await self._get("/resources/skyblock/skills", resource="SkyBlock skill definitions"),
+            resource="SkyBlock skill definitions",
+        )
         skills = payload.get("skills")
         if not isinstance(skills, dict):
             raise HypixelUpstreamError("Hypixel API returned invalid SkyBlock skill definitions.")
@@ -467,35 +437,21 @@ class HypixelPlayerClient:
             raise HypixelUpstreamError("Hypixel player API is not configured.")
 
         await _HYPIXEL_KEY_RATE_LIMITER.acquire()
-        client = self._get_client()
-        try:
-            response = await client.get(path, params=params, headers={"API-Key": api_key})
-        except httpx.TimeoutException as exc:
-            raise HypixelUpstreamError("Timed out while fetching Hypixel player data.") from exc
-        except httpx.HTTPError as exc:
-            raise HypixelUpstreamError("Failed to fetch Hypixel player data.") from exc
-
-        self._raise_for_upstream_status(response, resource="player data")
-        return self._parse_success_payload(response, resource="player data")
+        answer = await self._get(path, params=params, headers={"API-Key": api_key}, resource="Hypixel player data")
+        return self._parse_success_payload(answer, resource="player data")
 
     @staticmethod
-    def _raise_for_upstream_status(response: httpx.Response, *, resource: str) -> None:
-        retry_after_header = str(response.headers.get("Retry-After", "")).strip()
-        retry_after = int(retry_after_header) if retry_after_header.isdigit() else None
-        if response.status_code == 429:
-            raise HypixelRateLimitError("Hypixel API rate limited player data.", retry_after_seconds=retry_after)
-        if response.status_code in {401, 403}:
+    def _parse_success_payload(answer: _Answer, *, resource: str) -> dict[str, Any]:
+        if answer.status_code == 429:
+            raise HypixelRateLimitError(
+                "Hypixel API rate limited player data.", retry_after_seconds=answer.retry_after_seconds
+            )
+        if answer.status_code in {401, 403}:
             raise HypixelAuthenticationError("Hypixel API rejected the configured API key.")
-        if response.is_error:
-            raise HypixelUpstreamError(f"Hypixel API returned HTTP {response.status_code} for {resource}.")
-
-    @staticmethod
-    def _parse_success_payload(response: httpx.Response, *, resource: str) -> dict[str, Any]:
-        try:
-            payload = response.json()
-        except (RecursionError, ValueError) as exc:
-            raise HypixelUpstreamError(f"Hypixel API returned invalid JSON for {resource}.") from exc
-        if not isinstance(payload, dict):
+        if answer.is_error:
+            raise HypixelUpstreamError(f"Hypixel API returned HTTP {answer.status_code} for {resource}.")
+        payload = answer.json_object()
+        if payload is None:
             raise HypixelUpstreamError(f"Hypixel API returned an invalid {resource} payload.")
         if payload.get("success") is not True:
             cause = str(payload.get("cause", "")).strip().lower()
@@ -505,62 +461,23 @@ class HypixelPlayerClient:
         return payload
 
 
-class MojangNameClient:
-    _BASE_URL = "https://api.mojang.com"
+class MojangNameClient(_JsonApiClient):
+    _upstream_error = MojangUpstreamError
 
-    def __init__(
-        self,
-        settings: MarketGuardSettings,
-        client: httpx.AsyncClient | None = None,
-        close_client: bool | None = None,
-    ) -> None:
-        self._settings = settings
-        self._client = client
-        self._close_client = (client is None) if close_client is None else close_client
-
-    def _build_client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
-            base_url=self._BASE_URL,
-            follow_redirects=False,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": self._settings.http_user_agent,
-            },
-            timeout=httpx.Timeout(self._settings.request_timeout_seconds),
-            limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
-        )
-
-    def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = self._build_client()
-        return self._client
-
-    async def aclose(self) -> None:
-        if self._client is not None and self._close_client:
-            await self._client.aclose()
-            self._client = None
+    @property
+    def _base_url(self) -> str:
+        return "https://api.mojang.com"
 
     async def resolve_name(self, player_name: str) -> tuple[str, str] | None:
-        client = self._get_client()
-        try:
-            response = await client.get(f"/users/profiles/minecraft/{player_name}")
-        except httpx.TimeoutException as exc:
-            raise MojangUpstreamError("Timed out while resolving the Minecraft player name.") from exc
-        except httpx.HTTPError as exc:
-            raise MojangUpstreamError("Failed to resolve the Minecraft player name.") from exc
-
-        if response.status_code in {204, 404}:
+        answer = await self._get(f"/users/profiles/minecraft/{player_name}", resource="the Minecraft player name")
+        if answer.status_code in {204, 404}:
             return None
-        if response.status_code == 429:
+        if answer.status_code == 429:
             raise MojangUpstreamError("Minecraft name resolution is temporarily rate limited.")
-        if response.is_error:
+        if answer.is_error:
             raise MojangUpstreamError("Minecraft name resolution is temporarily unavailable.")
-
-        try:
-            payload = response.json()
-        except (RecursionError, ValueError) as exc:
-            raise MojangUpstreamError("Minecraft name resolution returned invalid JSON.") from exc
-        if not isinstance(payload, dict):
+        payload = answer.json_object()
+        if payload is None:
             raise MojangUpstreamError("Minecraft name resolution returned an invalid payload.")
 
         player_uuid = _normalize_uuid(payload.get("id"))
