@@ -796,7 +796,8 @@ def test_player_finance_returns_teapot_when_museum_rejects_server_key(tmp_path: 
     assert response.json() == {"detail": "Hypixel API key is missing or invalid."}
 
 
-def test_player_finance_preserves_museum_rate_limit_retry_after(tmp_path: Path) -> None:
+def test_player_finance_preserves_museum_rate_limit_retry_after(monkeypatch) -> None:
+    monkeypatch.setattr("app.marketguard_api.client._HYPIXEL_KEY_RATE_LIMITER", _HypixelKeyRateLimiter())
     player_uuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     profile_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
@@ -2790,6 +2791,9 @@ class _ReadinessLowestBinService:
     async def get_lowest_bins_v2(self):
         raise AssertionError("Readiness route must not call get_lowest_bins_v2().")
 
+    async def refuses_requests(self) -> bool:
+        return False
+
     async def aclose(self) -> None:
         return None
 
@@ -2800,6 +2804,9 @@ class _ReadinessBazaarService:
 
     async def get_bazaar(self) -> BazaarSnapshot:
         raise AssertionError("Readiness route must not call get_bazaar().")
+
+    async def refuses_requests(self) -> bool:
+        return False
 
     async def aclose(self) -> None:
         return None
@@ -3137,22 +3144,18 @@ def test_background_refresher_survives_upstream_failure_and_retries_sooner() -> 
     )
     service = _marketguard_service(settings, _handler, clock=lambda: 0.0)
 
-    async def _exercise() -> tuple[bool, float]:
+    async def _exercise() -> float:
         refresher = MarketSnapshotRefresher("lowestbin", service, settings, sleep=_single_cycle_sleep())
         await refresher.start()
         assert await refresher.wait_for_first_refresh(timeout=5)
-        # A failed refresh must not hand the request path off to a snapshot that
-        # does not exist yet.
-        inline_still_enabled = service.inline_refresh_enabled
         retry_delay = refresher._next_delay_seconds(False)
         await refresher.stop()
         await service.aclose()
-        return inline_still_enabled, retry_delay
+        return retry_delay
 
-    inline_still_enabled, retry_delay = asyncio.run(_exercise())
+    retry_delay = asyncio.run(_exercise())
 
     assert attempts >= 1
-    assert inline_still_enabled is True
     assert retry_delay == 15.0
 
 

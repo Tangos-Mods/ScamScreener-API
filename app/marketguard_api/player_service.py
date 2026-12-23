@@ -62,10 +62,24 @@ class PlayerService:
             unique_queries.setdefault(key, query)
             query_keys.append(key)
 
-        async def _lookup(key: tuple[str, str], query: PlayerProfileQuery) -> tuple[tuple[str, str], dict[str, object]]:
+        # Names first, because one that does not exist needs no request to Hypixel.
+        identities = await asyncio.gather(
+            *(self._resolve_identity(query.player) for query in unique_queries.values()), return_exceptions=True
+        )
+        found = sum(isinstance(identity, _PlayerIdentity) for identity in identities)
+        if found:
+            await self._hypixel_client.reserve_requests(2 * found)  # /player and /skyblock/profiles
+
+        async def _lookup(
+            key: tuple[str, str],
+            query: PlayerProfileQuery,
+            identity: _PlayerIdentity | BaseException | None,
+        ) -> tuple[tuple[str, str], dict[str, object]]:
             try:
-                return key, await self._lookup_player(query, skills)
-            except HypixelAuthenticationError:
+                if isinstance(identity, BaseException):
+                    raise identity
+                return key, await self._lookup_player(query, identity, skills)
+            except (HypixelAuthenticationError, HypixelRateLimitError):
                 raise
             except (HypixelUpstreamError, MojangUpstreamError):
                 logger.warning("Player lookup is temporarily unavailable.")
@@ -75,7 +89,12 @@ class PlayerService:
                 logger.exception("Player lookup failed on an unexpected upstream payload.")
                 return key, self._unavailable_result(query)
 
-        looked_up = await asyncio.gather(*(_lookup(key, query) for key, query in unique_queries.items()))
+        looked_up = await asyncio.gather(
+            *(
+                _lookup(key, query, identity)
+                for (key, query), identity in zip(unique_queries.items(), identities, strict=True)
+            )
+        )
         results_by_key = dict(looked_up)
         return {
             "status": "ok",
@@ -88,6 +107,7 @@ class PlayerService:
         if player_uuid is None or profile_id is None:
             raise ValueError("Player finance UUIDs must be normalized before service use.")
 
+        await self._hypixel_client.reserve_requests(2)  # /skyblock/profile and /skyblock/museum
         async with self._upstream_semaphore:
             profile = await self._hypixel_client.fetch_profile(profile_id)
         fetched_at = _epoch_millis()
@@ -199,9 +219,9 @@ class PlayerService:
     async def _lookup_player(
         self,
         query: PlayerProfileQuery,
+        identity: _PlayerIdentity | None,
         skill_definitions: dict[str, dict[str, Any]] | None,
     ) -> dict[str, object]:
-        identity = await self._resolve_identity(query.player)
         if identity is None:
             return {
                 "status": "not_found",

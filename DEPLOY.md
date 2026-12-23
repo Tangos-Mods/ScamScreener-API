@@ -414,16 +414,33 @@ If you rely on external sign-in, keep `TRAINING_HUB_ADMIN_USERNAMES` or `TRAININ
 
 ## 14) Regular Updates
 
-`update.py` rebuilds and restarts whatever is checked out; it does not fetch new commits (its `--pull` only refreshes the base image of the app). Note the release that is running, so that you can go back to it, pull the new one, keep `.env.production`, then run:
+`update.py` rebuilds and restarts whatever is checked out; it does not fetch new commits (its `--pull` only refreshes the base image of the app). Keep `.env.production`, then run the commands below. They first print the release that is running. Note it, so that you can go back to it; a second run already prints the new one. They only rebuild if the new release could be pulled:
 
 ```bash
-cd /srv/scamscreener
-git rev-parse HEAD
-git pull --ff-only origin main
-python3 scripts/update.py
+cd /srv/scamscreener &&
+  git rev-parse HEAD &&
+  git pull --ff-only origin main &&
+  python3 scripts/update.py
 ```
 
 If `git pull` complains about local changes in `scripts/`, only the file permissions differ, because this document used to ask for a `chmod`. Run `git checkout -- scripts` and pull again.
+
+If it complains about other files, you changed them. Git does not overwrite your changes: keep a copy of such a file, run `git checkout -- FILE`, pull again and repeat your change in the new version.
+
+If git says `not a git repository`, the files were uploaded, as this document used to ask for. Turn the directory into a clone once. This changes none of your files:
+
+```bash
+git clone --no-checkout https://github.com/Tangos-Mods/scamscreener-api.git ~/scamscreener-clone &&
+  git -C ~/scamscreener-clone config core.fileMode false &&
+  git -C ~/scamscreener-clone reset --quiet e662263 &&
+  mv ~/scamscreener-clone/.git /srv/scamscreener/
+```
+
+```bash
+cd /srv/scamscreener && git status --short
+```
+
+`e662263` is the last release that was meant to be uploaded. The list shows how your files differ from it, which should only be your own changes. Permissions are ignored, because an upload does not keep them. If the list shows far more, another release is running: run `git reset --quiet` in `/srv/scamscreener` with the commit of that one. Then update as above.
 
 ## 15) Logs And Restarts
 
@@ -507,12 +524,14 @@ Persistent volumes in the current stack:
 Check out the release that ran before and deploy it like an update:
 
 ```bash
-cd /srv/scamscreener
-git checkout PREVIOUS_COMMIT
-python3 scripts/update.py
+cd /srv/scamscreener &&
+  git checkout PREVIOUS_COMMIT &&
+  python3 scripts/update.py
 ```
 
-This rebuilds the old release and keeps the data. `docker compose up -d` is not enough: it starts the image that was built last, which is the new release. If you changed `.env.production` for the new release, restore the old file first. Restore a database backup only if the data itself is damaged.
+If git complains about local changes, set these files aside as in section 14 and run the commands again.
+
+They rebuild the old release and keep the data. `docker compose up -d` is not enough: it starts the image that was built last, which is the new release. If you changed `.env.production` for the new release, restore the old file first. Restore a database backup only if the data itself is damaged.
 
 To return to the newest release later, run `git checkout main` and continue with section 14.
 
@@ -581,6 +600,8 @@ uptime checks flap, work through this in order.
    `MARKETGUARD_READINESS_FRESH_GRACE_SECONDS` rather than lowering
    `MARKETGUARD_CACHE_TTL_SECONDS`; Hypixel only regenerates these datasets
    about once per minute, so fetching more often buys nothing and burns quota.
+   The grace period does not hide an outage: once clients no longer get the
+   data, the endpoint returns `503`.
 
 Behind Cloudflare, also make sure the monitor is not being served a cached
 response: `/api/v1/ready` sends `Cache-Control: no-store`, so a cached `200`

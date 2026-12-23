@@ -26,7 +26,7 @@ That script:
 - stops the old stack without deleting volumes
 - starts the new release through the normal `update.py` path
 
-Use the manual steps below to understand or audit the process. In normal operation, upload the new release, update `.env.production`, and run:
+Use the manual steps below to understand or audit the process. In normal operation, fetch the new release as in step 9, update `.env.production`, and run:
 
 ```bash
 python3 scripts/migrate.py
@@ -204,7 +204,7 @@ Recommended minimum cutover identity set:
 
 ## 6) Update `.env.production`
 
-Copy the new release into the same deployment directory if possible, then edit the existing production env file:
+Fetch the new release first if possible, see step 9. Then edit the existing production env file:
 
 ```bash
 cd /srv/scamscreener
@@ -284,21 +284,25 @@ Do not use `docker compose down -v`.
 
 Do not delete any volumes.
 
-## 9) Upload The New Release
+## 9) Fetch The New Release
 
-Upload the updated repository contents into the same deployment directory.
+```bash
+cd /srv/scamscreener && git pull --ff-only origin main
+```
+
+If git refuses, see section 14 of [DEPLOY.md](DEPLOY.md). It also shows how to turn uploaded files into a clone, which is needed once.
 
 Then confirm the expected files exist:
 
 ```bash
 ls -la
 test -f docker-compose.yml
-test -f .env.production.example
+test -f .env.example
 test -f scripts/update.py
 test -f scripts/preflight.sh
 ```
 
-If you changed files while the old stack was still running, rerun preflight once after upload:
+If you changed files while the old stack was still running, rerun preflight once afterwards:
 
 ```bash
 bash scripts/preflight.sh
@@ -440,7 +444,7 @@ The real sequence is:
 4. update `.env.production`
 5. run preflight
 6. stop the old release without deleting volumes
-7. upload the new release
+7. fetch the new release
 8. start the updated stack in place
 9. test the first external admin login
 10. validate user mapping and public behavior

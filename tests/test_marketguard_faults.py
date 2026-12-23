@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import threading
 import time
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
@@ -22,6 +23,7 @@ from app.marketguard_api import storage as storage_module
 from app.marketguard_api.cache import CachedResponse, RedisResponseCache
 from app.marketguard_api.client import HypixelBazaarClient
 from app.marketguard_api.exceptions import HypixelRateLimitError, HypixelUpstreamError, MarketGuardStorageError
+from app.marketguard_api.service import LowestBinIndexBuilder
 from app.marketguard_api.storage import MarketGuardStorage
 from test_marketguard_api import (
     _auction,
@@ -175,6 +177,52 @@ def test_an_aborted_walk_lets_its_running_requests_finish(monkeypatch: pytest.Mo
     house = asyncio.run(_exercise())
     assert house.cancelled == []
     assert sorted(house.requested) == list(range(9))
+
+
+def test_a_page_that_is_still_being_indexed_when_a_walk_is_aborted_stays_out_of_the_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pages are indexed in a thread, which goes on even if nobody waits for it any more."""
+    requested: list[int] = []
+    indexing, retried = threading.Event(), threading.Event()
+
+    async def _house(request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params["page"])
+        requested.append(page)
+        walk = requested.count(0)
+        if walk == 2:
+            retried.set()
+        elif page == 2:
+            # Reports a newer snapshot while page 1 is being indexed.
+            await asyncio.to_thread(indexing.wait, 5)
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "totalPages": 3,
+                "lastUpdated": _LAST_UPDATED + (walk == 1 and page == 2),
+                "auctions": [_auction(f"WALK_{walk}_PAGE_{page}", 100)],
+            },
+        )
+
+    index_page = LowestBinIndexBuilder.add_page
+
+    def _index_page_slowly(builder: LowestBinIndexBuilder, auctions: list[dict[str, Any]]) -> None:
+        if auctions[0]["item_name"] == "WALK_1_PAGE_1":
+            indexing.set()
+            retried.wait(0.3)
+        index_page(builder, auctions)
+
+    monkeypatch.setattr(LowestBinIndexBuilder, "add_page", _index_page_slowly)
+
+    async def _exercise() -> Any:
+        service = _marketguard_service(_marketguard_settings(), _house)
+        try:
+            return await service.refresh()
+        finally:
+            await service.aclose()
+
+    assert sorted(asyncio.run(_exercise()).items) == ["WALK_2_PAGE_0", "WALK_2_PAGE_1", "WALK_2_PAGE_2"]
 
 
 @pytest.mark.parametrize("after_the_abort", [False, True])
