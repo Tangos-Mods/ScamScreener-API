@@ -277,3 +277,187 @@ def test_numbers_dates_and_sizes_are_easy_to_read() -> None:
     assert common._format_file_size(512) == "512 B"
     assert common._format_file_size(829_440) == "810 KB"
     assert common._format_file_size(1_258_291) == "1.2 MB"
+
+
+def _set_case_status(settings: TrainingHubSettings, case_id: str, status: str) -> None:
+    with sqlite3.connect(settings.database_path) as connection:
+        connection.execute("UPDATE training_cases SET status = ? WHERE case_id = ?", (status, case_id))
+        connection.commit()
+
+
+def _log_action(settings: TrainingHubSettings, action: str, times: int) -> None:
+    with sqlite3.connect(settings.database_path) as connection:
+        for _ in range(times):
+            connection.execute(
+                "INSERT INTO audit_logs (created_at, action, details) VALUES (?, ?, '')",
+                (common._now_utc_iso(), action),
+            )
+        connection.commit()
+
+
+def _add_run(settings: TrainingHubSettings, status: str) -> int:
+    with sqlite3.connect(settings.database_path) as connection:
+        run_id = connection.execute(
+            """
+            INSERT INTO training_runs (
+                created_at, started_by_user_id, upload_count, case_count, status, command, bundle_path, output_log
+            ) VALUES ('2026-12-21T04:10:00Z', 1, 9, 1597, ?, '', 'bundle.jsonl', '')
+            """,
+            (status,),
+        ).lastrowid
+        connection.commit()
+    return int(run_id)
+
+
+def _text(html: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+
+
+def test_admin_overview_starts_with_the_cases_that_wait(settings: TrainingHubSettings, admin: TestClient) -> None:
+    assert "Nothing is waiting for review" in admin.get("/admin").text
+
+    _upload(admin, _case("case-a", "one"), _case("case-b", "two"), _case("case-c", "three"), _case("case-d", "four"))
+    _set_case_status(settings, "case-a", "approved")
+    _set_case_status(settings, "case-b", "rejected")
+    page = admin.get("/admin").text
+
+    assert "2 cases are waiting for review" in page
+    assert 'href="/admin/cases?status=submitted"' in page
+
+    _set_case_status(settings, "case-c", "approved")
+    assert "1 case is waiting for review" in admin.get("/admin").text
+
+
+def test_admin_overview_warns_about_failed_sign_ins(settings: TrainingHubSettings, admin: TestClient) -> None:
+    _log_action(settings, "auth.login.failed", settings.security_alert_failed_login_threshold - 1)
+    _log_action(settings, "auth.password.reset.requested", 1)
+    page = _text(admin.get("/admin").text)
+    assert "All quiet" in page
+    assert "9 failed sign-ins, 0 failed MFA checks and 1 password reset from the last 15 minutes" in page
+
+    _log_action(settings, "auth.login.locked", 1)
+    page = _text(admin.get("/admin").text)
+    assert "All quiet" not in page
+    assert "Many failed sign-ins" in page
+    assert "10 failed sign-ins, 0 failed MFA checks and 1 password reset from the last 15 minutes" in page
+
+
+def test_admin_overview_offers_the_quarantine_only_when_it_holds_cases(
+    settings: TrainingHubSettings, admin: TestClient
+) -> None:
+    assert "/admin/quarantine/bundle" not in admin.get("/admin").text
+
+    _create_content_scrub_rule(
+        settings.database_path, actor_user_id=1, pattern_text="discord.gg", match_mode="contains", use_regex=False
+    )
+    _upload(admin, _case("case-a", "hello"), _case("case-b", "join discord.gg/x"))
+    page = admin.get("/admin").text
+
+    assert 'href="/admin/quarantine/bundle"' in page
+    assert "1 case in 1 file" in _text(page)
+    assert admin.get("/admin/quarantine/bundle").status_code == 200
+
+
+def test_admin_overview_says_what_the_retention_run_deletes(settings: TrainingHubSettings) -> None:
+    days = {
+        "uploads": 361,
+        "bundles": 362,
+        "audit_logs": 183,
+        "backups": 34,
+        "sessions": 35,
+        "password_reset": 6,
+        "rate_limit": 8,
+    }
+    admin = _signed_in(
+        replace(settings, **{f"retention_{name}_days": count for name, count in days.items()}),
+        username="boss",
+        is_admin=True,
+    )
+
+    form = re.search(r'<form method="post" action="/admin/retention/run".*?</form>', admin.get("/admin").text, re.S)
+
+    assert form
+    assert re.findall(r"(\d+) days", form.group()) == [str(count) for count in days.values()]
+
+
+@pytest.mark.parametrize("action", ["/admin/train", "/admin/retention/run", "/admin/cases/rejected/delete"])
+def test_admin_overview_actions_answer_with_the_overview(admin: TestClient, action: str) -> None:
+    page = admin.get("/admin").text
+    token = re.search(rf'action="{action}".*?name="csrf_token" value="([^"]+)"', page, re.S)
+    assert token
+
+    response = admin.post(action, data={"csrf_token": token.group(1)})
+
+    assert response.status_code == 200
+    assert "<h1>Admin overview</h1>" in response.text
+    assert 'class="notice' in response.text
+
+
+def test_run_list_offers_a_download_only_for_built_bundles(settings: TrainingHubSettings, admin: TestClient) -> None:
+    assert "No bundles yet" in admin.get("/admin/runs").text
+
+    ready, failed, unknown = (_add_run(settings, status) for status in ["prepared", "failed", "<queued>"])
+    page = admin.get("/admin/runs").text
+
+    assert f'href="/admin/runs/{ready}/bundle"' in page
+    assert f'href="/admin/runs/{failed}/bundle"' not in page
+    assert "&lt;queued&gt;" in page
+    assert "<queued>" not in page
+    assert f"No. {unknown}" in page
+    assert all(text in _text(page) for text in ["Ready", "Failed", "1,597", "21 Dec 2026, 04:10", "boss"])
+
+
+def test_statistics_split_all_cases_by_review_state(settings: TrainingHubSettings, admin: TestClient) -> None:
+    empty = admin.get("/admin/analytics/statistics").text
+    assert "No cases yet" in empty
+    assert 'class="split-bar"' not in empty
+
+    _upload(admin, _case("case-a", "one"), _case("case-b", "two"), _case("case-c", "three"), _case("case-d", "four"))
+    _set_case_status(settings, "case-a", "approved")
+    page = admin.get("/admin/analytics/statistics").text
+
+    split = re.search(r'<div class="split-bar".*?</div>', page, re.S)
+    assert split
+    assert re.findall(r'<svg class="part-(\w+)" width="([\d.]+)%"', split.group()) == [
+        ("waiting", "75.0"),
+        ("approved", "25.0"),
+    ]
+    legend = _text(re.search(r'<ul class="facts".*?</ul>', page, re.S).group())
+    assert re.findall(r"(Waiting|Approved|Rejected) (\d+)% (\d+)", legend) == [
+        ("Waiting", "75", "3"),
+        ("Approved", "25", "1"),
+        ("Rejected", "0", "0"),
+    ]
+
+
+def test_live_metrics_page_has_everything_the_script_looks_for(admin: TestClient) -> None:
+    admin.get("/api/v1/nothing<here>", headers={"user-agent": "curl/8"})
+    page = admin.get("/admin/analytics/metrics").text
+    script = (SITES.parent / "js" / "admin-live-metrics.js").read_text(encoding="utf-8")
+
+    ids = set(re.findall(r'(?:getElementById|field)\("([^"]+)"\)', script))
+    assert {"live-api-metrics", "live-endpoint-rows", "live-total-10s", "players-coalesced-waiters"} <= ids
+    assert [name for name in sorted(ids) if page.count(f'id="{name}"') != 1] == []
+
+    roles = set(re.findall(r'data-role="(\w+)"', page))
+    assert {"endpoint", "agent", "requestsLast10s", "requestsLast60s", "requestsToday", "totalSinceStart"} <= roles
+
+    rows = re.search(r'<tbody id="live-endpoint-rows">.*?</tbody>', page, re.S).group()
+    assert "nothing&lt;here&gt;" in rows
+    assert "curl" in rows
+    assert re.search(r"<noscript[^>]*>Live updates need JavaScript", page)
+    assert re.search(r'<script src="/js/admin-live-metrics\.js\?v=[0-9a-f]{10}" defer></script>', page)
+
+
+def test_live_metrics_page_shows_failed_sign_ins_and_the_monitoring_addresses(
+    settings: TrainingHubSettings, admin: TestClient
+) -> None:
+    _log_action(settings, "auth.login.failed", 2)
+    page = admin.get("/admin/analytics/metrics").text
+    assert "Checks No alerts Audit log, last 15 minutes. Failed sign-ins 2" in _text(page)
+    assert "Failed MFA checks 0 Password resets 0" in _text(page)
+    assert 'href="/api/v1/health"' in page
+    assert 'href="/api/v1/metrics"' in page
+
+    _log_action(settings, "auth.mfa.failed", settings.security_alert_mfa_failed_threshold)
+    assert "Checks Alert Audit log" in _text(admin.get("/admin/analytics/metrics").text)
