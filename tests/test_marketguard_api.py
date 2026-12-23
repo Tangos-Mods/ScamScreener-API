@@ -149,6 +149,38 @@ def test_lowestbin_v2_returns_price_auctioneer_uuid_and_item_name(tmp_path: Path
     }
 
 
+def test_lowestbin_leaves_out_an_average_that_does_not_exist_yet() -> None:
+    """Released MarketGuard versions only check for the field and switch their price display off at a null."""
+    last_updated = _epoch_millis(2025, 3, 1, 12, 0)
+    storage = _MemoryMarketGuardStorage(retention_days=45)
+    # Counted by an older release, which did not know the second item yet.
+    _seed_lowestbin_snapshot(
+        storage,
+        snapshot_last_updated=last_updated,
+        item_prices={"HYPERION": 98_000_000},
+        generated_at=datetime(2025, 3, 1, 12, 0, tzinfo=timezone.utc),
+    )
+
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        auctions = [_auction("HYPERION", 98_000_000), _auction("NEW_ITEM", 500)]
+        return httpx.Response(
+            200, json={"success": True, "totalPages": 1, "lastUpdated": last_updated, "auctions": auctions}
+        )
+
+    settings = _marketguard_settings()
+    service = _marketguard_service(settings, _handler, storage=storage)
+    _unused, bazaar_service = _noop_marketguard_services(settings)
+    app = create_marketguard_app(settings=settings, service=service, bazaar_service=bazaar_service)
+
+    with TestClient(app) as client:
+        everything = client.get("/api/v2/lowestbin").json()["products"]
+        selected = client.request("QUERY", "/api/v2/lowestbin", json={"products": ["NEW_ITEM"]}).json()["products"]
+
+    assert everything["HYPERION"]["avg7d"] == everything["HYPERION"]["avg30d"] == 98_000_000
+    assert set(everything["NEW_ITEM"]) == {"price", "auctioneerUuid", "item_name", "count"}
+    assert selected == {"NEW_ITEM": everything["NEW_ITEM"]}
+
+
 def test_lowestbin_v2_falls_back_to_item_key_when_item_name_is_blank(tmp_path: Path) -> None:
     async def _handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
