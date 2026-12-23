@@ -399,5 +399,6 @@ def _init_database_sqlite(database_path: Path | str) -> None:
             "CREATE INDEX IF NOT EXISTS idx_content_scrub_rules_created_by_user ON content_scrub_rules(created_by_user_id)"
         )
         connection.execute("CREATE INDEX IF NOT EXISTS idx_rate_limit_updated_at ON rate_limit_hits(updated_at)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_rate_limit_bucket_start ON rate_limit_hits(bucket_start)")
         connection.commit()
 

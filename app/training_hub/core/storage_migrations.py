@@ -52,8 +52,9 @@ _EXACT_TEXT_COLUMNS = (
     ("content_scrub_rules", "pattern_text", 256),
 )
 
-# Indexes on columns from _ADDED_COLUMNS. CREATE TABLE IF NOT EXISTS does not add them to an existing table.
+# Indexes that were added after their table. CREATE TABLE IF NOT EXISTS does not add them to an existing table.
 _MARIADB_INDEXES = (
+    ("rate_limit_hits", "idx_rate_limit_bucket_start", ("bucket_start",)),
     ("training_cases", "idx_training_cases_created_by_client_identity", ("created_by_client_identity_id",)),
 )
 

@@ -323,7 +323,8 @@ def _init_database_mariadb(database_path: Path | str) -> None:
                 count INT NOT NULL,
                 updated_at VARCHAR(40) NOT NULL,
                 PRIMARY KEY (bucket_key, bucket_start),
-                KEY idx_rate_limit_updated_at (updated_at)
+                KEY idx_rate_limit_updated_at (updated_at),
+                KEY idx_rate_limit_bucket_start (bucket_start)
             )
             """
         )
