@@ -439,6 +439,8 @@ docker compose logs -f marketguard-hub
 docker compose logs -f caddy
 ```
 
+Docker keeps the newest 150 MB per service. The database logs next to nothing and has no limit.
+
 Restart individual services:
 
 ```bash
