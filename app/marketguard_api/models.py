@@ -19,6 +19,8 @@ class AuctionPage:
     total_pages: int
     last_updated: int
     auctions: list[dict[str, Any]]
+    # Hypixel's own count for the whole house, if it sent one.
+    announced_auctions: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +129,7 @@ class LowestBinV2Response(BaseModel):
 
 
 class LowestBinQueryRequest(BaseModel):
-    products: list[constr(strip_whitespace=True, min_length=1, max_length=64)] = Field(
+    products: list[constr(strip_whitespace=True, min_length=1, max_length=191)] = Field(
         ...,
         min_length=1,
         max_length=100,

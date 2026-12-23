@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any
@@ -14,6 +15,10 @@ from redis import asyncio as redis
 from redis.exceptions import RedisError
 
 logger = logging.getLogger(__name__)
+
+_REDIS_TIMEOUT_SECONDS = 1.0
+# How long Redis is left alone after it failed, so that not every request waits for the timeout.
+_REDIS_PAUSE_SECONDS = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,24 +68,31 @@ class LocalResponseCache:
 
 
 class RedisResponseCache:
-    def __init__(self, *, redis_url: str, key_prefix: str, ttl_seconds: int) -> None:
+    """Optional shared cache. Losing it may cost speed, but never an answer or a noticeable wait."""
+
+    def __init__(
+        self,
+        *,
+        redis_url: str,
+        key_prefix: str,
+        ttl_seconds: int,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._clock = clock
+        self._skip_until = -math.inf
         self._ttl_seconds = max(1, int(ttl_seconds))
         self._key_prefix = str(key_prefix or "marketguard:response").strip() or "marketguard:response"
         self._client = redis.from_url(
             redis_url,
             encoding="utf-8",
             decode_responses=True,
-            socket_connect_timeout=5.0,
-            socket_timeout=5.0,
+            socket_connect_timeout=_REDIS_TIMEOUT_SECONDS,
+            socket_timeout=_REDIS_TIMEOUT_SECONDS,
             health_check_interval=30,
         )
 
     async def get(self, key: str) -> CachedResponse | None:
-        try:
-            payload = await self._client.get(self._qualified_key(key))
-        except RedisError:
-            logger.exception("Failed to read MarketGuard response cache from Redis.")
-            return None
+        payload = await self._call(lambda: self._client.get(self._qualified_key(key)))
         if not payload:
             return None
         try:
@@ -94,14 +106,28 @@ class RedisResponseCache:
             return None
 
     async def set(self, key: str, entry: CachedResponse) -> None:
-        try:
-            await self._client.set(
+        await self._call(
+            lambda: self._client.set(
                 self._qualified_key(key),
                 json.dumps({"payload": entry.payload, "is_stale": entry.is_stale}, separators=(",", ":")),
                 ex=self._ttl_seconds,
             )
-        except RedisError:
-            logger.exception("Failed to write MarketGuard response cache to Redis.")
+        )
+
+    async def _call(self, operation: Callable[[], Awaitable[Any]]) -> Any:
+        if self._clock() < self._skip_until:
+            return None
+        try:
+            async with asyncio.timeout(_REDIS_TIMEOUT_SECONDS):
+                return await operation()
+        except (RedisError, OSError) as exc:  # TimeoutError is an OSError
+            self._skip_until = self._clock() + _REDIS_PAUSE_SECONDS
+            logger.warning(
+                "MarketGuard continues without the Redis response cache for %.0f seconds: %s",
+                _REDIS_PAUSE_SECONDS,
+                type(exc).__name__,
+            )
+            return None
 
     async def aclose(self) -> None:
         try:
@@ -116,11 +142,8 @@ class RedisResponseCache:
 class ResponseCacheChain:
     def __init__(self, *backends) -> None:
         self._backends = [backend for backend in backends if backend is not None]
-        self._lock = asyncio.Lock()
 
     async def get(self, key: str) -> CachedResponse | None:
-        if not self._backends:
-            return None
         populated_backends: list[object] = []
         for backend in self._backends:
             entry = await backend.get(key)
@@ -133,11 +156,8 @@ class ResponseCacheChain:
         return None
 
     async def set(self, key: str, entry: CachedResponse) -> None:
-        if not self._backends:
-            return
-        async with self._lock:
-            for backend in self._backends:
-                await backend.set(key, entry)
+        for backend in self._backends:
+            await backend.set(key, entry)
 
     async def aclose(self) -> None:
         for backend in self._backends:

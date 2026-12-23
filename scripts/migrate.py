@@ -126,8 +126,14 @@ def run_migrate(context: compose_ops.ComposeContext, args: argparse.Namespace) -
     backup_dir = (args.backup_dir or _default_backup_dir(context)).expanduser().resolve()
     if backup_dir.exists():
         raise RuntimeError(f"Backup directory already exists: {backup_dir}")
-    backup_dir.mkdir(parents=True, exist_ok=False)
+    if not args.skip_preflight:
+        compose_ops.run_command(["bash", str(preflight_script)], cwd=context.repo_root)
 
+    # The archives hold password hashes, the database root password and the session key.
+    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+
+    # MariaDB has to be stopped: files copied while it writes cannot be restored.
+    compose_ops.run_compose(context, [*compose_ops.ALL_PROFILES, "down", "--remove-orphans"])
     resolved_volumes = _backup_existing_state(context, backup_dir)
     _write_backup_manifest(
         backup_dir,
@@ -136,10 +142,6 @@ def run_migrate(context: compose_ops.ComposeContext, args: argparse.Namespace) -
         resolved_volumes=resolved_volumes,
     )
 
-    if not args.skip_preflight:
-        compose_ops.run_command(["bash", str(preflight_script)], cwd=context.repo_root)
-
-    compose_ops.run_compose(context, ["down", "--remove-orphans"])
     update_args = argparse.Namespace(
         skip_preflight=True,
         skip_pull=args.skip_pull,

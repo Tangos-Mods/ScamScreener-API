@@ -10,4 +10,11 @@ if [ ! -s "${PASSWORD_FILE}" ]; then
     exit 1
 fi
 
-exec redis-cli -a "$(cat "${PASSWORD_FILE}")" ping
+# redis-cli also exits with 0 when Redis answers with an error, for example after a wrong password.
+REDISCLI_AUTH="$(cat "${PASSWORD_FILE}")"
+export REDISCLI_AUTH
+reply="$(redis-cli ping 2>&1)" || true
+if [ "${reply}" != "PONG" ]; then
+    echo "Redis did not answer the ping: ${reply}" >&2
+    exit 1
+fi

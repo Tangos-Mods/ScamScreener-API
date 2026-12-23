@@ -378,12 +378,9 @@ docker compose logs --tail=100 caddy
 From your workstation:
 
 ```bash
-curl -I https://YOUR_DOMAIN/
-curl -I https://YOUR_DOMAIN/hub
-curl -I https://YOUR_DOMAIN/market/
-curl -I https://YOUR_DOMAIN/api/v2/lowestbin
-curl -I https://YOUR_DOMAIN/api/v1/health
-curl -I https://YOUR_DOMAIN/api/v1/metrics
+for path in / /hub /market/ /api/v2/lowestbin /api/v1/health /api/v1/metrics; do
+  curl -s -o /dev/null -w "%{http_code} $path\n" "https://YOUR_DOMAIN$path"
+done
 ```
 
 Expected:
@@ -414,10 +411,10 @@ docker compose down
 
 2. restore the previous repository checkout from `/srv/scamscreener-migration-backups/repo-pre-oauth-migration`
 3. restore the previous `.env.production`
-4. start the previous release again:
+4. build and start the previous release again (`up -d` alone would start the image of the new release):
 
 ```bash
-docker compose up -d
+docker compose --env-file .env.production up -d --build
 ```
 
 If the newer release modified database or shared data in a way you do not trust, restore the archived volumes before restarting the old release.

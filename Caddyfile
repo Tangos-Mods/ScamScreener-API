@@ -1,62 +1,55 @@
+{
+	servers {
+		# Who may name the client in X-Forwarded-For: the edge proxy on the Docker network and
+		# Cloudflare in front of it (https://www.cloudflare.com/ips/). Any other public proxy
+		# belongs into CADDY_EXTRA_TRUSTED_PROXIES, or all of its visitors share one rate limit.
+		trusted_proxies static private_ranges {$CADDY_EXTRA_TRUSTED_PROXIES} 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+		# From the right, where our own proxies append. Everything further left may be made up.
+		trusted_proxies_strict
+	}
+}
+
+# Passes a request on to one of the app containers.
+(backend) {
+	reverse_proxy {args[0]} {
+		header_up Host {host}
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
+	}
+}
+
 :80 {
-    encode zstd gzip
+	encode zstd gzip
 
-    @observability_blocked {
-        path /api/v1/health /api/v1/metrics /api/internal/* /internal/*
-        not remote_ip 127.0.0.1/32 ::1 private_ranges
-    }
-    respond @observability_blocked "Forbidden" 403
+	# Health and metrics are for clients on the Docker network that ask Caddy directly.
+	# Whatever came in through the edge proxy carries X-Forwarded-For.
+	@internal path /api/v1/health /api/v1/metrics /api/internal/* /internal/* /market/internal/*
+	handle @internal {
+		@public {
+			not {
+				client_ip private_ranges
+				header !X-Forwarded-For
+			}
+		}
+		respond @public "Forbidden" 403
+		import backend scamscreener-hub:8080
+	}
 
-    @marketguard_api {
-        path /api/v2/lowestbin /api/v1/bazaar /api/v1/players /api/v1/ready
-    }
+	handle_path /market* {
+		import backend marketguard-hub:8082
+	}
 
-    handle_path /market* {
-        reverse_proxy marketguard-hub:8082 {
-            header_up Host {host}
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-            header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
-        }
-    }
+	@marketguard_api path /api/v2/lowestbin /api/v1/bazaar /api/v1/players /api/v1/player-finance /api/v1/ready
+	handle @marketguard_api {
+		import backend scamscreener-api:8081
+	}
 
-    @marketguard_docs {
-        path /docs /redoc /openapi.json
-    }
+	@marketguard_docs path /docs /redoc /openapi.json
+	handle @marketguard_docs {
+		import backend scamscreener-api:8081
+	}
 
-    @players_api {
-        method QUERY
-        path /api/v1/players
-    }
-
-    handle @marketguard_api {
-        reverse_proxy scamscreener-api:8081 {
-            header_up Host {host}
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-            header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
-        }
-    }
-
-    handle @marketguard_docs {
-        reverse_proxy scamscreener-api:8081 {
-            header_up Host {host}
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-            header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
-        }
-    }
-
-    handle @players_api {
-        reverse_proxy scamscreener-api:8081 {
-            header_up Host {host}
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-            header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
-        }
-    }
-
-    handle {
-        reverse_proxy scamscreener-hub:8080 {
-            header_up Host {host}
-            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-            header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
-        }
-    }
+	handle {
+		import backend scamscreener-hub:8080
+	}
 }

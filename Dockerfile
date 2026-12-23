@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15.3-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -7,16 +7,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY requirements.txt ./requirements.txt
+COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+# Fixed IDs: the files in the data volume belong to them, whatever a newer base image would pick.
+RUN addgroup --system --gid 101 app && \
+    adduser --system --uid 100 --ingroup app --home /app --no-create-home app && \
+    install -d -o app -g app /app/data
 
-RUN addgroup --system app && \
-    adduser --system --ingroup app --home /app app && \
-    mkdir -p /app/data /app/docker && \
-    chmod 755 /app/docker/entrypoint.sh && \
-    chown -R app:app /app
+# Only what the apps need at runtime. The code stays owned by root, so they cannot change it.
+COPY --chmod=755 docker/entrypoint.sh ./docker/entrypoint.sh
+COPY css ./css
+COPY js ./js
+COPY sites ./sites
+COPY app ./app
 
 USER app
 

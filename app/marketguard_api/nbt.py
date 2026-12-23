@@ -9,6 +9,7 @@ import zlib
 from dataclasses import dataclass
 from typing import Any
 
+# Debug only: a changed item format fails for every one of ~45k auctions at once. The callers report the failure.
 logger = logging.getLogger(__name__)
 
 _MAX_COMPRESSED_BYTES = 1_000_000
@@ -141,16 +142,8 @@ def parse_item_bytes_nbt(encoded_item_bytes: str) -> ParsedAuctionItem | None:
     if not isinstance(extra_attributes, dict):
         return None
 
-    count = first_item.get("Count", 1)
-    if isinstance(count, bool):
-        count = 1
-    elif isinstance(count, float):
-        count = int(count)
-    elif not isinstance(count, int):
-        count = 1
-
     return ParsedAuctionItem(
-        count=max(1, int(count)),
+        count=_item_count(first_item.get("Count", 1)),
         extra_attributes=extra_attributes,
     )
 
@@ -177,13 +170,13 @@ def _parse_inventory_root(encoded_item_bytes: str) -> list[Any] | None:
 
     try:
         root = _NbtReader(raw_bytes).read_root_compound()
-    except ValueError:
-        logger.warning("Could not parse Hypixel inventory NBT payload.", exc_info=True)
+    except (RecursionError, ValueError):
+        logger.debug("Could not parse Hypixel inventory NBT payload.", exc_info=True)
         return None
 
     items = root.get("i")
     if not isinstance(items, list):
-        logger.warning("Hypixel inventory NBT payload did not contain an item list.")
+        logger.debug("Hypixel inventory NBT payload did not contain an item list.")
         return None
     return items
 
@@ -203,20 +196,22 @@ def _parse_inventory_item(item: dict[str, Any], slot: int) -> ParsedInventoryIte
     display = tag.get("display")
     display_name = display.get("Name") if isinstance(display, dict) else None
     name = _strip_minecraft_formatting(_safe_item_text(display_name) or item_id)
-    count = item.get("Count", 1)
-    if isinstance(count, bool):
-        count = 1
-    elif isinstance(count, float):
-        count = int(count)
-    elif not isinstance(count, int):
-        count = 1
-
     return ParsedInventoryItem(
         slot=slot,
         item_id=item_id,
         name=name or item_id,
-        count=max(1, int(count)),
+        count=_item_count(item.get("Count", 1)),
     )
+
+
+def _item_count(value: object) -> int:
+    if not isinstance(value, (int, float)):
+        return 1
+    try:
+        return max(1, int(value))
+    except (OverflowError, ValueError):
+        # A float or double tag may carry infinity or NaN.
+        return 1
 
 
 def _safe_item_text(value: object) -> str:
@@ -242,17 +237,17 @@ def _decode_item_bytes(encoded_item_bytes: str) -> bytes | None:
     try:
         compressed = base64.b64decode(encoded_item_bytes, validate=True)
     except (ValueError, binascii.Error):
-        logger.warning("Hypixel item_bytes value was not valid base64.")
+        logger.debug("Hypixel item_bytes value was not valid base64.")
         return None
 
     if len(compressed) > _MAX_COMPRESSED_BYTES:
-        logger.warning("Hypixel item_bytes payload exceeded the compressed size limit.")
+        logger.debug("Hypixel item_bytes payload exceeded the compressed size limit.")
         return None
 
     try:
         return _bounded_decompress(compressed)
     except zlib.error:
-        logger.warning("Hypixel item_bytes payload could not be decompressed.")
+        logger.debug("Hypixel item_bytes payload could not be decompressed.")
         return None
 
 
@@ -264,22 +259,22 @@ def _bounded_decompress(compressed: bytes) -> bytes | None:
     while remaining:
         remaining_capacity = (_MAX_DECOMPRESSED_BYTES + 1) - len(output)
         if remaining_capacity <= 0:
-            logger.warning("Hypixel item_bytes payload exceeded the decompressed size limit.")
+            logger.debug("Hypixel item_bytes payload exceeded the decompressed size limit.")
             return None
         chunk = decompressor.decompress(remaining, min(_DECOMPRESS_CHUNK_BYTES, remaining_capacity))
         output.extend(chunk)
         if len(output) > _MAX_DECOMPRESSED_BYTES:
-            logger.warning("Hypixel item_bytes payload exceeded the decompressed size limit.")
+            logger.debug("Hypixel item_bytes payload exceeded the decompressed size limit.")
             return None
         remaining = decompressor.unconsumed_tail
 
     remaining_capacity = (_MAX_DECOMPRESSED_BYTES + 1) - len(output)
     if remaining_capacity <= 0:
-        logger.warning("Hypixel item_bytes payload exceeded the decompressed size limit.")
+        logger.debug("Hypixel item_bytes payload exceeded the decompressed size limit.")
         return None
     output.extend(decompressor.flush(remaining_capacity))
     if len(output) > _MAX_DECOMPRESSED_BYTES:
-        logger.warning("Hypixel item_bytes payload exceeded the decompressed size limit.")
+        logger.debug("Hypixel item_bytes payload exceeded the decompressed size limit.")
         return None
     if not decompressor.eof or decompressor.unused_data:
         raise zlib.error("Incomplete or concatenated compressed payload.")

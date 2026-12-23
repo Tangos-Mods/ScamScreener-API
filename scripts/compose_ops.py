@@ -17,6 +17,8 @@ _LOGICAL_VOLUME_NAMES = (
 )
 _DEPLOYMENT_AUTH_MARKER_PATH = "runtime/deployment-auth-mode"
 _VOLUME_BACKUP_IMAGE = "busybox:1.36.1"
+# Compose ignores services of inactive profiles. Needed to also reach a Redis that is switched off by now.
+ALL_PROFILES = ("--profile", "*")
 
 
 @dataclass(frozen=True)
@@ -58,10 +60,12 @@ def compose_base_command(context: ComposeContext) -> list[str]:
 
 
 def read_env_value(env_file: Path, key: str) -> str:
+    """Read one value the way Docker Compose does. Keep this in step with read_env_value in preflight.sh."""
     try:
         lines = env_file.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return ""
+    result = ""
     for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -71,11 +75,13 @@ def read_env_value(env_file: Path, key: str) -> str:
         name, separator, value = line.partition("=")
         if separator != "=" or name.strip() != key:
             continue
-        normalized = value.strip()
-        if len(normalized) >= 2 and normalized[0] == normalized[-1] and normalized[0] in {'"', "'", "`"}:
-            normalized = normalized[1:-1]
-        return normalized
-    return ""
+        value = value.strip()
+        quote = value[:1]
+        if quote in {'"', "'"} and quote in value[1:]:
+            result = value[1 : value.index(quote, 1)]
+        else:
+            result = value.split(" #", 1)[0].rstrip()
+    return result  # the last assignment wins
 
 
 def is_true(value: str) -> bool:
@@ -198,13 +204,27 @@ def detect_running_auth_mode(context: ComposeContext) -> str:
     except (RuntimeError, subprocess.CalledProcessError):
         return "unavailable"
 
+    # Host and scheme as the proxy sends them. Without them, the hub answers every path with
+    # a redirect to HTTPS, which looks as if the local sign-in pages still existed.
     probe_script = """
+import os
 import urllib.error
+import urllib.parse
 import urllib.request
 
+port = os.getenv("PORT", "8080")
+host = (
+    os.getenv("TRAINING_HUB_ALLOWED_HOSTS", "").split(",")[0].strip()
+    or urllib.parse.urlsplit(os.getenv("TRAINING_HUB_PUBLIC_BASE_URL", "")).hostname
+    or "127.0.0.1"
+)
+
 def status(path: str) -> int:
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", headers={"Host": host, "X-Forwarded-Proto": "https"}
+    )
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:8080{path}", timeout=3) as response:
+        with urllib.request.urlopen(request, timeout=3) as response:
             return int(response.status)
     except urllib.error.HTTPError as exc:
         return int(exc.code)
@@ -227,20 +247,19 @@ print("local" if register_status != 404 or forgot_status != 404 else "external")
     return mode if mode in {"local", "external"} else "unknown"
 
 
+def explicit_project_name(context: ComposeContext) -> str:
+    return os.getenv("COMPOSE_PROJECT_NAME", "").strip() or read_env_value(context.env_file, "COMPOSE_PROJECT_NAME")
+
+
 def compose_project_name(context: ComposeContext) -> str:
     """Best-effort name of the Compose project this deployment belongs to.
 
     Mirrors how Docker Compose itself picks the project name, so volume
     lookups can be scoped to this stack on hosts that run several projects.
     """
-    from_env = os.getenv("COMPOSE_PROJECT_NAME", "").strip()
-    if from_env:
-        return from_env
-    if context.env_file.is_file():
-        for line in context.env_file.read_text(encoding="utf-8").splitlines():
-            key, _, value = line.partition("=")
-            if key.strip() == "COMPOSE_PROJECT_NAME" and value.strip():
-                return value.strip().strip('"').strip("'")
+    explicit = explicit_project_name(context)
+    if explicit:
+        return explicit
     if context.compose_file.is_file():
         for line in context.compose_file.read_text(encoding="utf-8").splitlines():
             match = re.match(r"^name:\s*(\S+)\s*$", line)
@@ -257,6 +276,10 @@ def list_docker_volumes(*, cwd: Path) -> list[str]:
 def resolve_named_volumes(context: ComposeContext) -> dict[str, str]:
     available = list_docker_volumes(cwd=context.repo_root)
     project = compose_project_name(context)
+    if explicit_project_name(context):
+        # The project is known for certain, so volumes of other stacks are never meant.
+        owned = {logical_name: f"{project}_{logical_name}" for logical_name in _LOGICAL_VOLUME_NAMES}
+        return {logical_name: name for logical_name, name in owned.items() if name in available}
     resolved: dict[str, str] = {}
     for logical_name in _LOGICAL_VOLUME_NAMES:
         exact_matches = [name for name in available if name == logical_name]
