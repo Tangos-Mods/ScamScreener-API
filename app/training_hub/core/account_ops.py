@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
+from .admin_ops import _clear_case_content
 from .common import _is_path_within, _now_utc_iso
 from .stored_files import _delete_unreferenced_payload_files
 from .training_data import (
@@ -550,11 +551,10 @@ def _rebuild_training_cases(
         return [entry for entry in entries if _owner(entry["user_id"], entry["client_identity_id"]) == owner]
 
     for batch in _batched(sorted(affected_case_ids), 200):
-        live_cases = {
-            case_id: row
-            for case_id, row in _lock_training_cases(connection, batch).items()
-            if not _is_tombstoned_case(row)
-        }
+        locked_cases = _lock_training_cases(connection, batch)
+        # A release before this one could bring back the content and the owner of a deleted case.
+        _clear_case_content(connection, [row for row in locked_cases.values() if _is_tombstoned_case(row)])
+        live_cases = {case_id: row for case_id, row in locked_cases.items() if not _is_tombstoned_case(row)}
         entries_by_case_id = _remaining_case_entries(connection, list(live_cases))
         updated += len(entries_by_case_id)
 
@@ -578,8 +578,9 @@ def _rebuild_training_cases(
             case = live_cases[case_id]
             creator = (case["created_by_user_id"], case["created_by_client_identity_id"], str(case["created_at"]))
             current = next((entry for entry in entries if entry["upload_id"] == case["source_upload_id"]), None)
-            own_entries = _entries_of(entries, _owner(creator[0], creator[1]))
-            if own_entries and current is not None:
+            owner = _owner(creator[0], creator[1])
+            own_entries = _entries_of(entries, owner)
+            if case_id not in without_source and (own_entries or owner not in (None, ("account", user_id))):
                 continue
             if not own_entries:
                 heir = current or entries[0]

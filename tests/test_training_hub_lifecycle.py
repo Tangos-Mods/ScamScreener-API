@@ -276,6 +276,42 @@ def test_a_case_stays_when_the_upload_of_its_owner_has_only_expired(hub: Hub) ->
     assert hub.rows("SELECT id FROM training_cases") == []
 
 
+@pytest.mark.parametrize("text", ["changed by bob", "hello there"])
+def test_deleting_an_upload_leaves_a_case_alone_that_got_nothing_from_it(hub: Hub, text: str) -> None:
+    alice, bob = hub.add_user("alice"), hub.add_user("bob")
+    _age_upload(hub, _upload(hub, case_payload("shared"), user_id=alice)["upload_id"])
+    hub.execute("UPDATE training_cases SET status = 'approved'")
+    _run_retention_cleanup(hub.settings)
+    first = _upload(hub, case_payload("shared", text), user_id=bob)["upload_id"]
+    _upload(hub, case_payload("shared", text), case_payload("only-bob"), user_id=bob)
+    before = hub.rows("SELECT * FROM training_cases WHERE case_id = 'shared'")
+
+    _delete_user_upload(hub.settings, bob, first)
+
+    assert hub.rows("SELECT * FROM training_cases WHERE case_id = 'shared'") == before
+
+
+@pytest.mark.parametrize("action", ["upload", "purge", "account"])
+def test_content_that_an_older_release_brought_back_is_deleted_with_its_owner(hub: Hub, action: str) -> None:
+    hub.add_user("owner", admin=True)
+    alice, bob = hub.add_user("alice"), hub.add_user("bob")
+    upload = _upload(hub, case_payload("case-1", "private chat"), user_id=alice)["upload_id"]
+    _upload(hub, case_payload("case-1", "private chat"), user_id=bob)
+    # Deleting another upload with a rejected case used to restore its content, its owner and its status.
+    hub.execute("UPDATE training_cases SET content_deleted_at = ?", (NOW_ISH,))
+
+    if action == "account":
+        assert _delete_user_account(hub.settings, alice)["ok"]
+    elif action == "purge":
+        assert _purge_user_uploads(hub.settings, alice)["ok"]
+    else:
+        assert _delete_user_upload(hub.settings, alice, int(upload))["ok"]
+
+    case = hub.rows("SELECT * FROM training_cases")[0]
+    assert (case["status"], case["payload_json"], case["source_upload_id"]) == ("rejected", "{}", None)
+    assert case["created_by_user_id"] is None
+
+
 @pytest.mark.parametrize("action", ["purge", "account", "retention"])
 def test_the_same_file_can_arrive_while_the_first_copy_is_deleted(
     hub: Hub, monkeypatch: pytest.MonkeyPatch, action: str
