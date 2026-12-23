@@ -33,7 +33,8 @@
     // The question before something gets deleted
     const closeQuestion = function (question) {
         question.open = false;
-        question.querySelector("summary").focus();
+        (question.cameFrom || question.querySelector("summary")).focus();
+        question.cameFrom = null;
     };
     document.querySelectorAll(".ask").forEach(function (question) {
         const keep = question.querySelector("[data-keep]");
@@ -53,6 +54,62 @@
             closeQuestion(question);
         }
     });
+
+    // Approving several cases at once
+    const approve = document.getElementById("approve");
+    if (approve) {
+        const question = approve.closest(".ask");
+        const status = document.querySelector("[data-selected]");
+        const hint = status.textContent;
+        const all = document.querySelector("[data-select-all]");
+        const cases = document.querySelectorAll("input[name=cases]");
+
+        const showSelection = function () {
+            const count = document.querySelectorAll("input[name=cases]:checked").length;
+            status.textContent = count ? count + (count === 1 ? " case" : " cases") + " selected" : hint;
+            all.checked = count === cases.length;
+            all.indeterminate = count > 0 && !all.checked;
+            if (!count) {
+                question.open = false;
+            }
+        };
+        cases.forEach(function (field) {
+            field.addEventListener("change", showSelection);
+        });
+        all.addEventListener("change", function () {
+            cases.forEach(function (field) {
+                field.checked = all.checked;
+            });
+            showSelection();
+        });
+        // Enter in a check box opens the question, and closing it leads back there
+        approve.addEventListener("submit", function (event) {
+            if (!question.open) {
+                event.preventDefault();
+                question.open = document.querySelector("input[name=cases]:checked") !== null;
+                question.cameFrom = document.activeElement;
+            }
+        });
+        const list = document.querySelector(".list");
+        // The open question would cover what the Tab key reaches
+        list.addEventListener("focusin", function (event) {
+            if (event.target.matches(":focus-visible")) {
+                question.open = false;
+            }
+            question.cameFrom = null;
+        });
+        // A label would scroll to its check box, which can be out of sight
+        list.addEventListener("click", function (event) {
+            const chat = event.target.closest(".case-chat");
+            if (chat) {
+                event.preventDefault();
+                if (getSelection().isCollapsed) {
+                    chat.control.click();
+                }
+            }
+        });
+        all.closest("label").hidden = false;
+    }
 
     // Upload box
     const box = document.querySelector("form.drop");

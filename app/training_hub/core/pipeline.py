@@ -49,7 +49,7 @@ def _run_training_pipeline(settings: TrainingHubSettings, started_by_user_id: in
     if included_cases == 0:
         return {
             "status": "failed",
-            "message": "No approved cases available for training. Approve cases on their pages first.",
+            "message": "No approved cases available for training. Approve some cases first.",
             "run_id": None,
             "output_log": "",
         }

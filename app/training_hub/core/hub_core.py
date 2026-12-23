@@ -4,6 +4,7 @@ from __future__ import annotations
 from .access_policies import ACCESS_POLICY_DISABLE_LOGIN_NON_ADMIN, ACCESS_POLICY_DISABLE_SIGNUP, _set_access_policy
 from .admin_ops import (
     _admin_case_detail,
+    _approve_training_cases,
     _create_audit_log,
     _delete_rejected_training_case_content,
     _delete_training_case,

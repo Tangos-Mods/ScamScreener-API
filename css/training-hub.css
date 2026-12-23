@@ -1150,6 +1150,105 @@
     margin-top: 6px;
 }
 
+/* Approving several cases at once. Each case is a <tbody> of its own, with its chat in a second row. */
+
+.list .pick {
+    width: 32px;
+    padding-right: 0;
+}
+
+/* The area to tap reaches into the padding of the card */
+.pick label {
+    display: grid;
+    align-items: center;
+    width: 44px;
+    height: 44px;
+    margin-left: -12px;
+    padding-left: 12px;
+    cursor: pointer;
+}
+
+.pick input {
+    width: 22px;
+    height: 22px;
+    margin: 0;
+    accent-color: var(--focus);
+    cursor: pointer;
+}
+
+.cases tbody tr > * {
+    border-bottom: 0;
+}
+
+.cases tbody + tbody tr:first-child > * {
+    border-top: 1px solid var(--line);
+}
+
+.cases tbody:hover tr > * {
+    background: #f4faff;
+}
+
+.list .chat-row > * {
+    height: auto;
+    padding-top: 0;
+    padding-bottom: 14px;
+}
+
+.case-chat {
+    display: block;
+    overflow: hidden;
+    color: var(--text);
+    overflow-wrap: anywhere;
+    cursor: pointer;
+}
+
+.case-chat q {
+    margin-right: 8px;
+    unicode-bidi: isolate;
+}
+
+.approve {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 20px;
+    min-height: 64px;
+}
+
+.approve > p {
+    font-weight: 700;
+}
+
+.approve .ask[open] {
+    flex: 1 1 100%;
+}
+
+/* Once a case is selected, the bar stays in sight. It must not hide what has the focus. */
+@media screen {
+    .list:has([name="cases"]:checked) + .approve {
+        position: sticky;
+        bottom: 12px;
+        z-index: 2;
+        max-height: calc(100vh - 24px);
+        overflow: auto;
+        padding: 10px 10px 10px 16px;
+        border-radius: 18px;
+        /* Only contrast themes show it */
+        outline: 1px solid transparent;
+        background: #fff;
+        box-shadow: 0 4px 18px rgba(16, 72, 122, 0.28);
+    }
+}
+
+.list:has(.pick) :is(a, button, input, summary) {
+    scroll-margin-bottom: 130px;
+}
+
+.list:not(:has([name="cases"]:checked)) + .approve .ask {
+    display: none;
+}
+
 .list-end {
     margin: 6px 0 -4px;
     padding-top: 10px;
@@ -2188,6 +2287,12 @@
     }
 }
 
+@container (max-width: 900px) {
+    .pick ~ .roomy-only {
+        display: none;
+    }
+}
+
 @container (max-width: 700px) {
     .wide-only {
         display: none;
@@ -2207,6 +2312,14 @@
 
     .list .ask-cell {
         position: static;
+    }
+
+    .list:has(.pick) .sub {
+        white-space: normal;
+    }
+
+    .list .pick + * + * + * {
+        padding-right: 0;
     }
 
     .stages th:first-child {

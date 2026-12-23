@@ -18,6 +18,7 @@ This repository contains two separate applications in one repo:
 - Self-service upload deletion, full contribution purge, and account deletion
 - Self-service account data export workflow delivered by email
 - Admin view over users, basic case list, training runs, and audit log
+- Case list that shows the deciding chat messages of waiting cases, so that admins can approve several at once
 - Admin-managed content scrubbing rules for quarantining matching cases from future uploads before storage and training
 - Monitoring metrics endpoint (`/api/v1/metrics`) and auth-spike alerting
 - Public Lowest BIN v2 endpoint at `/api/v2/lowestbin`

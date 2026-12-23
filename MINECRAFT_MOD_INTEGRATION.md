@@ -463,7 +463,7 @@ The following object includes all fields needed for the current display features
 Use this when a value is missing in the website or admin UI.
 
 - `caseData.label`: visible label in case tables and detail view
-- `caseData.messages`: conversation section
+- `caseData.messages`: conversation section, and the chat of waiting cases in the case list. The list leaves it out for cases with more than 200 messages or 50,000 characters
 - `caseData.caseSignalTagIds`: case signal tags
 - `observedPipeline.outcomeAtCapture`: stored outcome and outcome display
 - `observedPipeline.scoreAtCapture`: top-level score display
@@ -473,9 +473,9 @@ Use this when a value is missing in the website or admin UI.
 - `observedPipeline.stageResults[].score` or `scoreAtStage`: stage score column
 - `observedPipeline.stageResults[].reason` or `note`: stage reason column
 - `supervision.contextStage.targetLabel`: context target label
-- `supervision.contextStage.signalMessageIndices`: signal message indices
-- `supervision.contextStage.contextMessageIndices`: context message indices
-- `supervision.contextStage.excludedMessageIndices`: excluded message indices
+- `supervision.contextStage.signalMessageIndices`: signal message indices. The case list shows these messages
+- `supervision.contextStage.contextMessageIndices`: context message indices. The case list shows these messages if there are no signal messages
+- `supervision.contextStage.excludedMessageIndices`: excluded message indices. The case list never shows these messages
 - `supervision.contextStage.targetSignalTagIds`: retained in payload and export, recommended for completeness
 
 ## Duplicate and update semantics
