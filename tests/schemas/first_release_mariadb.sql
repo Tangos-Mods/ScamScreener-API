@@ -1,4 +1,4 @@
--- Schema of the first production release (4b1fc1b) on MariaDB. Do not change it: tests upgrade it.
+-- Schema of the first production release (4b1fc1b) on MariaDB, with the default collation of the server. Do not change it: tests upgrade it.
 
 CREATE TABLE `users` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
@@ -13,7 +13,7 @@ CREATE TABLE `users` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `username` (`username`),
   UNIQUE KEY `email` (`email`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+) ENGINE=InnoDB;
 
 CREATE TABLE `sessions` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
@@ -29,7 +29,7 @@ CREATE TABLE `sessions` (
   UNIQUE KEY `token_sha256` (`token_sha256`),
   KEY `user_id` (`user_id`),
   CONSTRAINT `sessions_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+) ENGINE=InnoDB;
 
 CREATE TABLE `uploads` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
@@ -50,7 +50,7 @@ CREATE TABLE `uploads` (
   KEY `idx_uploads_source_ip` (`source_ip`),
   CONSTRAINT `uploads_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`),
   CONSTRAINT `uploads_ibfk_2` FOREIGN KEY (`duplicate_of_upload_id`) REFERENCES `uploads` (`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+) ENGINE=InnoDB;
 
 CREATE TABLE `training_runs` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
@@ -66,7 +66,7 @@ CREATE TABLE `training_runs` (
   KEY `started_by_user_id` (`started_by_user_id`),
   KEY `idx_training_runs_created_at` (`created_at`),
   CONSTRAINT `training_runs_ibfk_1` FOREIGN KEY (`started_by_user_id`) REFERENCES `users` (`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+) ENGINE=InnoDB;
 
 CREATE TABLE `training_cases` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
@@ -87,7 +87,7 @@ CREATE TABLE `training_cases` (
   KEY `idx_training_cases_status` (`status`),
   CONSTRAINT `training_cases_ibfk_1` FOREIGN KEY (`created_by_user_id`) REFERENCES `users` (`id`),
   CONSTRAINT `training_cases_ibfk_2` FOREIGN KEY (`source_upload_id`) REFERENCES `uploads` (`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+) ENGINE=InnoDB;
 
 CREATE TABLE `audit_logs` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
@@ -103,7 +103,7 @@ CREATE TABLE `audit_logs` (
   KEY `idx_audit_logs_created_at` (`created_at`),
   KEY `idx_audit_logs_actor` (`actor_user_id`),
   CONSTRAINT `audit_logs_ibfk_1` FOREIGN KEY (`actor_user_id`) REFERENCES `users` (`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+) ENGINE=InnoDB;
 
 CREATE TABLE `password_reset_tokens` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
@@ -119,7 +119,7 @@ CREATE TABLE `password_reset_tokens` (
   KEY `idx_password_reset_user` (`user_id`),
   KEY `idx_password_reset_expires` (`expires_at`),
   CONSTRAINT `password_reset_tokens_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+) ENGINE=InnoDB;
 
 CREATE TABLE `admin_mfa_challenges` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
@@ -137,7 +137,7 @@ CREATE TABLE `admin_mfa_challenges` (
   KEY `idx_admin_mfa_user` (`user_id`),
   KEY `idx_admin_mfa_expires` (`expires_at`),
   CONSTRAINT `admin_mfa_challenges_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+) ENGINE=InnoDB;
 
 CREATE TABLE `rate_limit_hits` (
   `bucket_key` varchar(190) NOT NULL,
@@ -146,4 +146,4 @@ CREATE TABLE `rate_limit_hits` (
   `updated_at` varchar(40) NOT NULL,
   PRIMARY KEY (`bucket_key`,`bucket_start`),
   KEY `idx_rate_limit_updated_at` (`updated_at`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+) ENGINE=InnoDB;
