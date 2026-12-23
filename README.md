@@ -98,14 +98,15 @@ The repository now ships a single Compose stack behind bundled Caddy. It runs fi
 - `scamscreener-api` for the public Lowest BIN and Bazaar API
 - `marketguard-hub` for the public market website under `/market/`
 - `scamscreener-db` for the internal MariaDB database
-- `caddy` for public HTTPS termination and reverse proxy
+- `caddy` for routing requests to the services; HTTPS is terminated by an edge proxy in front of the stack, see [DEPLOY.md](DEPLOY.md)
 
 The stack keeps persistent state under `/app/data`, auto-generates a strong app secret on first boot when you do not provide one, auto-generates persistent MariaDB credentials for the managed internal database, and preserves the same public URLs as before.
 
 One-time setup:
 
 ```powershell
-Copy-Item .env.production.example .env.production
+Copy-Item .env.example .env.production
+docker network create scamscreener-edge
 # edit .env.production
 ```
 
@@ -117,6 +118,7 @@ python scripts/update.py
 
 What this path expects:
 
+- an edge proxy that terminates HTTPS and forwards to `scamscreener-caddy:80` on the Docker network `scamscreener-edge`
 - a real public domain in `CADDY_SITE_ADDRESS` such as `scamscreener.creepans.net`
 - `TRAINING_HUB_PUBLIC_BASE_URL` is set to the real public `https://...` URL
 - GitHub OAuth and/or Authelia OIDC are configured with explicit allowlists
@@ -127,8 +129,7 @@ What this path expects:
 
 What this path provides automatically:
 
-- one internal hub container, one internal API container, one internal market website container, one internal MariaDB container, one public Caddy container, and an optional internal Redis container
-- automatic HTTPS via Caddy
+- one internal hub container, one internal API container, one internal market website container, one internal MariaDB container, one Caddy container that routes between them, and an optional internal Redis container
 - `/api/v1/health` healthchecks for the hub and a dedicated internal health route for the API
 - public blocking of `/api/v1/health`, `/api/v1/metrics`, and internal-only health paths
 - generated persistent secret key when `TRAINING_HUB_SECRET_KEY` is omitted
@@ -146,9 +147,8 @@ The production topology is Compose-first. Running a single `docker run` containe
 
 ## 4) Environment variables
 
-- `CADDY_SITE_ADDRESS` default `http://localhost` (set a real domain for public Caddy TLS)
-- `CADDY_HTTP_PORT` default `80`
-- `CADDY_HTTPS_PORT` default `443`
+- `CADDY_SITE_ADDRESS` public domain; `scripts/preflight.sh` checks it against `TRAINING_HUB_PUBLIC_BASE_URL`
+- `CADDY_EXTRA_TRUSTED_PROXIES` optional, space-separated IPs or CIDR ranges of public proxies in front of the server; private addresses and Cloudflare are always accepted
 - `PORT` optional runtime port override used by the app image
 - `WEB_CONCURRENCY` optional worker count for the app image (default `1`; keep this value for the player QUERY route until its per-IP rate limiter is centralized)
 - `TRAINING_HUB_HOST` default `0.0.0.0`
@@ -247,9 +247,9 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `MARKETGUARD_HYPIXEL_API_KEY` required for `/api/v1/players`; keep it only in the deployment secret environment
 - `MARKETGUARD_PLAYERS_RATE_LIMIT_PER_MINUTE` default `3` per source IP; set `0` only for controlled internal testing
 - `MARKETGUARD_PLAYERS_MAX_UPSTREAM_CONCURRENCY` default `4` per API worker; raise it only after checking the Player QUERY efficiency metrics and Hypixel quota
-- `MARKETGUARD_LOCAL_CACHE_ENABLED` toggles the small per-process response cache
+- `MARKETGUARD_LOCAL_CACHE_ENABLED` toggles the small per-process response cache for player and player-finance requests; Lowest BIN and Bazaar are always served from memory
 - `MARKETGUARD_LOCAL_CACHE_TTL_SECONDS` and `MARKETGUARD_LOCAL_CACHE_MAX_ENTRIES` bound local API RAM usage
-- `MARKETGUARD_REDIS_ENABLED` toggles the shared Redis response cache
+- `MARKETGUARD_REDIS_ENABLED` toggles the shared Redis response cache for the same requests; the API also works while Redis is down
 - `MARKETGUARD_REDIS_URL` optional direct Redis URL override
 - `MARKETGUARD_REDIS_HOST` / `MARKETGUARD_REDIS_PORT` / `MARKETGUARD_REDIS_DB` / `MARKETGUARD_REDIS_PASSWORD` configure Redis when `MARKETGUARD_REDIS_URL` is unset
 - `MARKETGUARD_REDIS_REQUIRE_TLS` enables `rediss://` for external Redis
@@ -282,13 +282,14 @@ Prometheus-compatible monitoring is available at the internal-only `/api/v1/metr
 Container hardening defaults:
 - runs as non-root user
 - read-only root filesystem in `docker-compose.yml`
-- dropped Linux capabilities (`cap_drop: ALL`)
+- dropped Linux capabilities (`cap_drop: ALL`; Redis and Caddy get the few they need)
+- each container only receives the secrets it uses
 - `no-new-privileges` enabled
 - internal MariaDB transport stays on the private Compose network; use external MariaDB plus TLS settings if you need DB-layer encryption
 
 Supply-chain checks:
-- GitHub Actions workflow `.github/workflows/server-security.yml` runs `pip-audit` and `trivy`
-- Dependabot config `.github/dependabot.yml` enables weekly dependency updates
+- GitHub Actions workflow `.github/workflows/server-security.yml` runs the tests, `pip-audit` and `trivy`, builds the image, and validates the Compose file and the Caddyfile
+- Dependabot config `.github/dependabot.yml` enables weekly updates for Python packages, GitHub Actions, and Docker images; MariaDB stays on `11.4`
 
 ## 5) API endpoints
 
