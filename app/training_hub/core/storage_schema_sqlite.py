@@ -3,25 +3,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..infra import db as sqlite3
-from .storage_migrations import (
-    _migrate_client_identity_tables,
-    _migrate_admin_mfa_challenge_columns,
-    _migrate_audit_log_columns,
-    _migrate_content_scrub_rule_tables,
-    _migrate_external_auth_tables,
-    _migrate_mfa_tables,
-    _migrate_password_reset_token_columns,
-    _migrate_training_case_identity_columns,
-    _migrate_training_case_tombstone_columns,
-    _migrate_training_cases_payload_json,
-    _migrate_uploads_security_columns,
-    _migrate_users_security_columns,
-)
+from .storage_migrations import _upgrade_sqlite_tables
 
 
 def _init_database_sqlite(database_path: Path | str) -> None:
     with sqlite3.connect(database_path) as connection:
         connection.execute("PRAGMA journal_mode = WAL")
+        # All or nothing, and one process at a time.
+        connection.execute("BEGIN IMMEDIATE")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -356,18 +345,7 @@ def _init_database_sqlite(database_path: Path | str) -> None:
             )
             """
         )
-        _migrate_client_identity_tables(connection)
-        _migrate_external_auth_tables(connection)
-        _migrate_content_scrub_rule_tables(connection)
-        _migrate_users_security_columns(connection)
-        _migrate_uploads_security_columns(connection)
-        _migrate_audit_log_columns(connection)
-        _migrate_password_reset_token_columns(connection)
-        _migrate_admin_mfa_challenge_columns(connection)
-        _migrate_mfa_tables(connection)
-        _migrate_training_cases_payload_json(connection)
-        _migrate_training_case_tombstone_columns(connection)
-        _migrate_training_case_identity_columns(connection)
+        _upgrade_sqlite_tables(connection)
         connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_uploads_user_sha ON uploads(user_id, payload_sha256)")
         connection.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_uploads_client_identity_sha ON uploads(client_identity_id, payload_sha256)"

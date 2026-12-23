@@ -3,24 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..infra import db as sqlite3
-from .storage_migrations import (
-    _migrate_client_identity_tables,
-    _migrate_admin_mfa_challenge_columns,
-    _migrate_audit_log_columns,
-    _migrate_content_scrub_rule_tables,
-    _migrate_external_auth_tables,
-    _migrate_mfa_tables,
-    _migrate_password_reset_token_columns,
-    _migrate_training_case_identity_columns,
-    _migrate_training_case_tombstone_columns,
-    _migrate_training_cases_payload_json,
-    _migrate_uploads_security_columns,
-    _migrate_users_security_columns,
-)
+from .storage_migrations import _begin_mariadb_upgrade, _upgrade_mariadb_tables
 
 
 def _init_database_mariadb(database_path: Path | str) -> None:
     with sqlite3.connect(database_path) as connection:
+        _begin_mariadb_upgrade(connection)
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -58,7 +46,7 @@ def _init_database_mariadb(database_path: Path | str) -> None:
             CREATE TABLE IF NOT EXISTS client_identities (
                 id BIGINT PRIMARY KEY AUTO_INCREMENT,
                 created_at VARCHAR(40) NOT NULL,
-                normalized_client_id VARCHAR(128) NOT NULL UNIQUE,
+                normalized_client_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_nopad_bin NOT NULL UNIQUE,
                 linked_user_id BIGINT NULL,
                 linked_at VARCHAR(40),
                 last_seen_at VARCHAR(40) NOT NULL,
@@ -152,7 +140,7 @@ def _init_database_mariadb(database_path: Path | str) -> None:
             """
             CREATE TABLE IF NOT EXISTS training_cases (
                 id BIGINT PRIMARY KEY AUTO_INCREMENT,
-                case_id VARCHAR(128) NOT NULL UNIQUE,
+                case_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_nopad_bin NOT NULL UNIQUE,
                 created_at VARCHAR(40) NOT NULL,
                 updated_at VARCHAR(40) NOT NULL,
                 created_by_user_id BIGINT NULL,
@@ -177,7 +165,7 @@ def _init_database_mariadb(database_path: Path | str) -> None:
             CREATE TABLE IF NOT EXISTS upload_cases (
                 id BIGINT PRIMARY KEY AUTO_INCREMENT,
                 upload_id BIGINT NOT NULL,
-                case_id VARCHAR(128) NOT NULL,
+                case_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_nopad_bin NOT NULL,
                 label VARCHAR(128) NOT NULL DEFAULT '',
                 outcome VARCHAR(64) NOT NULL DEFAULT '',
                 tag_ids_json LONGTEXT NOT NULL,
@@ -380,7 +368,7 @@ def _init_database_mariadb(database_path: Path | str) -> None:
                 updated_at VARCHAR(40) NOT NULL,
                 created_by_user_id BIGINT NOT NULL,
                 match_mode VARCHAR(16) NOT NULL,
-                pattern_text VARCHAR(256) NOT NULL,
+                pattern_text VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_nopad_bin NOT NULL,
                 use_regex TINYINT NOT NULL DEFAULT 0,
                 match_count BIGINT NOT NULL DEFAULT 0,
                 is_enabled TINYINT NOT NULL DEFAULT 1,
@@ -390,17 +378,6 @@ def _init_database_mariadb(database_path: Path | str) -> None:
             )
             """
         )
-        _migrate_client_identity_tables(connection)
-        _migrate_external_auth_tables(connection)
-        _migrate_content_scrub_rule_tables(connection)
-        _migrate_users_security_columns(connection)
-        _migrate_uploads_security_columns(connection)
-        _migrate_audit_log_columns(connection)
-        _migrate_password_reset_token_columns(connection)
-        _migrate_admin_mfa_challenge_columns(connection)
-        _migrate_mfa_tables(connection)
-        _migrate_training_cases_payload_json(connection)
-        _migrate_training_case_tombstone_columns(connection)
-        _migrate_training_case_identity_columns(connection)
+        _upgrade_mariadb_tables(connection)
         connection.commit()
 

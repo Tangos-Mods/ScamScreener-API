@@ -105,14 +105,6 @@ from .storage import (
     _ensure_storage,
     _init_database,
     _init_database_mariadb,
-    _migrate_admin_mfa_challenge_columns,
-    _migrate_audit_log_columns,
-    _migrate_content_scrub_rule_tables,
-    _migrate_password_reset_token_columns,
-    _migrate_training_case_tombstone_columns,
-    _migrate_training_cases_payload_json,
-    _migrate_uploads_security_columns,
-    _migrate_users_security_columns,
 )
 from .training_data import (
     _extract_case_fields,
