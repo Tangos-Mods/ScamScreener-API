@@ -100,9 +100,13 @@ def test_marketguard_hub_entrypoint_uses_market_app_mode(tmp_path: Path) -> None
         tmp_path,
         {
             "SCAMSCREENER_APP_MODE": "market",
+            "TRAINING_HUB_TRUSTED_PROXIES": "127.0.0.1",
+            "SCAMSCREENER_EXTRA_TRUSTED_PROXIES": "172.31.255.10",
         },
-        [],
+        ["MARKETGUARD_TRUSTED_PROXIES"],
     )
+
+    assert output["MARKETGUARD_TRUSTED_PROXIES"] == "127.0.0.1,172.31.255.10"
 
     assert output["UVICORN_ARGS"].startswith("app.marketguard_hub.main:create_app ")
 

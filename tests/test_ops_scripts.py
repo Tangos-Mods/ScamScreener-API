@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -348,6 +349,91 @@ def test_caddyfile_routes_marketguard_hub() -> None:
     assert "handle_path /market*" in caddyfile
     assert "import backend marketguard-hub:8082" in caddyfile
     assert "/api/v1/ready" in caddyfile
+
+
+def test_caddyfile_names_the_client_itself() -> None:
+    """The first entry of X-Forwarded-For comes from the visitor, who can put anything there."""
+    caddyfile = (_ROOT / "Caddyfile").read_text(encoding="utf-8")
+
+    assert "header_up X-Forwarded-For {client_ip}" in caddyfile
+    assert "{http.request.header.X-Forwarded-For}" not in caddyfile
+    assert "trusted_proxies_strict" in caddyfile
+
+
+def test_caddyfile_blocks_internal_routes_before_it_routes_anything() -> None:
+    caddyfile = (_ROOT / "Caddyfile").read_text(encoding="utf-8")
+    blocked = next(line.split() for line in caddyfile.splitlines() if line.strip().startswith("@internal path"))
+
+    assert set(blocked[2:]) == {
+        "/api/v1/health",
+        "/api/v1/metrics",
+        "/api/internal/*",
+        "/internal/*",
+        "/market/internal/*",
+    }
+    # `respond` outside of a `handle` is sorted behind every `handle` and never runs.
+    assert caddyfile.index("handle @internal {") < caddyfile.index('respond @public "Forbidden" 403')
+    assert caddyfile.index('respond @public "Forbidden" 403') < caddyfile.index("handle_path /market*")
+
+
+def _compose_services() -> dict[str, dict]:
+    return yaml.safe_load((_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+
+
+def test_containers_only_get_the_secrets_they_use() -> None:
+    hub_secrets = {
+        "TRAINING_HUB_SECRET_KEY",
+        "TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET",
+        "TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET",
+        "TRAINING_HUB_SMTP_PASSWORD",
+    }
+    secrets = hub_secrets | {
+        "MARKETGUARD_HYPIXEL_API_KEY",
+        "MARKETGUARD_DATABASE_URL",
+        "MARKETGUARD_DB_PASSWORD",
+        "MARKETGUARD_REDIS_PASSWORD",
+        "MARKETGUARD_REDIS_URL",
+        "TRAINING_HUB_DATABASE_URL",
+        "TRAINING_HUB_DB_PASSWORD",
+    }
+    services = _compose_services()
+
+    def _received(name: str) -> set[str]:
+        if "env_file" not in services[name]:
+            return set()
+        return {secret for secret in secrets if services[name]["environment"].get(secret, "from env_file") != ""}
+
+    assert _received("caddy") == set()
+    assert _received("marketguard-hub") == set()
+    assert _received("scamscreener-redis") == set()
+    assert _received("scamscreener-api").isdisjoint(hub_secrets)
+    assert _received("scamscreener-hub").isdisjoint({"MARKETGUARD_HYPIXEL_API_KEY"})
+    assert _received("scamscreener-hub") >= hub_secrets
+
+
+@pytest.mark.parametrize(
+    "service", ["scamscreener-redis", "scamscreener-hub", "scamscreener-api", "marketguard-hub", "caddy"]
+)
+def test_containers_drop_their_capabilities(service: str) -> None:
+    compose_service = _compose_services()[service]
+
+    assert compose_service["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in compose_service["security_opt"]
+
+
+def test_one_broken_service_does_not_keep_the_proxy_down() -> None:
+    services = _compose_services()
+
+    assert services["caddy"]["depends_on"] == ["scamscreener-hub", "scamscreener-api", "marketguard-hub"]
+    assert "depends_on" not in services["marketguard-hub"]
+
+
+def test_every_app_behind_caddy_trusts_its_address() -> None:
+    services = _compose_services()
+    caddy_ip = services["caddy"]["networks"]["scamscreener_net"]["ipv4_address"]
+
+    for name in ("scamscreener-hub", "scamscreener-api", "marketguard-hub"):
+        assert services[name]["environment"]["SCAMSCREENER_EXTRA_TRUSTED_PROXIES"] == caddy_ip
 
 
 def test_compose_marketguard_hub_healthcheck_uses_allowed_host_header() -> None:

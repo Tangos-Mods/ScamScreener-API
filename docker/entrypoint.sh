@@ -203,6 +203,7 @@ case "${APP_MODE}" in
         module_target="app.marketguard_api.main:create_app"
         ;;
     market)
+        export MARKETGUARD_TRUSTED_PROXIES="${MARKETGUARD_TRUSTED_PROXIES:-$(build_trusted_proxies)}"
         module_target="app.marketguard_hub.main:create_app"
         ;;
     platform)
