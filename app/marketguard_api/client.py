@@ -501,14 +501,11 @@ class HypixelPlayerClient(_JsonApiClient):
             # again would use up the limit with refused requests and then wait even longer.
             pause = max(_RATE_LIMIT_PAUSE_SECONDS, bounded_retry_after(answer.retry_after_seconds))
             _HYPIXEL_KEY_RATE_LIMITER.pause(pause)
+            raise HypixelRateLimitError("Hypixel API rate limited player data.", retry_after_seconds=math.ceil(pause))
         return self._parse_success_payload(answer, resource="player data")
 
     @staticmethod
     def _parse_success_payload(answer: _Answer, *, resource: str) -> dict[str, Any]:
-        if answer.status_code == 429:
-            raise HypixelRateLimitError(
-                "Hypixel API rate limited player data.", retry_after_seconds=answer.retry_after_seconds
-            )
         if answer.status_code in {401, 403}:
             raise HypixelAuthenticationError("Hypixel API rejected the configured API key.")
         if answer.is_error:

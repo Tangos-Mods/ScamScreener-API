@@ -545,7 +545,9 @@ def test_name_without_a_player_costs_neither_hypixel_requests_nor_the_other_answ
     assert len(hypixel.sent) == 2
 
 
-@pytest.mark.parametrize(("headers", "pause"), [({}, 10.0), ({"Retry-After": "45"}, 45.0)])
+@pytest.mark.parametrize(
+    ("headers", "pause"), [({}, 10.0), ({"Retry-After": "3"}, 10.0), ({"Retry-After": "45"}, 45.0)]
+)
 def test_lookups_pause_after_hypixel_answered_that_the_limit_is_reached(monkeypatch, headers, pause) -> None:
     """Refused requests count against the key as well. Clients that try again used it up with them,
     so that lookups kept failing for minutes after Hypixel was back."""
@@ -553,7 +555,8 @@ def test_lookups_pause_after_hypixel_answered_that_the_limit_is_reached(monkeypa
     hypixel = _HypixelPlayers()
     hypixel.rate_limited = headers
     app = _player_api(hypixel)
-    assert _look_up(app, "a" * 32).status_code == 503
+    refused = _look_up(app, "a" * 32)
+    assert (refused.status_code, refused.headers.get("Retry-After")) == (503, f"{pause:.0f}")
     hypixel.rate_limited = None
     hypixel.sent.clear()
 
