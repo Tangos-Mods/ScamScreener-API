@@ -1,186 +1,96 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
+{% import "_ui.html" as ui %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Training Hub Admin Users{% endblock %}
-{% block page_eyebrow %}Admin Users{% endblock %}
-{% block page_title %}User Management{% endblock %}
-{% block page_intro %}Manage administrative access without mixing it with case review, bundle history, or audit operations.{% endblock %}
-{% block page_actions %}
-    <a class="btn btn-outline-secondary" href="/admin">Back to Overview</a>
-{% endblock %}
+{# The server stores what is switched off, the page shows what is allowed. #}
+{% macro access_switch(policy_key, name, hint) %}
+    {% set allowed = not access_policies[policy_key] %}
+    <form method="post" action="/admin/users/access-policy">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="policy_key" value="{{ policy_key }}">
+        <input type="hidden" name="enabled" value="{{ 1 if allowed else 0 }}">
+        <p><strong id="{{ policy_key }}">{{ name }}</strong><span class="sub" id="{{ policy_key }}_hint">{{ hint }}</span></p>
+        <button type="submit" class="switch" role="switch" aria-checked="{{ 'true' if allowed else 'false' }}" aria-labelledby="{{ policy_key }}" aria-describedby="{{ policy_key }}_hint">{{ "On" if allowed else "Off" }}</button>
+    </form>
+{% endmacro %}
+
+{% macro count(number, name) %}{{ number|int_grouped }} {{ name }}{{ "" if number == 1 else "s" }}{% endmacro %}
+
+{% block title %}Training Hub Users{% endblock %}
+{% block page_title %}Users{% endblock %}
+{% block page_intro %}Decide who can get in and who helps as an admin.{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-    </section>
-{% endif %}
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Access control</p>
-            <h2>Users</h2>
-        </div>
-        <div class="admin-policy-switches" aria-label="Global access controls">
-            <form method="post" action="/admin/users/access-policy" class="admin-policy-switch-form">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="hidden" name="policy_key" value="disable_login_non_admin">
-                <input type="hidden" name="enabled" value="{% if access_policies.disable_login_non_admin %}0{% else %}1{% endif %}">
-                <button
-                    type="submit"
-                    class="admin-policy-switch{% if access_policies.disable_login_non_admin %} is-active{% endif %}"
-                    role="switch"
-                    aria-checked="{% if access_policies.disable_login_non_admin %}true{% else %}false{% endif %}"
-                >
-                    <span class="admin-policy-switch-copy">
-                        <span class="admin-policy-switch-label">Disable Login</span>
-                    </span>
-                    <span class="admin-policy-switch-track" aria-hidden="true">
-                        <span class="admin-policy-switch-thumb"></span>
-                    </span>
-                </button>
-            </form>
-            <form method="post" action="/admin/users/access-policy" class="admin-policy-switch-form">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="hidden" name="policy_key" value="disable_signup">
-                <input type="hidden" name="enabled" value="{% if access_policies.disable_signup %}0{% else %}1{% endif %}">
-                <button
-                    type="submit"
-                    class="admin-policy-switch{% if access_policies.disable_signup %} is-active{% endif %}"
-                    role="switch"
-                    aria-checked="{% if access_policies.disable_signup %}true{% else %}false{% endif %}"
-                >
-                    <span class="admin-policy-switch-copy">
-                        <span class="admin-policy-switch-label">Disable Signup</span>
-                    </span>
-                    <span class="admin-policy-switch-track" aria-hidden="true">
-                        <span class="admin-policy-switch-thumb"></span>
-                    </span>
-                </button>
-            </form>
-        </div>
+<section class="card" aria-labelledby="access-title">
+    <h2 id="access-title">Access</h2>
+    <div class="halves switches">
+        {{ access_switch("disable_login_non_admin", "Members can sign in", "Admins can sign in at any time. Nobody gets signed out by this.") }}
+        {{ access_switch("disable_signup", "New accounts can be created", "An account is created the first time somebody signs in.") }}
     </div>
-    <div class="table-shell">
-        <table class="table align-middle mb-0">
-            <thead>
+</section>
+<section class="card" aria-labelledby="users-title">
+    <div class="card-head">
+        <h2 id="users-title">Accounts</h2>
+        <p class="muted">{{ monitoring.totals.users|int_grouped }} in total</p>
+    </div>
+    <table class="list users">
+        <thead>
+        <tr>
+            <th scope="col" class="wide-only">ID</th>
+            <th scope="col">Name</th>
+            <th scope="col">Role</th>
+            <th scope="col" class="num wide-only">Uploads</th>
+            <th scope="col" class="num wide-only">Cases</th>
+            <th scope="col" class="wide-only roomy-only">Last sign-in (UTC)</th>
+            <th scope="col">Actions</th>
+        </tr>
+        </thead>
+        <tbody>
+        {% for row in users %}
+            {% set last_sign_in = row.last_login_at|day_time or "Never" %}
             <tr>
-                <th>ID</th>
-                <th>Username</th>
-                <th>Email</th>
-                <th>Admin</th>
-                <th>Uploads</th>
-                <th>Cases</th>
-                <th>Last Login</th>
-                <th>Action</th>
-            </tr>
-            </thead>
-            <tbody>
-            {% if users %}
-                {% for row in users %}
-                    <tr>
-                        <td>{{ row.id }}</td>
-                        <td>{{ row.username }}</td>
-                        <td>{{ row.email }}</td>
-                        <td>
-                            <span
-                                class="status-indicator {% if row.is_admin == 1 %}status-indicator-yes{% else %}status-indicator-no{% endif %}"
-                                role="img"
-                                aria-label="Admin: {% if row.is_admin == 1 %}yes{% else %}no{% endif %}"
-                                title="Admin: {% if row.is_admin == 1 %}yes{% else %}no{% endif %}"
-                            ></span>
-                        </td>
-                        <td>{{ row.upload_count }}</td>
-                        <td>{{ row.case_count }}</td>
-                        <td>{{ row.last_login_at|datetime_utc if row.last_login_at else "-" }}</td>
-                        <td>
-                            {% if row.id == current_user.id %}
-                                <span class="muted">current user</span>
+                <td class="wide-only muted">{{ row.id }}</td>
+                <th scope="row">{{ row.username }}
+                    <span class="sub">{{ row.email|e|replace("@", "@<wbr>"|safe) }}</span>
+                    <span class="narrow-only sub">No. {{ row.id }}, {{ count(row.upload_count, "upload") }}, {{ count(row.case_count, "case") }}</span>
+                    <span class="tight-only sub">Last sign-in: {{ last_sign_in }}{% if row.last_login_at %} UTC{% endif %}</span>
+                </th>
+                <td>{% if row.is_admin == 1 %}{{ ui.chip("gold", "shield", "Admin") }}{% else %}{{ ui.chip("blue", "people", "Member") }}{% endif %}</td>
+                <td class="num wide-only">{{ row.upload_count|int_grouped }}</td>
+                <td class="num wide-only">{{ row.case_count|int_grouped }}</td>
+                <td class="wide-only roomy-only nowrap">{{ last_sign_in }}</td>
+                <td class="ask-cell">
+                    {% if row.id == current_user.id %}
+                        <p class="sub">This is you. Only another admin can change your role or delete you.</p>
+                    {% else %}
+                        {% set action, role_action = ("revoke", "Remove admin") if row.is_admin == 1 else ("grant", "Make admin") %}
+                        {% set role_label %}{{ role_action }}<span class="visually-hidden"> {{ row.username }}</span>{% endset %}
+                        {% call ui.ask_first(role_label, "/admin/users/" ~ row.id ~ "/admin", csrf_token, button=role_action, keep="Cancel", tone="soft") %}
+                            <input type="hidden" name="action" value="{{ action }}">
+                            {% if row.is_admin == 1 %}
+                                <p><strong>Take the admin role away from {{ row.username }}?</strong> {{ row.username }} keeps the account and all uploads, but can no longer open the admin pages.</p>
                             {% else %}
-                                <div class="table-actions admin-user-actions">
-                                    {% if row.is_admin == 1 %}
-                                        <form method="post" action="/admin/users/{{ row.id }}/admin" class="inline-form">
-                                            <input type="hidden" name="action" value="revoke">
-                                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                                            <button type="submit" class="btn btn-outline-secondary btn-sm">Revoke</button>
-                                        </form>
-                                    {% else %}
-                                        <form method="post" action="/admin/users/{{ row.id }}/admin" class="inline-form">
-                                            <input type="hidden" name="action" value="grant">
-                                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                                            <button type="submit" class="btn btn-outline-primary btn-sm">Grant</button>
-                                        </form>
-                                    {% endif %}
-                                    <details class="admin-action-popover">
-                                        <summary
-                                            class="icon-action-button icon-action-button-danger"
-                                            aria-label="Delete user {{ row.username }}"
-                                            title="Delete user {{ row.username }}"
-                                        >
-                                            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                                                <path d="M9 3.75h6a1.75 1.75 0 0 1 1.75 1.75V6h3a.75.75 0 0 1 0 1.5h-1.03l-.84 11.3A2.75 2.75 0 0 1 15.14 21H8.86a2.75 2.75 0 0 1-2.74-2.2L5.28 7.5H4.25a.75.75 0 0 1 0-1.5h3v-.5A1.75 1.75 0 0 1 9 3.75Zm6.25 2.25v-.5a.25.25 0 0 0-.25-.25H9a.25.25 0 0 0-.25.25V6h6.5ZM6.78 7.5l.82 11.19c.04.42.39.81 1.26.81h6.28c.87 0 1.22-.39 1.26-.82l.82-11.18H6.78Zm3.47 2.25c.41 0 .75.34.75.75v5.5a.75.75 0 0 1-1.5 0v-5.5c0-.41.34-.75.75-.75Zm3.5 0c.41 0 .75.34.75.75v5.5a.75.75 0 0 1-1.5 0v-5.5c0-.41.34-.75.75-.75Z"></path>
-                                            </svg>
-                                            <span class="visually-hidden">Delete user {{ row.username }}</span>
-                                        </summary>
-                                        <div class="admin-action-popover-card">
-                                            <div class="admin-action-popover-header">
-                                                <h3>Delete {{ row.username }}?</h3>
-                                                <p>This permanently removes the account, sessions, uploads, and related training data.</p>
-                                            </div>
-                                            <dl class="admin-action-impact">
-                                                <div>
-                                                    <dt>Email</dt>
-                                                    <dd>{{ row.email }}</dd>
-                                                </div>
-                                                <div>
-                                                    <dt>Uploads</dt>
-                                                    <dd>{{ row.upload_count }}</dd>
-                                                </div>
-                                                <div>
-                                                    <dt>Cases</dt>
-                                                    <dd>{{ row.case_count }}</dd>
-                                                </div>
-                                            </dl>
-                                            <form method="post" action="/admin/users/{{ row.id }}/delete" class="admin-action-form">
-                                                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                                                <label class="admin-action-check">
-                                                    <input type="checkbox" name="confirm_delete" value="yes" required>
-                                                    <span>I understand that this deletion is permanent.</span>
-                                                </label>
-                                                <label class="admin-action-check{% if not outbound_email_enabled %} is-disabled{% endif %}">
-                                                    <input
-                                                        type="checkbox"
-                                                        name="notify_user_email"
-                                                        value="yes"
-                                                        {% if not outbound_email_enabled %}disabled{% endif %}
-                                                    >
-                                                    <span>Send the user an email notification about the deletion.</span>
-                                                </label>
-                                                {% if not outbound_email_enabled %}
-                                                    <p class="admin-action-help muted">SMTP is not configured, so deletion emails are currently unavailable.</p>
-                                                {% endif %}
-                                                <div class="table-actions">
-                                                    <button type="submit" class="btn btn-outline-danger btn-sm">Delete User</button>
-                                                    <span class="muted">Click the trash icon again to close.</span>
-                                                </div>
-                                            </form>
-                                        </div>
-                                    </details>
-                                </div>
+                                <p><strong>Make {{ row.username }} an admin?</strong> Admins can use everything under Admin in the menu: review and delete cases, manage accounts, create and restore backups.</p>
                             {% endif %}
-                        </td>
-                    </tr>
-                {% endfor %}
-            {% else %}
-                <tr><td colspan="8" class="table-empty">No users found.</td></tr>
-            {% endif %}
-            </tbody>
-        </table>
-    </div>
+                            <p>{{ row.username }} gets signed out everywhere and has to sign in again.</p>
+                        {% endcall %}
+                        {% set delete_label %}{{ ui.icon("trash") }}<span class="visually-hidden">Delete {{ row.username }}</span>{% endset %}
+                        {% call ui.ask_first(delete_label, "/admin/users/" ~ row.id ~ "/delete", csrf_token, button="Delete account") %}
+                            <p><strong>Delete the account of {{ row.username }}?</strong> It belongs to {{ row.email }} and has {{ count(row.upload_count, "upload") }} and {{ count(row.case_count, "case") }}.</p>
+                            <p>This cannot be undone. The uploads and cases go with it, and so do training bundles this person built and their entries in the audit log. Cases that somebody else uploaded too stay and wait for a review again.</p>
+                            <div>
+                                <label class="check"><input type="checkbox" name="confirm_delete" value="yes" required>Yes, delete this account</label>
+                                <label class="check"><input type="checkbox" name="notify_user_email" value="yes"{% if not outbound_email_enabled %} disabled{% endif %}>Tell this person by email</label>
+                                {% if not outbound_email_enabled %}<p class="hint">Email is not set up on this server, so nothing can be sent.</p>{% endif %}
+                            </div>
+                        {% endcall %}
+                    {% endif %}
+                </td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% if monitoring.totals.users > users|length %}
+        <p class="list-end">Only {{ users|length|int_grouped }} of {{ monitoring.totals.users|int_grouped }} accounts are listed.</p>
+    {% endif %}
 </section>
 {% endblock %}

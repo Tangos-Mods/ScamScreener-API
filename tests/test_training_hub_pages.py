@@ -9,7 +9,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.training_hub.config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TrainingHubSettings
-from app.training_hub.core import common
+from app.training_hub.core import common, rendering
+from app.training_hub.core.access_policies import _access_policies
+from app.training_hub.core.admin_ops import _admin_audit_logs
 from app.training_hub.core.content_scrubbing import _create_content_scrub_rule
 from app.training_hub.core.session_auth import _create_session
 from app.training_hub.infra import db as sqlite3
@@ -277,3 +279,279 @@ def test_numbers_dates_and_sizes_are_easy_to_read() -> None:
     assert common._format_file_size(512) == "512 B"
     assert common._format_file_size(829_440) == "810 KB"
     assert common._format_file_size(1_258_291) == "1.2 MB"
+
+
+def _forms(html: str, action: str) -> list[str]:
+    return [form for form in re.findall(r"<form.*?</form>", html, re.S) if f'action="{action}"' in form]
+
+
+def _hidden_fields(form: str) -> dict[str, str]:
+    return dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form))
+
+
+def _access_switch(html: str, policy_key: str) -> tuple[str, dict[str, str]]:
+    """What the switch shows and what it sends."""
+    for form in _forms(html, "/admin/users/access-policy"):
+        fields = _hidden_fields(form)
+        if fields["policy_key"] == policy_key:
+            return re.search(r'role="switch" aria-checked="(\w+)"', form)[1], fields
+    raise AssertionError(f"No switch for {policy_key}")
+
+
+@pytest.mark.parametrize(
+    ("policy_key", "blocked", "allowed"),
+    [
+        ("disable_login_non_admin", "Members can no longer sign in.", "Members can sign in again."),
+        ("disable_signup", "New accounts can no longer be created.", "New accounts can be created again."),
+    ],
+)
+def test_access_switches_are_on_while_something_is_allowed(
+    settings: TrainingHubSettings, admin: TestClient, policy_key: str, blocked: str, allowed: str
+) -> None:
+    page = admin.get("/admin/users").text
+
+    for shown, sent, message in [("true", "1", blocked), ("false", "0", allowed)]:
+        checked, fields = _access_switch(page, policy_key)
+        assert (checked, fields["enabled"]) == (shown, sent)
+
+        response = admin.post("/admin/users/access-policy", data=fields)
+
+        assert response.status_code == 200
+        page = response.text
+        assert message in page
+        assert _admin_audit_logs(settings.database_path)[0]["details"] == message
+        policies = _access_policies(settings.database_path)
+        assert policies.pop(policy_key) is (sent == "1")
+        assert not any(policies.values())
+
+    assert _access_switch(page, policy_key)[0] == "true"
+
+
+def _user_ids(settings: TrainingHubSettings) -> dict[str, int]:
+    with sqlite3.connect(settings.database_path) as connection:
+        rows = connection.execute("SELECT username, id FROM users").fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
+def test_admins_cannot_change_their_own_role_or_delete_themselves(
+    settings: TrainingHubSettings, admin: TestClient
+) -> None:
+    own_id = _user_ids(settings)["boss"]
+    page = admin.get("/admin/users").text
+
+    assert "This is you." in page
+    assert not _forms(page, f"/admin/users/{own_id}/admin")
+    assert not _forms(page, f"/admin/users/{own_id}/delete")
+
+    token = {"csrf_token": admin.cookies[CSRF_COOKIE_NAME]}
+    assert admin.post(f"/admin/users/{own_id}/admin", data={**token, "action": "revoke"}).status_code == 400
+    assert admin.post(f"/admin/users/{own_id}/delete", data={**token, "confirm_delete": "yes"}).status_code == 400
+    assert _user_ids(settings) == {"boss": own_id}
+
+
+def test_the_admin_role_is_given_and_taken_away(
+    settings: TrainingHubSettings, admin: TestClient, member: TestClient
+) -> None:
+    action = f"/admin/users/{_user_ids(settings)['mia']}/admin"
+    page = admin.get("/admin/users").text
+
+    for sent, message in [("grant", "Granted admin to mia."), ("revoke", "Revoked admin from mia.")]:
+        (form,) = _forms(page, action)
+        assert _hidden_fields(form)["action"] == sent
+        page = admin.post(action, data=_hidden_fields(form)).text
+        assert message in page
+
+    assert member.get("/dashboard").headers["location"] == "/login"
+
+
+def test_deleting_an_account_needs_the_tick(
+    settings: TrainingHubSettings, admin: TestClient, member: TestClient
+) -> None:
+    assert _upload(member, _case("case-a", "hello"), _case("case-b", "hi")).status_code == 201
+    action = f"/admin/users/{_user_ids(settings)['mia']}/delete"
+
+    (form,) = _forms(admin.get("/admin/users").text, action)
+
+    assert "mia@example.com and has 1 upload and 2 cases." in form
+    assert '<input type="checkbox" name="confirm_delete" value="yes" required>' in form
+    assert admin.post(action, data=_hidden_fields(form)).status_code == 400
+    assert "mia" in _user_ids(settings)
+
+    response = admin.post(action, data={**_hidden_fields(form), "confirm_delete": "yes"})
+
+    assert response.status_code == 200
+    assert "Deleted user mia." in response.text
+    assert "mia" not in _user_ids(settings)
+
+
+@pytest.mark.parametrize("smtp_host", ["", "smtp.example.com"])
+def test_deleting_an_account_offers_an_email_only_if_it_can_be_sent(
+    settings: TrainingHubSettings, smtp_host: str
+) -> None:
+    settings = replace(settings, smtp_host=smtp_host, smtp_from_email="hub@example.com")
+    admin = _signed_in(settings, username="boss", is_admin=True)
+    _signed_in(settings, username="mia", is_admin=False)
+
+    (form,) = _forms(admin.get("/admin/users").text, f"/admin/users/{_user_ids(settings)['mia']}/delete")
+
+    box = re.search(r'<input type="checkbox" name="notify_user_email" value="yes"[^>]*>', form)[0]
+    assert ("disabled" in box) is not bool(smtp_host)
+    assert ("Email is not set up on this server" in form) is not bool(smtp_host)
+
+
+def test_user_list_says_when_it_is_not_complete(
+    settings: TrainingHubSettings, admin: TestClient, member: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "accounts are listed" not in admin.get("/admin/users").text
+
+    all_users = rendering._admin_users
+    monkeypatch.setattr(rendering, "_admin_users", lambda database_path: all_users(database_path)[:1])
+
+    assert "Only 1 of 2 accounts are listed." in admin.get("/admin/users").text
+
+
+def test_user_list_shows_names_and_addresses_as_text(settings: TrainingHubSettings, admin: TestClient) -> None:
+    _signed_in(settings, username="<b>mia</b>", is_admin=False)
+
+    page = admin.get("/admin/users").text
+
+    assert "<b>mia" not in page
+    assert "&lt;b&gt;mia&lt;/b&gt;@<wbr>example.com" in page
+
+
+def test_content_filter_rules_are_added_and_deleted(admin: TestClient) -> None:
+    page = admin.get("/admin/scrub-rules").text
+    (form,) = _forms(page, "/admin/scrub-rules")
+
+    assert re.findall(r'<option value="(\w+)"', form) == ["exact", "starts_with", "contains", "ends_with"]
+    assert '<option value="contains" selected>' in form
+    assert 'name="pattern_text" maxlength="256"' in form
+    assert "No rules yet" in page
+    assert "0 of 200 rules" in page
+
+    rule = {"pattern_text": "  <b>free</b> coins", "match_mode": "starts_with", "use_regex": "1"}
+    response = admin.post("/admin/scrub-rules", data={**_hidden_fields(form), **rule}, follow_redirects=True)
+
+    page = response.text
+    assert "<code>  &lt;b&gt;free&lt;/b&gt; coins</code>" in page
+    assert "Starts with" in page
+    assert "1 of 200 rules" in page
+
+    (form,) = _forms(page, "/admin/scrub-rules/1/delete")
+    assert "Delete rule 1?" in form
+    page = admin.post("/admin/scrub-rules/1/delete", data=_hidden_fields(form), follow_redirects=True).text
+    assert "No rules yet" in page
+
+
+def test_content_filter_shows_what_was_held_back(settings: TrainingHubSettings, admin: TestClient) -> None:
+    assert "/admin/quarantine/bundle" not in admin.get("/admin/scrub-rules").text
+
+    _create_content_scrub_rule(
+        settings.database_path, actor_user_id=1, pattern_text="discord.gg", match_mode="contains", use_regex=False
+    )
+    _upload(admin, _case("case-a", "join discord.gg/x"), _case("case-b", "discord.gg"), _case("case-c", "hello"))
+
+    page = admin.get("/admin/scrub-rules").text
+    assert "<dt>cases</dt><dd>2</dd>" in page
+    assert "<dt>file</dt><dd>1</dd>" in page
+    assert 'href="/admin/quarantine/bundle"' in page
+
+
+def test_content_filter_does_not_offer_more_rules_than_allowed(
+    settings: TrainingHubSettings, admin: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rendering, "CONTENT_SCRUB_MAX_RULES", 1)
+    _create_content_scrub_rule(
+        settings.database_path, actor_user_id=1, pattern_text="discord.gg", match_mode="contains", use_regex=False
+    )
+
+    page = admin.get("/admin/scrub-rules").text
+
+    assert not _forms(page, "/admin/scrub-rules")
+    assert "You have reached the limit of 1 rules." in page
+    assert _forms(page, "/admin/scrub-rules/1/delete")
+
+
+def test_backup_from_the_system_page_can_be_restored_there(
+    settings: TrainingHubSettings, admin: TestClient, member: TestClient
+) -> None:
+    page = admin.get("/admin/system").text
+    (create,) = _forms(page, "/admin/backups/create")
+    (restore,) = _forms(page, "/admin/backups/restore")
+    assert 'enctype="multipart/form-data"' in restore
+    assert 'name="backup_file" accept=".tar,.tar.gz,.tgz,application/gzip"' in restore
+
+    backup = admin.post("/admin/backups/create", data=_hidden_fields(create)).content
+    with sqlite3.connect(settings.database_path) as connection:
+        connection.execute("UPDATE users SET username = 'renamed' WHERE username = 'mia'")
+        connection.commit()
+
+    response = admin.post(
+        "/admin/backups/restore", data=_hidden_fields(restore), files={"backup_file": ("backup.tar.gz", backup)}
+    )
+
+    assert "Backup restore completed successfully." in response.text
+    assert "mia" in _user_ids(settings)
+
+
+def test_retention_names_the_limits_before_it_deletes(settings: TrainingHubSettings) -> None:
+    settings = replace(
+        settings,
+        retention_uploads_days=1,
+        retention_bundles_days=22,
+        retention_audit_logs_days=33,
+        retention_sessions_days=44,
+        retention_backups_days=55,
+        retention_password_reset_days=66,
+        retention_rate_limit_days=77,
+    )
+    admin = _signed_in(settings, username="boss", is_admin=True)
+
+    (form,) = _forms(admin.get("/admin/system").text, "/admin/retention/run")
+
+    limits = re.findall(r"<dd>(\d+ days?)</dd>", form)
+    assert limits == ["1 day", "22 days", "33 days", "44 days", "55 days", "66 days", "77 days"]
+    assert admin.post("/admin/retention/run", data=_hidden_fields(form)).status_code == 200
+    assert _admin_audit_logs(settings.database_path)[0]["action"] == "retention.cleanup.completed"
+
+
+def test_audit_log_shows_text_as_text_and_leaves_no_gaps(settings: TrainingHubSettings, admin: TestClient) -> None:
+    with sqlite3.connect(settings.database_path) as connection:
+        for entry in [
+            ("2026-01-02T03:04:05Z", 1, "user.admin.grant", "data_export_request", 7, "<b>x</b>", "2001:db8::1", "<i>"),
+            ("2026-01-01T03:04:05Z", None, "security.alert.raised", "", None, "", "", ""),
+        ]:
+            connection.execute(
+                """
+                INSERT INTO audit_logs (
+                    created_at, actor_user_id, action, target_type, target_id, details, source_ip, user_agent
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                entry,
+            )
+        connection.commit()
+
+    page = admin.get("/admin/system").text
+
+    full, empty = (" ".join(re.sub(r"<[^>]+>", " ", row).split()) for row in re.findall(r"<tr>.*?</tr>", page, re.S)[1:])
+    assert full == (
+        "1 2 Jan 2026 03:04:05 boss User admin grant 2 Jan 2026, 03:04:05 UTC, boss &lt;b&gt;x&lt;/b&gt; "
+        "No. 1, target: data export request 7, IP: 2001:db8::1 &lt;i&gt; Data export request 7 2001:db8::1"
+    )
+    assert empty == "2 1 Jan 2026 03:04:05 Unknown Security alert raised 1 Jan 2026, 03:04:05 UTC, Unknown No. 2 - -"
+
+
+def test_audit_log_says_when_it_is_empty_or_not_complete(
+    admin: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "No entries yet." in admin.get("/admin/system").text
+
+    _upload(admin, _case("case-a", "hello"))
+    _upload(admin, _case("case-b", "hello"))
+    page = admin.get("/admin/system").text
+    assert "2 in total" in page
+    assert "entries are listed" not in page
+
+    all_entries = rendering._admin_audit_logs
+    monkeypatch.setattr(rendering, "_admin_audit_logs", lambda database_path: all_entries(database_path, limit=1))
+    assert "Only the newest 1 entries are listed." in admin.get("/admin/system").text

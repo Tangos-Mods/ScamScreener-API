@@ -1,107 +1,129 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
+{% import "_ui.html" as ui %}
+{% set server = monitoring.operational %}
+{% set settings = request.app.state.settings %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Training Hub Admin System{% endblock %}
-{% block page_eyebrow %}Admin System{% endblock %}
-{% block page_title %}System Controls and Audit{% endblock %}
-{% block page_intro %}Rare, high-impact administrative actions are isolated from daily moderation and data review tasks.{% endblock %}
-{% block page_actions %}
-    <a class="btn btn-outline-secondary" href="/admin">Back to Overview</a>
-{% endblock %}
+{% macro fact(name, value) %}
+    <div><dt>{{ name }}</dt><dd>{{ value }}</dd></div>
+{% endmacro %}
+
+{% macro address(name, value) %}
+    <div class="long"><dt>{{ name }}</dt><dd><code class="muted">{{ value }}</code></dd></div>
+{% endmacro %}
+
+{% macro age(name, days) %}
+    {{ fact(name, days ~ (" day" if days == 1 else " days")) }}
+{% endmacro %}
+
+{% block title %}Training Hub System{% endblock %}
+{% block page_title %}System{% endblock %}
+{% block page_intro %}See how the server is doing, keep backups and look up who did what.{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-    </section>
-{% endif %}
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Backups</p>
-            <h2>System recovery controls</h2>
-        </div>
-        <form method="post" action="/admin/retention/run" class="inline-form">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button type="submit" class="btn btn-outline-secondary btn-sm">Run Retention Cleanup</button>
-        </form>
-    </div>
-    <div class="danger-grid">
-        <section class="summary-panel">
-            <p class="summary-panel-label">Create backup</p>
-            <p>Create a point-in-time archive of stored data and generated assets.</p>
-            <form method="post" action="/admin/backups/create" class="inline-form">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <button type="submit" class="btn btn-outline-secondary btn-sm">Create Backup</button>
-            </form>
-        </section>
-        <section class="summary-panel">
-            <p class="summary-panel-label">Restore backup</p>
-            <p>Restore a controlled archive when recovery is required.</p>
-            <form method="post" action="/admin/backups/restore" enctype="multipart/form-data" class="surface-form">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <div class="form-row">
-                    <label for="backup_file">Restore backup archive (.tar.gz)</label>
-                    <input id="backup_file" class="form-control" type="file" name="backup_file" accept=".tar,.tar.gz,.tgz,application/gzip" required>
-                </div>
-                <button type="submit" class="btn btn-outline-primary btn-sm">Restore Backup</button>
-            </form>
-        </section>
-    </div>
+<section class="card card-stack" aria-labelledby="server-title">
+    <h2 id="server-title">Server</h2>
+    <dl class="figures">
+        <div><dt>free{% if server.storage.disk_total_bytes %} of {{ server.storage.disk_total_display }}{% else %} disk space{% endif %}</dt><dd>{{ server.storage.disk_free_display if server.storage.disk_total_bytes else "Unknown" }}</dd></div>
+        <div><dt>uptime</dt><dd>{{ server.process.uptime_display.split(" ")[:2]|join(" ") }}</dd></div>
+        <div><dt>load on {{ server.host.cpu_count }} {{ "CPU" if server.host.cpu_count == 1 else "CPUs" }}</dt><dd>{% if server.host.load_available %}{{ "%.0f"|format(server.host.load_1m_percent) }}%{% else %}Unknown{% endif %}</dd></div>
+    </dl>
+    <dl class="rail halves">
+        {{ fact("Started", server.process.started_at|day_time ~ " UTC") }}
+        {{ fact("Load, 1, 5, 15 min", "%.2f, %.2f, %.2f"|format(server.host.load_1m, server.host.load_5m, server.host.load_15m) if server.host.load_available else "Unknown") }}
+        {{ fact("Database size", server.storage.database_size_display if server.storage.database_exists else ui.chip("red", "warn", "Missing")) }}
+        {{ fact("Process", "ID %d, %d threads"|format(server.process.pid, server.process.active_threads)) }}
+        {{ address("Database", server.storage.database_path) }}
+        {{ address("Uploads", server.storage.uploads_dir) }}
+        {{ address("Training bundles", server.storage.bundles_dir) }}
+        {{ address("Backups", server.storage.backups_dir) }}
+        {{ address("Health check, internal only", server.endpoints.health_path) }}
+        {{ address("Metrics, internal only", server.endpoints.metrics_path) }}
+    </dl>
 </section>
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Audit</p>
-            <h2>Audit log</h2>
+<div class="columns">
+    <section class="card card-stack" aria-labelledby="backups-title">
+        <h2 id="backups-title">Backups</h2>
+        <p>A backup is one file with all accounts, uploads, cases, training bundles and the audit log. No copy stays on the server, so keep the file in a safe place.</p>
+        <p class="hint">Not included: rules of the content filter and held back cases.</p>
+        <div class="form-actions backup-actions">
+            <form method="post" action="/admin/backups/create">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-gold">{{ ui.icon("down") }}Create backup</button>
+            </form>
+            {% call ui.ask_first("Restore a backup", "/admin/backups/restore", csrf_token, button="Restore backup", keep="Cancel", enctype="multipart/form-data") %}
+                <p><strong>This replaces what is on the server now.</strong> Accounts, linked clients, uploads, cases, training runs and bundles, the access switches and the audit log go back to the state in the file. Everything newer is lost.</p>
+                <p>You may have to sign in again afterwards. The file has to come from a server with the same secret key.</p>
+                <div>
+                    <label class="field">Backup file
+                        <input id="backup_file" class="input" type="file" name="backup_file" accept=".tar,.tar.gz,.tgz,application/gzip" aria-describedby="backup-hint" required>
+                    </label>
+                    <p class="hint" id="backup-hint">A .tar.gz file of up to {{ (settings.backup_restore_max_bytes / 1024 / 1024)|int|int_grouped }} MB.</p>
+                </div>
+            {% endcall %}
         </div>
+    </section>
+    <section class="card card-stack" aria-labelledby="retention-title">
+        <h2 id="retention-title">Retention</h2>
+        <p>Deletes data that is older than the limits of this server. {% if settings.retention_auto_enabled %}The server also does this on its own in the background.{% else %}The server does not do this on its own, only when you start it here.{% endif %}</p>
+        {% call ui.ask_first("Run retention now", "/admin/retention/run", csrf_token, button="Delete old data") %}
+            <p><strong>Delete everything that is older than this?</strong> It cannot be undone.</p>
+            <dl class="rail">
+                {{ age("Uploaded files", settings.retention_uploads_days) }}
+                {{ age("Training runs and bundles", settings.retention_bundles_days) }}
+                {{ age("Audit log entries", settings.retention_audit_logs_days) }}
+                {{ age("Ended sessions", settings.retention_sessions_days) }}
+                {{ age("Backup files on the server", settings.retention_backups_days) }}
+                {{ age("Codes and links for signing in", settings.retention_password_reset_days) }}
+                {{ age("Counters for rate limits", settings.retention_rate_limit_days) }}
+            </dl>
+            <p>Cases stay, even if their uploaded file gets deleted.</p>
+        {% endcall %}
+    </section>
+</div>
+<section class="card" aria-labelledby="audit-title">
+    <div class="card-head">
+        <h2 id="audit-title">Audit log</h2>
+        <p class="muted">{{ monitoring.totals.audit_logs|int_grouped }} in total</p>
     </div>
-    <div class="table-shell">
-        <table class="table align-middle mb-0">
+    {% if audit_logs %}
+        <table class="list log">
             <thead>
             <tr>
-                <th>ID</th>
-                <th>Time</th>
-                <th>Actor</th>
-                <th>Action</th>
-                <th>Target</th>
-                <th>IP</th>
-                <th>User Agent</th>
-                <th>Details</th>
+                <th scope="col" class="wide-only roomy-only">ID</th>
+                <th scope="col" class="wide-only">When (UTC)</th>
+                <th scope="col" class="log-who wide-only">Who</th>
+                <th scope="col">What</th>
+                <th scope="col" class="log-target wide-only roomy-only">Target</th>
+                <th scope="col" class="log-ip wide-only roomy-only">IP</th>
             </tr>
             </thead>
             <tbody>
-            {% if audit_logs %}
-                {% for row in audit_logs %}
-                    <tr>
-                        <td>{{ row.id }}</td>
-                        <td>{{ row.created_at|datetime_utc }}</td>
-                        <td>{{ row.actor_username }}</td>
-                        <td>{{ row.action }}</td>
-                        <td>
-                            {% if row.target_type %}
-                                {{ row.target_type }}{% if row.target_id %} #{{ row.target_id }}{% endif %}
-                            {% else %}
-                                -
-                            {% endif %}
-                        </td>
-                        <td>{{ row.source_ip or "-" }}</td>
-                        <td class="table-wrap">{{ row.user_agent or "-" }}</td>
-                        <td class="table-wrap">{{ row.details or "-" }}</td>
-                    </tr>
-                {% endfor %}
-            {% else %}
-                <tr><td colspan="8" class="table-empty">No audit events yet.</td></tr>
-            {% endif %}
+            {% for row in audit_logs %}
+                {% set day = (row.created_at|day_time).split(",")[0] %}
+                {% set time = (row.created_at|datetime_utc).split(" ")[1] %}
+                {% set who = "Unknown" if row.actor_username == "unknown" else row.actor_username %}
+                {% set target = (row.target_type or "")|replace("_", " ")|capitalize ~ (" " ~ row.target_id if row.target_id else "") %}
+                <tr>
+                    <td class="wide-only roomy-only muted">{{ row.id }}</td>
+                    <td class="wide-only nowrap">{{ day }}<span class="sub">{{ time }}</span></td>
+                    <td class="wide-only wrap">{{ who }}</td>
+                    <th scope="row">{{ row.action|replace(".", " ")|replace("_", " ")|capitalize }}
+                        <span class="narrow-only sub">{{ day }}, {{ time }} UTC, {{ who }}</span>
+                        {% if row.details %}<span class="log-details">{{ row.details }}</span>{% endif %}
+                        <span class="tight-only sub">No. {{ row.id }}{% if target %}, target: {{ target|lower }}{% endif %}{% if row.source_ip %}, IP: {{ row.source_ip }}{% endif %}</span>
+                        {% if row.user_agent %}<span class="sub">{{ row.user_agent }}</span>{% endif %}
+                    </th>
+                    <td class="wide-only roomy-only wrap">{{ target or "-" }}</td>
+                    <td class="wide-only roomy-only {{ 'wrap' if ':' in row.source_ip else 'nowrap' }}">{{ row.source_ip or "-" }}</td>
+                </tr>
+            {% endfor %}
             </tbody>
         </table>
-    </div>
+        {% if monitoring.totals.audit_logs > audit_logs|length %}
+            <p class="list-end">Only the newest {{ audit_logs|length|int_grouped }} entries are listed.</p>
+        {% endif %}
+    {% else %}
+        <p class="empty">No entries yet.</p>
+    {% endif %}
 </section>
 {% endblock %}
