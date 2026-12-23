@@ -13,7 +13,7 @@
         {% if confirm_summary %}<p class="confirm-what">{{ confirm_summary }}</p>{% endif %}
         {% if confirm_provider_options %}<p>Confirm with your sign-in. If you are still signed in there, this can be done at once, without another question.</p>{% endif %}
         {% for provider in confirm_provider_options %}
-            <a class="provider" href="/account/confirm/external/{{ provider.name }}">
+            <a class="provider" href="/account/confirm/external/{{ provider.name }}?flow_id={{ confirm_flow_id }}">
                 {{ ui.icon("shield") }}
                 <span><strong>Continue with {{ provider.label }}</strong></span>
             </a>

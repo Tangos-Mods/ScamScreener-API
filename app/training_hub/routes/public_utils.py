@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 RowId = Annotated[int, PathParameter(ge=1, le=2**63 - 1)]
 # Where somebody lands whose confirmation is over. The cookie that knew the page is gone by then.
 CONFIRMATION_OVER = "/account/security?error=" + quote_plus(
-    "This confirmation is no longer valid. It was already used, or its 10 minutes are over."
+    "This confirmation is no longer valid. It was already used or replaced by a newer one, or its 10 minutes are over."
 )
 _HUB_CSS = f"/css/hub.css?v={asset_version(Path(__file__).resolve().parents[3])}"
 

@@ -575,6 +575,11 @@ def _link_client(settings: TrainingHubSettings, client_id: str) -> None:
         connection.commit()
 
 
+def _confirm_link(html: str) -> str:
+    (link,) = re.findall(r'href="(/account/confirm/external/[^"]*)"', html)
+    return link
+
+
 def _question(html: str, action: str) -> str:
     return next(part for part in re.findall(r"<details.*?</details>", html, re.S) if f'action="{action}"' in part)
 
@@ -633,8 +638,27 @@ def test_confirm_page_comes_before_the_provider(settings: TrainingHubSettings, m
     assert page.status_code == 200
     assert "<h1>Unlink this client</h1>" in page.text
     assert "Client ID: 7d0f8e2b-41c7-4c1d-9a52-3f2a9c147b1e" in page.text
-    assert 'href="/account/confirm/external/github"' in page.text
+    assert _confirm_link(page.text).startswith("/account/confirm/external/github?")
     assert '<a class="btn btn-soft" href="/account/clients">' in page.text
+
+
+def test_a_confirm_page_never_answers_the_question_of_another_tab(settings: TrainingHubSettings, member: TestClient) -> None:
+    _link_client(settings, "7d0f8e2b-41c7-4c1d-9a52-3f2a9c147b1e")
+    member = _restarted(member, replace(settings, github_oauth_client_id="id", github_oauth_client_secret="secret"))
+    _post(member, "/account/clients/1/unlink")
+    first_tab = _confirm_link(member.get("/account/confirm").text)
+    _post(member, "/account/privacy/account/delete", confirmation="DELETE MY ACCOUNT")
+    assert "<h1>Delete your account</h1>" in member.get("/account/confirm").text
+
+    refused = member.get(first_tab)
+
+    assert refused.status_code == 303
+    assert "no+longer+valid" in refused.headers["location"]
+
+    _post(member, "/account/clients/1/unlink")
+    started = member.get(_confirm_link(member.get("/account/confirm").text))
+    assert started.status_code == 200
+    assert "https://github.com/login/oauth/authorize?" in started.text
 
 
 def test_a_client_that_cannot_be_linked_is_named_before_the_provider(

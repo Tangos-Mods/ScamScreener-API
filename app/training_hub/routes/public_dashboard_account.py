@@ -198,6 +198,7 @@ def _account_confirm_context(
         "confirm_title": metadata.get("title", "Confirm account action"),
         "confirm_description": metadata.get("description", "Verify this action before it is applied."),
         "confirm_summary": _account_action_summary(payload),
+        "confirm_flow_id": int(flow["id"]),
         "confirm_flow_expires_at": str(flow.get("expires_at", "")),
         "confirm_provider_options": provider_options,
     }
@@ -598,7 +599,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         )
 
     @app.get("/account/confirm/external/{provider}")
-    async def account_confirm_external_start(request: Request, provider: str):
+    async def account_confirm_external_start(request: Request, provider: str, flow_id: int = 0):
         user = request.state.user
         if user is None:
             return RedirectResponse(url="/login", status_code=303)
@@ -610,7 +611,8 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             source_ip=source_ip,
             user_agent=user_agent,
         )
-        if not bool(flow.get("ok")) or int(flow["user_id"]) != int(user["id"]):
+        # Another tab can have asked something else since the page of this link was opened.
+        if not bool(flow.get("ok")) or int(flow["user_id"]) != int(user["id"]) or int(flow["id"]) != flow_id:
             response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response

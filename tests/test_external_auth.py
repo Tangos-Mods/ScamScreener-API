@@ -149,6 +149,11 @@ def _next_page(response) -> str:
     return html.unescape(match.group(1))
 
 
+def _confirm_link(response) -> str:
+    (link,) = re.findall(r'href="(/account/confirm/external/[^"]*)"', response.text)
+    return link
+
+
 def _csrf_token(client: TestClient) -> str:
     token = client.cookies.get(CSRF_COOKIE_NAME)
     if token:
@@ -310,10 +315,7 @@ def test_account_confirm_single_provider_starts_external_reauth(tmp_path: Path, 
     response = client.get("/account/confirm", follow_redirects=False)
 
     assert response.status_code == 200
-    assert response.text.count("/account/confirm/external/") == 1
-    assert 'href="/account/confirm/external/github"' in response.text
-
-    launch = client.get("/account/confirm/external/github", follow_redirects=False)
+    launch = client.get(_confirm_link(response), follow_redirects=False)
     assert launch.status_code == 200
     assert _next_page(launch) == "https://github.com/login/oauth/authorize?stepup=1&state=x"
 
@@ -338,7 +340,7 @@ def test_account_confirm_with_authelia_starts_like_a_sign_in(tmp_path: Path, mon
         lambda _issuer: {"authorization_endpoint": "https://auth.example.com/authorize"},
     )
 
-    launch = client.get("/account/confirm/external/authelia", follow_redirects=False)
+    launch = client.get(_confirm_link(client.get("/account/confirm")), follow_redirects=False)
 
     assert launch.status_code == 200
     address = urlsplit(_next_page(launch))
