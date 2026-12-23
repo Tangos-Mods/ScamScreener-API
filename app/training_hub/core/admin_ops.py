@@ -36,6 +36,13 @@ ADMIN_CASE_LIST_LIMIT = 200
 ADMIN_RUN_LIST_LIMIT = 50
 ADMIN_AUDIT_LOG_LIST_LIMIT = 200
 
+# What the case list shows of the chat of a waiting case.
+_LISTED_MESSAGE_LIMIT = 3
+_LISTED_MESSAGE_MAX_LENGTH = 200
+# Cases of the mod are far smaller than this. Bigger ones would slow down the whole list.
+_LISTED_CASE_MAX_LENGTH = 50_000
+_LISTED_CASE_MAX_MESSAGES = 200
+
 
 def _short_admin_case_id(case_id: str) -> str:
     candidate = str(case_id or "").strip()
@@ -174,13 +181,73 @@ def _admin_cases(
                     f"SELECT COUNT(*) FROM training_cases c WHERE {where_clause}", tuple(params)
                 ).fetchone()[0]
             )
+        chats = _listed_chats(connection, [int(row["id"]) for row in rows if row["status"] == "submitted"])
     cases: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row)
+        item["chat"] = chats.get(int(row["id"]))
         item["display_case_id"] = _short_admin_case_id(str(row["case_id"] or ""))
         item["mod_version"] = _admin_case_mod_version(str(row["source_user_agent"] or ""))
         cases.append(item)
     return cases, total
+
+
+def _listed_chats(connection, case_db_ids: list[int]) -> dict[int, dict[str, Any]]:
+    """Return the messages that decide about each case. Cases without a chat that fits into the list are missing."""
+    if not case_db_ids:
+        return {}
+    rows = connection.execute(
+        f"""
+        SELECT id, payload_json FROM training_cases
+        WHERE id IN ({", ".join("?" for _ in case_db_ids)}) AND LENGTH(payload_json) <= ?
+        """,
+        (*case_db_ids, _LISTED_CASE_MAX_LENGTH),
+    ).fetchall()
+    chats = {int(row["id"]): _listed_chat(_json_for_page(str(row["payload_json"]))) for row in rows}
+    return {case_db_id: chat for case_db_id, chat in chats.items() if chat is not None}
+
+
+def _listed_chat(payload: Any) -> dict[str, Any] | None:
+    raw_messages = _nested_object(payload, "caseData").get("messages")
+    if not isinstance(raw_messages, list) or len(raw_messages) > _LISTED_CASE_MAX_MESSAGES:
+        return None
+    context_stage = _nested_object(payload, "supervision", "contextStage")
+    texts: dict[str, list[str]] = {}
+    for message in _normalize_case_messages(
+        raw_messages,
+        signal_message_indices=_normalize_int_list(context_stage.get("signalMessageIndices")),
+        context_message_indices=_normalize_int_list(context_stage.get("contextMessageIndices")),
+        excluded_message_indices=_normalize_int_list(context_stage.get("excludedMessageIndices")),
+    ):
+        if message["text"]:
+            # "signal" is always the last one
+            tones = ["", *(classification["tone"] for classification in message["classifications"])]
+            texts.setdefault(tones[-1], []).append(message["text"])
+    listed = (texts.get("signal") or texts.get("context") or texts.get("") or [])[:_LISTED_MESSAGE_LIMIT]
+    if not listed:
+        return None
+    return {
+        "texts": [
+            text if len(text) <= _LISTED_MESSAGE_MAX_LENGTH else text[: _LISTED_MESSAGE_MAX_LENGTH - 1] + "…"
+            for text in listed
+        ],
+        "more": len(raw_messages) - len(listed),
+    }
+
+
+def _json_for_page(text: str) -> Any:
+    """Read stored JSON for a page. None when it is not readable."""
+    try:
+        # A cut emoji is legal in JSON, but a page that contains one cannot be sent.
+        return json.loads(json.dumps(json.loads(text), ensure_ascii=False).encode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _nested_object(value: Any, *keys: str) -> dict[str, Any]:
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else {}
 
 
 def _case_text_search_patterns(text: str) -> list[str]:
@@ -226,26 +293,11 @@ def _admin_case_detail(database_path: Path, case_db_id: int) -> dict[str, Any] |
     if row is None or str(row["content_deleted_at"] or "").strip():
         return None
 
-    payload_text = str(row["payload_json"] or "{}")
-    try:
-        payload_obj = json.loads(payload_text)
-    except json.JSONDecodeError:
-        payload_obj = {}
-    if not isinstance(payload_obj, dict):
-        payload_obj = {}
+    payload_obj = _nested_object(_json_for_page(str(row["payload_json"])))
 
-    case_data = payload_obj.get("caseData", {})
-    if not isinstance(case_data, dict):
-        case_data = {}
-    observed = payload_obj.get("observedPipeline", {})
-    if not isinstance(observed, dict):
-        observed = {}
-    supervision = payload_obj.get("supervision", {})
-    if not isinstance(supervision, dict):
-        supervision = {}
-    context_stage = supervision.get("contextStage", {})
-    if not isinstance(context_stage, dict):
-        context_stage = {}
+    case_data = _nested_object(payload_obj, "caseData")
+    observed = _nested_object(payload_obj, "observedPipeline")
+    context_stage = _nested_object(payload_obj, "supervision", "contextStage")
 
     signal_message_indices = _normalize_int_list(context_stage.get("signalMessageIndices", []))
     context_message_indices = _normalize_int_list(context_stage.get("contextMessageIndices", []))
@@ -260,10 +312,7 @@ def _admin_case_detail(database_path: Path, case_db_id: int) -> dict[str, Any] |
     stage_results = _normalize_stage_results(observed.get("stageResults", []))
     signal_tags = _normalize_str_list(case_data.get("caseSignalTagIds", []))
 
-    try:
-        db_tags = json.loads(str(row["tag_ids_json"] or "[]"))
-    except json.JSONDecodeError:
-        db_tags = []
+    db_tags = _json_for_page(str(row["tag_ids_json"]))
     if isinstance(db_tags, list):
         for value in db_tags:
             normalized = str(value).strip()
@@ -337,7 +386,7 @@ def _normalize_case_messages(
         else:
             index_value = index
             role = "message"
-            text_value = str(item)
+            text_value = "" if item is None else str(item)
 
         normalized_index = _coerce_int(index_value)
         messages.append(
@@ -385,10 +434,10 @@ def _normalize_int_list(value: Any) -> list[int]:
         return []
     out: list[int] = []
     for item in value:
-        try:
-            out.append(int(item))
-        except (TypeError, ValueError, OverflowError):
-            continue
+        number = _coerce_int(item)
+        # The mod counts its messages with 32 bits
+        if number is not None and abs(number) < 2**31:
+            out.append(number)
     return out
 
 
@@ -544,6 +593,43 @@ def _update_training_case_status(
     return sqlite3.run_in_transaction(database_path, _update)
 
 
+def _approve_training_cases(database_path: Path, listed: dict[int, str]) -> tuple[list[int], int]:
+    """Approve waiting cases together. Return the approved ones and the number of those that were left out.
+
+    ``listed`` has the date of the last update that the list showed for each case. A case with a later one may
+    have another chat by now, so nobody has judged it yet. It is left out, like those that somebody rejected or
+    deleted in the meantime.
+    """
+
+    def _approve(connection) -> tuple[list[int], int]:
+        rows = connection.execute(
+            f"""
+            SELECT id, status, updated_at FROM training_cases
+            WHERE id IN ({", ".join("?" for _ in listed)})
+            ORDER BY id
+            FOR UPDATE
+            """,
+            tuple(listed),
+        ).fetchall()
+        waiting = [
+            int(row["id"])
+            for row in rows
+            if row["status"] == "submitted" and str(row["updated_at"]) == listed[int(row["id"])]
+        ]
+        if waiting:
+            connection.execute(
+                f"""
+                UPDATE training_cases SET status = 'approved', updated_at = ?
+                WHERE id IN ({", ".join("?" for _ in waiting)})
+                """,
+                (_now_utc_iso(), *waiting),
+            )
+        already_approved = sum(row["status"] == "approved" for row in rows)
+        return waiting, len(listed) - len(waiting) - already_approved
+
+    return sqlite3.run_in_transaction(database_path, _approve)
+
+
 def _update_training_case_label(
     database_path: Path,
     case_db_id: int,
@@ -670,8 +756,9 @@ def _create_audit_log(
     source_ip: str = "",
     user_agent: str = "",
 ) -> None:
-    with sqlite3.connect(database_path) as connection:
-        _insert_audit_log(
+    sqlite3.run_in_transaction(
+        database_path,
+        lambda connection: _insert_audit_log(
             connection,
             actor_user_id=actor_user_id,
             action=action,
@@ -680,8 +767,8 @@ def _create_audit_log(
             details=details,
             source_ip=source_ip,
             user_agent=user_agent,
-        )
-        connection.commit()
+        ),
+    )
 
 
 def _insert_audit_log(

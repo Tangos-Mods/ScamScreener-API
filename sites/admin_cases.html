@@ -62,9 +62,15 @@
         </div>
     </div>
     {% if cases %}
-        <table class="list">
+        {% set selectable = cases|selectattr("chat")|list|length > 0 %}
+        <table class="list cases">
             <thead>
             <tr>
+                {% if selectable %}
+                    <th scope="col" class="pick" aria-label="Select">
+                        <label hidden><input type="checkbox" autocomplete="off" aria-label="Select all cases that wait in this list" data-select-all></label>
+                    </th>
+                {% endif %}
                 {{ sort_head("id", "ID", "wide-only") }}
                 {{ sort_head("case_id", "Case") }}
                 {{ sort_head("status", "Status") }}
@@ -75,9 +81,14 @@
                 <th scope="col" class="num wide-only">Delete</th>
             </tr>
             </thead>
-            <tbody>
             {% for row in cases %}
+                <tbody>
                 <tr>
+                    {% if selectable %}
+                        <td class="pick">
+                            {% if row.chat %}<label><input type="checkbox" name="cases" value="{{ row.id }} {{ row.updated_at }}" form="approve" id="pick-{{ row.id }}" autocomplete="off" aria-label="Select case {{ row.display_case_id }}" aria-describedby="chat-{{ row.id }}"></label>{% endif %}
+                        </td>
+                    {% endif %}
                     <td class="wide-only muted">{{ row.id }}</td>
                     <th scope="row" class="nowrap"><a href="{{ case_href(row.id) }}">{{ row.display_case_id }}</a><span class="narrow-only sub">{{ row.updated_at|day_time }}</span></th>
                     <td>{{ ui.status_chip(row.status) }}<span class="narrow-only">{{ ui.label_chip(row.label) }}</span></td>
@@ -87,9 +98,35 @@
                     <td class="wide-only roomy-only wrap muted">{{ row.mod_version }}</td>
                     <td class="wide-only ask-cell">{{ ui.ask("Delete case " ~ row.display_case_id|truncate(24, true, "…", 0), case_href(row.id, "/delete"), csrf_token) }}</td>
                 </tr>
+                {% if row.status == "submitted" %}
+                    <tr class="chat-row">
+                        {% if selectable %}<td class="pick"></td>{% endif %}
+                        <td colspan="8">
+                            {% if row.chat %}
+                                <label class="case-chat" id="chat-{{ row.id }}" for="pick-{{ row.id }}">
+                                    {% for text in row.chat.texts %}<q>{{ text }}</q>
+                                    {% endfor %}
+                                    {% if row.chat.more %}<span class="nowrap muted">+ {{ ui.amount(row.chat.more, "more message") }}</span>{% endif %}
+                                </label>
+                            {% else %}
+                                <span class="muted">Open this case to review it.</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% endif %}
+                </tbody>
             {% endfor %}
-            </tbody>
         </table>
+        {% if selectable %}
+            <div class="approve">
+                <p role="status" data-selected>Select cases to approve several at once.</p>
+                {% call ui.ask_first("Approve selected", case_href("approve"), csrf_token, button="Approve them", keep="Not yet", tone="green", form_id="approve") %}
+                    {# Enter in a check box presses the first button of the form. This one does nothing, so that nobody skips the question. #}
+                    <button type="submit" formmethod="dialog" class="visually-hidden" tabindex="-1" aria-hidden="true"></button>
+                    <p><strong>Approve the selected cases?</strong> Only approved cases go into a training bundle. You can still delete an approved case, but no longer reject it.</p>
+                {% endcall %}
+            </div>
+        {% endif %}
     {% else %}
         <div class="empty">
             <p>

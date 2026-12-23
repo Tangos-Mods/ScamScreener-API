@@ -11,11 +11,12 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.training_hub.core import account_ops, upload_workflow
+from app.training_hub.core import account_ops, admin_ops, upload_workflow
 from app.training_hub.core.account_ops import _delete_user_upload
 from app.training_hub.core.admin_ops import (
     _admin_case_detail,
     _admin_cases,
+    _approve_training_cases,
     _delete_rejected_training_case_content,
     _delete_training_case,
     _update_training_case_label,
@@ -511,6 +512,164 @@ def test_approving_and_rejecting_at_once_has_one_winner(hub: Hub) -> None:
             assert sorted(executor.map(_decide, ("approved", "rejected"))) == [False, True]
 
 
+def _as_listed(hub: Hub, *case_ids: str) -> dict[int, str]:
+    """What the list of cases knows about these cases right now."""
+    return {int(case["id"]): case["updated_at"] for case in (_case(hub, case_id) for case_id in case_ids)}
+
+
+def test_several_cases_can_be_approved_at_once(hub: Hub) -> None:
+    owner = hub.add_user("owner", admin=True)
+    _upload(hub, *[case_payload(f"case-{index}") for index in range(4)])
+    listed = _as_listed(hub, "case-0", "case-2")
+
+    assert _approve_training_cases(hub.settings.database_path, listed) == (list(listed), 0)
+
+    assert _bundled_cases(hub, owner) == ["case-0", "case-2"]
+    assert _case(hub, "case-1")["status"] == "submitted"
+    assert _case(hub, "case-0")["updated_at"] > listed[int(_case(hub, "case-0")["id"])]
+
+
+def test_a_case_that_was_updated_after_it_was_listed_is_not_approved(hub: Hub) -> None:
+    _upload(hub, case_payload("case-1"), case_payload("case-2"))
+    listed = _as_listed(hub, "case-1", "case-2")
+    _upload(hub, case_payload("case-1", "a chat that no admin has seen"))
+
+    assert _approve_training_cases(hub.settings.database_path, listed) == ([int(_case(hub, "case-2")["id"])], 1)
+
+    assert _case(hub, "case-1")["status"] == "submitted"
+
+
+def test_cases_that_were_only_sent_again_are_approved(hub: Hub) -> None:
+    _upload(hub, case_payload("case-1"), case_payload("case-2"))
+    listed = _as_listed(hub, "case-1", "case-2")
+    _upload(hub, case_payload("case-1"), case_payload("case-2"), case_payload("case-3"))
+
+    assert _approve_training_cases(hub.settings.database_path, listed) == (list(listed), 0)
+
+
+@pytest.mark.parametrize(("newer", "expected"), [("same chat", "approved"), ("another chat", "submitted")])
+def test_deleting_an_upload_only_stops_the_approval_if_the_chat_changes(hub: Hub, newer: str, expected: str) -> None:
+    alice = hub.add_user("alice")
+    _upload(hub, case_payload("case-1", "same chat"), user_id=alice)
+    upload = _upload(hub, case_payload("case-1", newer), case_payload("case-2"), user_id=alice)
+    listed = _as_listed(hub, "case-1")
+
+    _delete_user_upload(hub.settings, alice, int(upload["upload_id"]))
+    _approve_training_cases(hub.settings.database_path, listed)
+
+    assert _case(hub, "case-1")["status"] == expected
+
+
+def test_cases_that_no_longer_wait_are_not_approved_together_with_others(hub: Hub) -> None:
+    names = ("waiting", "approved", "rejected", "emptied", "deleted")
+    _upload(hub, *[case_payload(name) for name in names])
+    listed = _as_listed(hub, *names)
+    _review(hub, "emptied", status="rejected")
+    _delete_rejected_training_case_content(hub.settings.database_path)
+    _review(hub, "approved", status="approved")
+    _review(hub, "rejected", status="rejected")
+    _delete_training_case(hub.settings.database_path, int(_case(hub, "deleted")["id"]))
+    others = "SELECT * FROM training_cases WHERE case_id <> 'waiting' ORDER BY id"
+    before = hub.rows(others)
+
+    approved, left_out = _approve_training_cases(hub.settings.database_path, listed)
+
+    assert approved == [int(_case(hub, "waiting")["id"])]
+    assert left_out == 3
+    assert _approve_training_cases(hub.settings.database_path, _as_listed(hub, "rejected", "emptied")) == ([], 2)
+    assert hub.rows(others) == before
+    # Sending the same form twice is no reason to look at the cases again.
+    assert _approve_training_cases(hub.settings.database_path, _as_listed(hub, "waiting", "approved")) == ([], 0)
+
+
+def test_a_chat_that_changes_while_cases_are_approved_is_not_approved(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    _upload(hub, case_payload("case-1", "seen"), case_payload("case-2"))
+    listed = _as_listed(hub, "case-1", "case-2")
+    in_between = threading.Thread(target=lambda: _upload(hub, case_payload("case-1", "not seen")))
+    original = admin_ops._now_utc_iso
+
+    def _then_upload() -> str:
+        if not in_between.ident:
+            in_between.start()
+            in_between.join(timeout=0.5)  # The upload has to wait until the checked cases are approved.
+        return original()
+
+    monkeypatch.setattr(admin_ops, "_now_utc_iso", _then_upload)
+    _approve_training_cases(hub.settings.database_path, listed)
+    in_between.join()
+
+    assert (_case(hub, "case-1")["status"], _case(hub, "case-2")["status"]) == ("submitted", "approved")
+
+
+def _chat(case_id: str, *texts: str, **indices: list[int]) -> dict:
+    case = case_payload(case_id)
+    case["caseData"]["messages"] = [{"index": index, "text": text} for index, text in enumerate(texts)]
+    case["supervision"] = {"contextStage": {f"{role}MessageIndices": listed for role, listed in indices.items()}}
+    return case
+
+
+@pytest.mark.parametrize(
+    ("roles", "expected"),
+    [
+        ({"signal": [2, 3], "context": [0, 1]}, {"texts": ["add me on discord", "hurry"], "more": 3}),
+        ({"context": [1], "excluded": [0]}, {"texts": ["free coins"], "more": 4}),
+        ({"excluded": [0]}, {"texts": ["free coins", "add me on discord", "hurry"], "more": 2}),
+        ({}, {"texts": ["hello", "free coins", "add me on discord"], "more": 2}),
+        ({"excluded": [0, 1, 2, 3, 4]}, None),
+    ],
+)
+def test_the_list_shows_the_messages_that_decide_about_a_waiting_case(hub: Hub, roles: dict, expected: dict) -> None:
+    _upload(hub, _chat("case-1", "hello", "free coins", "add me on discord", "hurry", "bye", **roles))
+
+    ((case,), _) = _admin_cases(hub.settings.database_path)
+
+    assert case["chat"] == expected
+
+
+def test_the_list_cuts_long_messages(hub: Hub) -> None:
+    _upload(hub, _chat("case-1", "a" * 300), _chat("case-2", "b" * 200))
+
+    chats = {case["case_id"]: case["chat"]["texts"] for case in _admin_cases(hub.settings.database_path)[0]}
+
+    assert chats == {"case-1": ["a" * 199 + "…"], "case-2": ["b" * 200]}
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "not json",
+        "[]",
+        "{}",
+        '{"caseData": 1, "supervision": []}',
+        '{"caseData": {"messages": 5}}',
+        '{"caseData": {"messages": [{"text": "  "}, null, ""]}}',
+        "[" * 20_000,
+        json.dumps(_chat("case-1", "hello", "x" * 50_000)),
+        json.dumps(_chat("case-1", *["hello"] * 201)),
+    ],
+    ids=["broken", "list", "empty", "wrong types", "a number", "no text", "too deep", "too long", "too many messages"],
+)
+def test_the_list_opens_although_a_chat_cannot_be_shown(hub: Hub, stored: str) -> None:
+    _upload(hub, case_payload("case-1"), case_payload("case-2"))
+    hub.execute("UPDATE training_cases SET payload_json = ? WHERE case_id = 'case-1'", (stored,))
+
+    cases, _ = _admin_cases(hub.settings.database_path)
+
+    assert {case["case_id"]: case["chat"] is not None for case in cases} == {"case-1": False, "case-2": True}
+    # The list sends the admin to the page of the case instead.
+    assert _admin_case_detail(hub.settings.database_path, int(_case(hub, "case-1")["id"])) is not None
+
+
+@pytest.mark.parametrize("status", ["approved", "rejected"])
+def test_the_list_does_not_load_the_chat_of_reviewed_cases(hub: Hub, status: str) -> None:
+    _upload(hub, case_payload("case-1"))
+    _review(hub, "case-1", status=status)
+
+    ((case,), _) = _admin_cases(hub.settings.database_path)
+
+    assert case["chat"] is None
+
+
 def test_uploads_during_a_cleanup_do_not_restore_deleted_content(hub: Hub) -> None:
     cases = [case_payload(f"case-{index}") for index in range(60)]
     _upload(hub, *cases)
@@ -538,7 +697,7 @@ def test_uploads_during_a_cleanup_do_not_restore_deleted_content(hub: Hub) -> No
 def test_a_case_with_numbers_out_of_range_can_still_be_opened(hub: Hub) -> None:
     payload = case_payload("case-1")
     _upload(hub, payload)
-    stored = json.dumps(payload)[:-1] + ', "supervision": {"contextStage": {"signalMessageIndices": [1e999, 3]}}}'
+    stored = json.dumps(payload)[:-1] + ', "supervision": {"contextStage": {"signalMessageIndices": [1e999, 2147483648, 3]}}}'
     hub.execute("UPDATE training_cases SET payload_json = ?", (stored,))
 
     detail = _admin_case_detail(hub.settings.database_path, int(_case(hub, "case-1")["id"]))

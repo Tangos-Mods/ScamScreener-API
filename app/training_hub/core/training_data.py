@@ -335,10 +335,10 @@ def _ingest_cases_from_upload(
         if unchanged_ids:
             connection.execute(
                 f"""
-                UPDATE training_cases SET updated_at = ?, source_upload_id = ?
+                UPDATE training_cases SET source_upload_id = ?
                 WHERE id IN ({", ".join("?" for _ in unchanged_ids)})
                 """,
-                (now, upload_id, *unchanged_ids),
+                (upload_id, *unchanged_ids),
             )
 
     return inserted, known, skipped_rejected

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from typing import Annotated
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import StringConstraints
 
+from ..core.admin_ops import ADMIN_CASE_LIST_LIMIT
 from ..core.hub_core import (
     _admin_case_detail,
+    _approve_training_cases,
     _case_list_query,
     _create_audit_log,
     _delete_training_case,
@@ -18,6 +22,9 @@ from ..core.hub_core import (
 )
 from ..config.settings import TrainingHubSettings
 from .public_utils import RowId, request_meta as _request_meta, require_admin as _require_admin
+
+# A case that was selected in the list: its row ID and the date of the last update that the list showed.
+ListedCase = Annotated[str, StringConstraints(pattern=r"^[0-9]{1,18} .{0,40}$")]
 
 
 def _back(request: Request, path: str, **message: str) -> RedirectResponse:
@@ -47,6 +54,48 @@ def register_admin_case_routes(app: FastAPI, settings: TrainingHubSettings) -> N
             "error": error,
         }
         return app.state.templates.TemplateResponse(request, "case_detail.html", context)
+
+    @app.post("/admin/cases/approve", response_class=HTMLResponse)
+    async def admin_approve_cases(
+        request: Request,
+        cases: list[ListedCase] = Form(default=[], max_length=ADMIN_CASE_LIST_LIMIT),
+        csrf_token: str = Form(...),
+    ):
+        user, redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
+        _validate_csrf_token(request, csrf_token)
+
+        if not cases:
+            return _back(request, "/admin/cases", error="Select the cases first, then approve them.")
+
+        listed = {int(case_db_id): updated_at for case_db_id, _, updated_at in (case.partition(" ") for case in cases)}
+        approved, left_out = await run_in_threadpool(_approve_training_cases, settings.database_path, listed)
+
+        message = {}
+        if approved:
+            amount = "1 case" if len(approved) == 1 else f"{len(approved)} cases"
+            source_ip, user_agent = _request_meta(request, settings)
+            await run_in_threadpool(
+                _create_audit_log,
+                settings.database_path,
+                actor_user_id=int(user["id"]),
+                action="case.approved",
+                target_type="case",
+                details=f"Approved {amount} in the case list (ID {', '.join(map(str, approved))}).",
+                source_ip=source_ip,
+                user_agent=user_agent,
+            )
+            message["notice"] = f"Approved {amount}."
+        elif not left_out:
+            message["notice"] = "Everything you selected is approved."
+        if left_out == 1:
+            message["error"] = "1 case was left out, because it was changed, rejected or deleted in the meantime."
+        elif left_out:
+            message["error"] = (
+                f"{left_out} cases were left out, because they were changed, rejected or deleted in the meantime."
+            )
+        return _back(request, "/admin/cases", **message)
 
     @app.post("/admin/cases/{case_db_id}/status", response_class=HTMLResponse)
     async def admin_update_case_status(

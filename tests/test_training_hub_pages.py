@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import replace
 from pathlib import Path
+from sqlite3 import OperationalError
 
 import pytest
 from fastapi.testclient import TestClient
@@ -331,6 +332,226 @@ def test_case_list_says_how_many_cases_match(admin: TestClient, monkeypatch: pyt
     everything = _text(admin.get("/admin/cases").text)
     assert "The first 2 of 3 cases are listed. Sort, search or filter to see others." in everything
     assert "2 cases" in _text(re.search(r'<p class="list-end".*?</p>', admin.get("/admin/cases?filter=coins").text)[0])
+
+
+def _check_boxes(page: str) -> dict[str, str]:
+    """The name and the value of every case that can be selected in the list."""
+    boxes = [dict(re.findall(r'([a-z-]+)="([^"]*)"', box)) for box in re.findall(r'<input type="checkbox"[^>]*>', page)]
+    return {box["aria-label"].removeprefix("Select case "): box["value"] for box in boxes if box.get("name") == "cases"}
+
+
+def _approve_selected(client: TestClient, page: str, *names: str):
+    (form,) = _forms(page, "/admin/cases/approve")
+    fields = {**_hidden_fields(form), "cases": [_check_boxes(page)[name] for name in names]}
+    return client.post(_action(form), data=fields)
+
+
+def test_several_waiting_cases_can_be_approved_from_the_list(settings: TrainingHubSettings, admin: TestClient) -> None:
+    _upload(admin, *[_case(f"case-{name}", "free coins") for name in "abcd"], _case("case-e", "free coins", "safe"))
+    _set_case_status(settings, "case-d", "approved")
+    address = "/admin/cases?label=risk&filter=coins&sort_by=case_id&sort_dir=asc"
+    page = admin.get(address).text
+    assert _listed_cases(page) == ["case-a", "case-b", "case-c", "case-d"]
+    assert list(_check_boxes(page)) == ["case-a", "case-b", "case-c"]
+
+    response = _approve_selected(admin, page, "case-a", "case-c")
+
+    assert response.status_code == 303
+    assert response.headers["location"] == f"{address}&notice=Approved+2+cases."
+    page = admin.get(response.headers["location"]).text
+    assert _listed_cases(page) == ["case-a", "case-b", "case-c", "case-d"]
+    assert list(_check_boxes(page)) == ["case-b"]
+    entry = dict(_admin_audit_logs(settings.database_path)[0])
+    assert (entry["action"], entry["actor_username"]) == ("case.approved", "boss")
+    assert entry["details"] == "Approved 2 cases in the case list (ID 1, 3)."
+
+
+def test_a_busy_database_does_not_cost_the_audit_entry(
+    settings: TrainingHubSettings, admin: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _upload(admin, _case("case-a", "hello"))
+    page = admin.get("/admin/cases").text
+    original, conflicts = admin_ops._insert_audit_log, [OperationalError("database is locked")]
+
+    def _insert(*args: object, **fields: object) -> None:
+        if conflicts:
+            raise conflicts.pop()
+        original(*args, **fields)
+
+    monkeypatch.setattr(admin_ops, "_insert_audit_log", _insert)
+    response = _approve_selected(admin, page, "case-a")
+
+    assert response.status_code == 303
+    assert _admin_audit_logs(settings.database_path)[0]["details"] == "Approved 1 case in the case list (ID 1)."
+
+
+def test_a_full_list_can_be_approved_at_once(settings: TrainingHubSettings, admin: TestClient) -> None:
+    names = [f"case-{number}" for number in range(admin_ops.ADMIN_CASE_LIST_LIMIT)]
+    _upload(admin, *[_case(name, "hello") for name in names])
+
+    _approve_selected(admin, admin.get("/admin/cases").text, *names)
+
+    assert set(_case_statuses(settings).values()) == {"approved"}
+
+
+def test_a_check_box_only_submits_with_the_question_and_forgets_its_state(admin: TestClient) -> None:
+    _upload(admin, _case("case-a", "hello"))
+
+    page = admin.get("/admin/cases").text
+
+    (form,) = _forms(page, "/admin/cases/approve")
+    (box,) = re.findall(r'<input type="checkbox" name="cases"[^>]*>', page)
+    assert f'form="{re.search(r' id="([^"]+)"', form)[1]}"' in box
+    # Enter in a check box presses the first button of the form, even while the question is closed.
+    assert 'formmethod="dialog"' in re.search(r"<button[^>]*>", form)[0]
+    # A browser that fills in the old state of a reloaded list could select another case.
+    assert 'autocomplete="off"' in box
+
+
+def test_a_click_on_a_chat_selects_its_own_case(admin: TestClient) -> None:
+    _upload(admin, _case("case-a", "one"), _case("case-b", "two"))
+
+    page = admin.get("/admin/cases").text
+
+    boxes = re.findall(r'<input type="checkbox" name="cases"[^>]* id="([^"]+)"[^>]* aria-describedby="([^"]+)">', page)
+    chats = re.findall(r'<label class="case-chat" id="([^"]+)" for="([^"]+)">', page)
+    assert len(set(boxes)) == 2
+    assert boxes == [(box, chat) for chat, box in chats]
+
+
+def test_the_case_list_has_everything_the_script_looks_for(admin: TestClient) -> None:
+    _upload(admin, _case("case-a", "hello"))
+    script = (SITES.parent / "js" / "hub.js").read_text(encoding="utf-8")
+
+    page = admin.get("/admin/cases").text
+
+    for hook in ('getElementById("approve")', '"[data-selected]"', '"[data-select-all]"', '".list"', '".case-chat"'):
+        assert hook in script
+    assert re.search(r'<details class="ask [^>]*>\s*<summary[^>]*>[^<]*</summary>\s*<form id="approve"', page)
+    assert page.count(" data-selected>") == page.count('<table class="list') == 1
+    # The script shows this check box, because it does nothing without it.
+    assert re.search(r"<label hidden><input [^>]* data-select-all></label>", page)
+
+
+@pytest.mark.parametrize("status", ["approved", "rejected"])
+def test_a_list_without_waiting_cases_has_nothing_to_select(
+    settings: TrainingHubSettings, admin: TestClient, status: str
+) -> None:
+    _upload(admin, _case("case-a", "hello"), _case("case-b", "hello"))
+    _set_case_status(settings, "case-a", status)
+
+    page = admin.get(f"/admin/cases?status={status}").text
+
+    assert _listed_cases(page) == ["case-a"]
+    assert "checkbox" not in page
+    assert _forms(page, "/admin/cases/approve") == []
+
+
+def test_approving_without_a_selection_changes_nothing(settings: TrainingHubSettings, admin: TestClient) -> None:
+    _upload(admin, _case("case-a", "hello"))
+
+    response = _approve_selected(admin, admin.get("/admin/cases").text)
+
+    assert "Select the cases first" in _text(admin.get(response.headers["location"]).text)
+    assert _case_statuses(settings) == {"case-a": "submitted"}
+    assert _admin_audit_logs(settings.database_path)[0]["action"] != "case.approved"
+
+
+def test_a_case_that_was_updated_in_the_meantime_is_left_out(settings: TrainingHubSettings, admin: TestClient) -> None:
+    _upload(admin, _case("case-a", "one"), _case("case-b", "two"), _case("case-c", "three"))
+    page = admin.get("/admin/cases").text
+    _upload(admin, _case("case-a", "a chat that nobody has seen"), _case("case-b", "two"))
+
+    response = _approve_selected(admin, page, "case-a", "case-b", "case-c")
+
+    page = _text(admin.get(response.headers["location"]).text)
+    assert "Approved 2 cases." in page
+    assert "1 case was left out, because it was changed, rejected or deleted in the meantime." in page
+    assert _case_statuses(settings) == {"case-a": "submitted", "case-b": "approved", "case-c": "approved"}
+
+
+def test_the_admin_is_told_how_many_cases_were_left_out(admin: TestClient) -> None:
+    _upload(admin, _case("case-a", "one"), _case("case-b", "two"))
+    page = admin.get("/admin/cases").text
+    _upload(admin, _case("case-a", "one, changed"), _case("case-b", "two, changed"))
+
+    response = _approve_selected(admin, page, "case-a", "case-b")
+
+    page = _text(admin.get(response.headers["location"]).text)
+    assert "2 cases were left out, because they were changed, rejected or deleted in the meantime." in page
+    assert "notice=" not in response.headers["location"]
+
+
+def test_approving_the_same_selection_twice_is_no_mistake(settings: TrainingHubSettings, admin: TestClient) -> None:
+    _upload(admin, _case("case-a", "one"), _case("case-b", "two"))
+    page = admin.get("/admin/cases").text
+    _approve_selected(admin, page, "case-a", "case-b")
+    entries = len(_admin_audit_logs(settings.database_path))
+
+    page = admin.get(_approve_selected(admin, page, "case-a", "case-b").headers["location"]).text
+
+    assert "Everything you selected is approved." in page
+    assert "notice-error" not in page
+    assert len(_admin_audit_logs(settings.database_path)) == entries
+
+
+@pytest.mark.parametrize(
+    "cases",
+    [["1"], ["case-a"], ["-1 2026-01-01T00:00:00Z"], [f"{2**63} 2026-01-01T00:00:00Z"], ["1 2026"] * 201],
+    ids=["no date", "no number", "negative", "too large", "too many"],
+)
+def test_a_selection_that_the_list_cannot_send_is_refused(
+    settings: TrainingHubSettings, admin: TestClient, cases: list[str]
+) -> None:
+    _upload(admin, _case("case-a", "hello"))
+
+    assert _post(admin, "/admin/cases/approve", cases=cases).status_code == 422
+
+    assert _case_statuses(settings) == {"case-a": "submitted"}
+
+
+def test_only_admins_with_a_valid_form_approve_cases(
+    settings: TrainingHubSettings, admin: TestClient, member: TestClient, visitor: TestClient
+) -> None:
+    _upload(admin, _case("case-a", "hello"))
+    fields = {"cases": _check_boxes(admin.get("/admin/cases").text)["case-a"]}
+    visitor.get("/login")
+
+    assert _post(member, "/admin/cases/approve", **fields).status_code == 403
+    assert _post(visitor, "/admin/cases/approve", **fields).headers["location"].startswith("/login")
+    assert admin.post("/admin/cases/approve", data={"csrf_token": "wrong", **fields}).status_code == 403
+    assert _case_statuses(settings) == {"case-a": "submitted"}
+
+
+def test_the_list_shows_the_chat_of_waiting_cases_as_text(settings: TrainingHubSettings, admin: TestClient) -> None:
+    case = _case("case-a", "")
+    case["caseData"]["messages"] = [{"text": text} for text in ("<b>free</b> coins", "two", "three", "four", "five")]
+    _upload(admin, case, _case("case-b", "already read"), _case("case-c", " "))
+    _set_case_status(settings, "case-b", "approved")
+
+    page = admin.get("/admin/cases").text
+
+    assert "<q>&lt;b&gt;free&lt;/b&gt; coins</q>" in page
+    assert "+ 2 more messages" in _text(page)
+    assert "already read" not in page
+    assert list(_check_boxes(page)) == ["case-a"]
+    assert page.count("Open this case to review it.") == 1
+
+
+def test_a_cut_emoji_does_not_break_the_case_pages(admin: TestClient) -> None:
+    case = _case("case-a", "")
+    case["caseData"]["messages"] = [{"index": "0 \ud83d", "text": "free coins \ud83d"}]
+    case["caseData"]["caseSignalTagIds"] = ["tag \ud83d"]
+    case["observedPipeline"]["stageResults"] = [{"stageId": "stage.rule", "reason": "says \ud83d"}]
+    _upload(admin, case, _case("case-b", "whole emoji \U0001f600"))
+
+    page = admin.get("/admin/cases").text
+
+    assert "<q>free coins ?</q>" in page
+    assert "<q>whole emoji \U0001f600</q>" in page
+    detail = admin.get("/admin/cases/1").text
+    assert "free coins ?" in detail
+    assert "says ?" in detail
 
 
 def test_case_list_offers_the_order_as_links(admin: TestClient) -> None:
@@ -747,6 +968,11 @@ def _set_case_status(settings: TrainingHubSettings, case_id: str, status: str) -
     with sqlite3.connect(settings.database_path) as connection:
         connection.execute("UPDATE training_cases SET status = ? WHERE case_id = ?", (status, case_id))
         connection.commit()
+
+
+def _case_statuses(settings: TrainingHubSettings) -> dict[str, str]:
+    with sqlite3.connect(settings.database_path) as connection:
+        return dict(tuple(row) for row in connection.execute("SELECT case_id, status FROM training_cases").fetchall())
 
 
 def _log_action(settings: TrainingHubSettings, action: str, times: int) -> None:
