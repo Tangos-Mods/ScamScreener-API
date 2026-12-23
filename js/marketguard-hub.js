@@ -173,6 +173,7 @@
     const requestTimeoutMs = 30000;
     const typingDelayMs = 200;
     const batchSize = 50;
+    const fillStepMs = 40;
     const placeholderRows = 12;
     // After that many batches the button has to be pressed, or nobody would ever reach the footer.
     const automaticBatches = 4;
@@ -298,18 +299,20 @@
         void fillRows(0);
     }
 
-    // Works in steps, so typing and scrolling stay smooth while hundreds of rows change.
+    // Pauses between batches when it takes long, so typing and scrolling stay smooth while thousands of rows change.
     async function fillRows(first) {
         const current = items;
         const end = Math.min(rowLimit, current.length);
         sentinel.hidden = end === current.length;
         moreNote.hidden = sentinel.hidden || !observer || batchesLeft === 0;
+        let pauseAt = performance.now() + fillStepMs;
         for (let index = first; index < end; index += 1) {
-            if (index > first && index % batchSize === 0) {
+            if (index % batchSize === 0 && performance.now() > pauseAt) {
                 await new Promise((resolve) => window.setTimeout(resolve));
                 if (items !== current) {
                     return;
                 }
+                pauseAt = performance.now() + fillStepMs;
             }
             fillRow(rows[index] || addRow(), current[index]);
         }
