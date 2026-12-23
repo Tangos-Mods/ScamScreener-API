@@ -103,6 +103,7 @@ Accepted:
   "quarantinedCases": 0,
   "insertedCases": 34,
   "updatedCases": 0,
+  "skippedRejectedCases": 0,
   "sha256": "..."
 }
 ```
@@ -118,6 +119,7 @@ Fully quarantined by scrub rules:
   "quarantinedCases": 34,
   "insertedCases": 0,
   "updatedCases": 0,
+  "skippedRejectedCases": 0,
   "sha256": "..."
 }
 ```
@@ -146,15 +148,17 @@ Quota exceeded:
 }
 ```
 
+`insertedCases` counts the cases the server did not know yet, `updatedCases` the ones it already had. `skippedRejectedCases` counts cases that an admin rejected and whose content was deleted. They are not stored again.
+
 Relevant status codes:
 
 - `201`: upload accepted
 - `202`: upload stored only in quarantine because every case hit a scrub rule
 - `200`: duplicate upload for the same client ID
-- `400`: invalid UTF-8, invalid JSON, invalid schema, or missing `caseId`
+- `400`: invalid UTF-8, invalid JSON, invalid schema, missing `caseId`, or a line above the limits below. The whole upload is rejected
 - `413`: upload too large
 - `415`: invalid content type
-- `429`: upload quota exceeded
+- `429`: upload quota exceeded, or more than 12 uploads from one address within 10 minutes. The second case has a plain text body and a `Retry-After` header with the seconds to wait
 
 ## Minimal validation the server enforces
 
@@ -172,7 +176,10 @@ Validation details:
 
 - `format` must be `training_case_v2`
 - `schemaVersion` must parse to integer `2`
-- `caseId` must be present and non-empty
+- `caseId` must be a non-empty string or an integer, with at most 128 characters. IDs are compared exactly, including upper and lower case
+- one line can have at most 1,000,000 characters
+- numbers must be finite. `NaN`, `Infinity`, and numbers that do not fit into a double are rejected
+- extremely deep nesting is rejected
 
 The server accepts `schemaVersion` as an integer or a numeric string, but the mod should send it as the number `2`.
 
@@ -475,13 +482,15 @@ Use this when a value is missing in the website or admin UI.
 
 These rules affect how the mod should serialize and resend files.
 
-- Duplicate detection is based on the SHA-256 hash of the accepted upload bytes that remain after any scrub-rule quarantine filtering.
-- For the same ScamScreener account, uploading byte-identical NDJSON again returns `status=duplicate`.
-- Changing any byte changes the hash. This includes whitespace, field order, number formatting, and line order.
-- If a different client ID uploads the exact same bytes, the upload is still accepted for that client ID. It is only linked internally as a duplicate of the first upload.
+- Duplicate detection is based on the SHA-256 hash of the cases that remain after scrub-rule quarantine filtering, written in a fixed JSON notation.
+- For the same client ID, uploading the same cases again returns `status=duplicate`.
+- Whitespace between JSON tokens and blank lines do not change that hash. Field order, number formatting, and line order do.
+- If a different client ID uploads the same cases, the upload is still accepted for that client ID. It is only linked internally as a duplicate of the first upload.
 - Case updates are keyed by `caseId`.
-- Re-uploading a known `caseId` replaces the stored case summary and payload with the newest version for that `caseId`.
-- Do not include the same `caseId` multiple times in one file. Later lines can overwrite earlier lines for that case during ingestion.
+- An unchanged case keeps its review. This includes a label that an admin corrected, so sending the complete file every time is fine.
+- Changed content for a known `caseId` replaces the stored case, which then needs a new review. Only the client ID that submitted the case first can change it, or another one linked to the same account. The server keeps its version when the change comes from somebody else.
+- A file that equals an older upload of the same client ID still returns `status=duplicate`, but its cases are applied again when other uploads came in between. Taking back a change in the mod therefore reaches the server.
+- Do not include the same `caseId` multiple times in one file. Only the last line of that case counts.
 
 If you want stable duplicate behavior, serialize JSON deterministically and keep line ordering stable.
 
