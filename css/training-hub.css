@@ -1259,6 +1259,9 @@
 .stages th,
 .stages td {
     vertical-align: top;
+}
+
+.stages td {
     overflow-wrap: anywhere;
 }
 
