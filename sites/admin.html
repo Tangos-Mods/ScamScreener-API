@@ -90,9 +90,9 @@
                 <div>
                     <h3>Quarantine</h3>
                     {% if quarantine_summary.case_count %}
-                        <p>Your scrubbing rules held back {{ amount(quarantine_summary.case_count, "case") }} in {{ amount(quarantine_summary.file_count, "file") }}, {{ quarantine_summary.size_bytes|file_size }}.</p>
+                        <p>The content filter holds back {{ amount(quarantine_summary.case_count, "case") }} in {{ amount(quarantine_summary.file_count, "file") }}, {{ quarantine_summary.size_bytes|file_size }}.</p>
                     {% else %}
-                        <p>Your scrubbing rules hold back no cases right now.</p>
+                        <p>The content filter holds back no cases right now.</p>
                     {% endif %}
                 </div>
                 {% if quarantine_summary.case_count %}
@@ -105,20 +105,7 @@
                     <p>Uploads, bundles, backups and logs have a time limit. A retention run deletes what is past it.</p>
                 </div>
                 {% call ui.ask_first("Run retention", "/admin/retention/run", csrf_token, button="Delete old data") %}
-                    <p><strong>Delete everything that is past its time?</strong> Files go with their entries and cannot be brought back. Cases and the quarantine stay.</p>
-                    <dl class="rail">
-                        {% for name, days in [
-                            ("Uploads", settings.retention_uploads_days),
-                            ("Runs and bundles", settings.retention_bundles_days),
-                            ("Audit log", settings.retention_audit_logs_days),
-                            ("Backups", settings.retention_backups_days),
-                            ("Ended sessions", settings.retention_sessions_days),
-                            ("Sign-in tokens", settings.retention_password_reset_days),
-                            ("Rate limit counters", settings.retention_rate_limit_days),
-                        ] %}
-                            <div><dt>{{ name }}</dt><dd>after {{ amount(days, "day") }}</dd></div>
-                        {% endfor %}
-                    </dl>
+                    {% include "_retention_question.html" %}
                 {% endcall %}
             </li>
             <li>
@@ -137,7 +124,7 @@
         <ul class="facts">
             {{ area("Users", totals.users, "/admin/users") }}
             {{ area("Cases", totals.training_cases, "/admin/cases") }}
-            {{ area("Scrubbing rules", content_scrub_rules|length, "/admin/scrub-rules") }}
+            {{ area("Filter rules", content_scrub_rules|length, "/admin/scrub-rules") }}
             {{ area("Runs", totals.training_runs, "/admin/runs") }}
             {{ area("Audit entries", totals.audit_logs, "/admin/system") }}
         </ul>

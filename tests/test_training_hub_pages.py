@@ -853,10 +853,17 @@ def test_retention_names_the_limits_before_it_deletes(settings: TrainingHubSetti
     )
     admin = _signed_in(settings, username="boss", is_admin=True)
 
-    (form,) = _forms(admin.get("/admin/system").text, "/admin/retention/run")
-
-    limits = re.findall(r"<dd>(\d+ days?)</dd>", form)
-    assert limits == ["1 day", "22 days", "33 days", "44 days", "55 days", "66 days", "77 days"]
+    for page in ("/admin", "/admin/system"):
+        (form,) = _forms(admin.get(page).text, "/admin/retention/run")
+        assert dict(re.findall(r"<dt>([^<]+)</dt><dd>(\d+ days?)</dd>", form)) == {
+            "Uploaded files": "1 day",
+            "Training runs and bundles": "22 days",
+            "Audit log entries": "33 days",
+            "Ended sessions": "44 days",
+            "Backup files on the server": "55 days",
+            "Codes and links for signing in": "66 days",
+            "Counters for rate limits": "77 days",
+        }
     assert admin.post("/admin/retention/run", data=_hidden_fields(form)).status_code == 200
     assert _admin_audit_logs(settings.database_path)[0]["action"] == "retention.cleanup.completed"
 

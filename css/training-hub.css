@@ -483,6 +483,14 @@
     font-weight: 500;
 }
 
+.login-card .notice .icon {
+    margin-top: 2px;
+}
+
+.login-card .notice > :nth-child(2) {
+    padding: 0;
+}
+
 /* Frame of the signed-in pages: menu on the left, content on the right */
 
 .app {
@@ -617,13 +625,23 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 8px 4px 0 8px;
+    padding: 8px 12px 0 8px;
     border-top: 1px solid var(--line);
 }
 
-.side-user strong {
+/* "Sign out" moves below a name that is too long for one line */
+.side-user-name {
+    display: flex;
     flex: 1;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    column-gap: 10px;
     min-width: 0;
+}
+
+.side-user strong {
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -631,7 +649,7 @@
 
 .side-user button {
     min-height: 44px;
-    padding: 0 8px;
+    padding: 0;
     border: 0;
     background: transparent;
     color: var(--link);
@@ -682,6 +700,7 @@
 }
 
 .foot-strip {
+    margin-top: auto;
     padding-top: 6px;
     border-top: 10px solid #97dd67;
     background: #74c746;
@@ -2092,7 +2111,7 @@
         background: #fff;
     }
 
-    .outside:has(.legal) > :is(.bar, .foot),
+    .outside:has(.legal) > :is(.bar, .hills, .foot),
     .legal :is(nav, img) {
         display: none;
     }

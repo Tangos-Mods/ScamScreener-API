@@ -18,9 +18,7 @@
         {% endblock %}
     </header>
     {% block content %}{% endblock %}
-    <footer class="foot">
-        <img class="foot-hills" src="/css/img/hills.svg" alt="" width="1440" height="300">
-        {{ ui.foot() }}
-    </footer>
+    <img class="hills" src="/css/img/hills.svg" alt="" width="1440" height="300">
+    <footer class="foot">{{ ui.foot() }}</footer>
 </div>
 {% endblock %}

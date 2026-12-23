@@ -11,10 +11,6 @@
     <div class="long"><dt>{{ name }}</dt><dd><code class="muted">{{ value }}</code></dd></div>
 {% endmacro %}
 
-{% macro age(name, days) %}
-    {{ fact(name, days ~ (" day" if days == 1 else " days")) }}
-{% endmacro %}
-
 {% block title %}Training Hub System{% endblock %}
 {% block page_title %}System{% endblock %}
 {% block page_intro %}See how the server is doing, keep backups and look up who did what.{% endblock %}
@@ -66,17 +62,7 @@
         <h2 id="retention-title">Retention</h2>
         <p>Deletes data that is older than the limits of this server. {% if settings.retention_auto_enabled %}The server also does this on its own in the background.{% else %}The server does not do this on its own, only when you start it here.{% endif %}</p>
         {% call ui.ask_first("Run retention now", "/admin/retention/run", csrf_token, button="Delete old data") %}
-            <p><strong>Delete everything that is older than this?</strong> It cannot be undone.</p>
-            <dl class="rail">
-                {{ age("Uploaded files", settings.retention_uploads_days) }}
-                {{ age("Training runs and bundles", settings.retention_bundles_days) }}
-                {{ age("Audit log entries", settings.retention_audit_logs_days) }}
-                {{ age("Ended sessions", settings.retention_sessions_days) }}
-                {{ age("Backup files on the server", settings.retention_backups_days) }}
-                {{ age("Codes and links for signing in", settings.retention_password_reset_days) }}
-                {{ age("Counters for rate limits", settings.retention_rate_limit_days) }}
-            </dl>
-            <p>Cases stay, even if their uploaded file gets deleted.</p>
+            {% include "_retention_question.html" %}
         {% endcall %}
     </section>
 </div>

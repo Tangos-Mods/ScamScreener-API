@@ -35,8 +35,10 @@ Data/state:
 
 Frontend files:
 
-- HTML templates: `sites/`
-- CSS: `css/`
+- HTML templates of both hubs and the emails: `sites/`
+- CSS: `css/hub.css` for the look both hubs share, `css/training-hub.css` and `css/marketguard-hub.css` for their own pages
+- fonts and pictures: `css/fonts/` (with their licenses) and `css/img/`
+- JavaScript: `js/`; the Training Hub pages also work without it
 
 Application packages:
 
@@ -274,9 +276,9 @@ Admin trigger creates a merged bundle and records the run as `prepared`.
 
 Security headers include CSP, COOP/CORP, `X-Frame-Options`, and `Permissions-Policy`.
 Failed/locked login attempts for known accounts are written to the audit log.
-Admin can run retention cleanup from `/admin` to prune stale sessions, reset tokens, legacy MFA challenges, generic auth flows, logs, uploads, bundles, backups, and rate-limit rows.
+Admin can run retention cleanup from `/admin` or `/admin/system` to prune stale sessions, reset tokens, legacy MFA challenges, generic auth flows, logs, uploads, bundles, backups, and rate-limit rows.
 Automatic retention cleanup runs in the background when `TRAINING_HUB_RETENTION_AUTO_ENABLED=true`.
-Admin can create and restore backups from `/admin` (archive includes DB export + uploads + bundles; restore requires valid signed manifest).
+Admin can create and restore backups from `/admin/system` (archive includes DB export + uploads + bundles; restore requires valid signed manifest).
 Prometheus-compatible monitoring is available at the internal-only `/api/v1/metrics` endpoint.
 
 Container hardening defaults:
