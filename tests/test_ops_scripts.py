@@ -42,11 +42,6 @@ def test_update_runs_preflight_build_up_and_health_checks(tmp_path: Path, monkey
     )
     monkeypatch.setattr(
         compose_ops,
-        "ensure_service_running",
-        lambda _context, service_name: calls.append(("running", service_name)),
-    )
-    monkeypatch.setattr(
-        compose_ops,
         "write_deployment_auth_marker",
         lambda _context, mode="external": calls.append(("marker", mode)),
     )
@@ -59,14 +54,15 @@ def test_update_runs_preflight_build_up_and_health_checks(tmp_path: Path, monkey
     assert ("command", ["bash", str(tmp_path / "scripts" / "preflight.sh")]) in calls
     assert ("compose", ["build", "--pull"]) in calls
     # Redis is off here. Compose ignores services of inactive profiles, so an old one would keep running.
-    assert ("compose", ["--profile", "*", "rm", "--stop", "--force", "scamscreener-redis"]) in calls
+    assert ("compose", ["--profile", "marketguard-redis", "rm", "--stop", "--force", "scamscreener-redis"]) in calls
     assert ("compose", ["up", "-d", "--remove-orphans"]) in calls
     assert ("wait", ("scamscreener-db", 120)) in calls
     assert ("wait", ("scamscreener-hub", 120)) in calls
     assert ("wait", ("scamscreener-api", 120)) in calls
     assert ("wait", ("marketguard-hub", 120)) in calls
-    assert ("compose", ["up", "-d", "--force-recreate", "caddy"]) in calls
-    assert ("running", "caddy") in calls
+    # A Caddy that cannot read its configuration restarts for ever and still counts as running in between.
+    recreate = calls.index(("compose", ["up", "-d", "--force-recreate", "caddy"]))
+    assert ("wait", ("caddy", 120)) in calls[recreate:]
     assert ("marker", "external") in calls
     assert ("compose", ["ps"]) in calls
 
@@ -104,11 +100,6 @@ def test_update_waits_for_optional_redis_when_enabled(tmp_path: Path, monkeypatc
         compose_ops,
         "wait_for_service_health",
         lambda _context, service_name, timeout_seconds, **_kwargs: waits.append(service_name),
-    )
-    monkeypatch.setattr(
-        compose_ops,
-        "ensure_service_running",
-        lambda _context, service_name: None,
     )
     monkeypatch.setattr(
         compose_ops,
@@ -338,11 +329,6 @@ def test_update_allows_runtime_probe_mismatch_when_external_marker_exists(
     )
     monkeypatch.setattr(
         compose_ops,
-        "ensure_service_running",
-        lambda _context, service_name: None,
-    )
-    monkeypatch.setattr(
-        compose_ops,
         "write_deployment_auth_marker",
         lambda _context, mode="external": None,
     )
@@ -369,9 +355,14 @@ def test_caddyfile_names_the_client_itself() -> None:
     """The first entry of X-Forwarded-For comes from the visitor, who can put anything there."""
     caddyfile = (_ROOT / "Caddyfile").read_text(encoding="utf-8")
 
-    assert "header_up X-Forwarded-For {client_ip}" in caddyfile
-    assert "{http.request.header.X-Forwarded-For}" not in caddyfile
+    assert "request_header @known_client X-Forwarded-For {client_ip}" in caddyfile
     assert "trusted_proxies_strict" in caddyfile
+    # If the edge proxy only names Cloudflare, that has to do, or all visitors would share one rate limit.
+    # Only the last entry: the visitor cannot put anything behind what the edge proxy appends.
+    assert "@known_client not client_ip private_ranges" in caddyfile
+    assert "vars_regexp last {http.request.header.X-Forwarded-For} ([^,\\s]+)\\s*$" in caddyfile
+    assert "request_header @hidden_client X-Forwarded-For {re.last.1}" in caddyfile
+    assert "header_up X-Forwarded-For {http.request.header.X-Forwarded-For}" in caddyfile
 
 
 def test_caddyfile_blocks_internal_routes_before_it_routes_anything() -> None:
@@ -392,6 +383,22 @@ def test_caddyfile_blocks_internal_routes_before_it_routes_anything() -> None:
 
 def _compose_services() -> dict[str, dict]:
     return yaml.safe_load((_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+
+
+def test_scripts_reach_the_services_of_every_profile() -> None:
+    compose_ops = _load_script_module("scamscreener_profiles_test", "compose_ops.py")
+    profiles = {profile for service in _compose_services().values() for profile in service.get("profiles", [])}
+
+    assert set(compose_ops.ALL_PROFILES) == {"--profile", *profiles}
+
+
+def test_image_does_not_depend_on_the_umask_of_the_checkout() -> None:
+    """With umask 077, git writes files that only their owner can read, and the apps run as another user."""
+    steps = (_ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    copied = [step.split()[1] for step in steps if step.startswith("COPY ") and step.split()[1].isalpha()]
+
+    make_readable = steps.index(f"RUN chmod -R a+rX {' '.join(copied)}")
+    assert not any(step.startswith("COPY ") for step in steps[make_readable:])
 
 
 def test_containers_only_get_the_secrets_they_use() -> None:
@@ -496,7 +503,7 @@ def test_reset_runs_down_with_volumes_and_optional_image_prune(tmp_path: Path, m
     assert reset_module.run_reset(context, argparse.Namespace(yes=True, prune_images=True)) == 0
     assert compose_calls == [
         # Every profile: a Redis that is switched off by now would otherwise keep the data volume alive.
-        ["--profile", "*", "down", "--volumes", "--remove-orphans", "--rmi", "local"],
+        ["--profile", "marketguard-redis", "down", "--volumes", "--remove-orphans", "--rmi", "local"],
         ["ps"],
     ]
 
@@ -563,7 +570,7 @@ def test_migrate_backs_up_state_and_restarts_with_update(tmp_path: Path, monkeyp
 
     assert result == 0
     assert command_calls == [["bash", str(tmp_path / "scripts" / "preflight.sh")]]
-    assert compose_calls == [["--profile", "*", "down", "--remove-orphans"]]
+    assert compose_calls == [["--profile", "marketguard-redis", "down", "--remove-orphans"]]
     # Files copied from a running MariaDB cannot be restored.
     assert order == ["down", "scamscreener-data-pre-oauth.tar.gz", "scamscreener-db-pre-oauth.tar.gz"]
     # The archives hold password hashes, the database root password and the session key.

@@ -21,6 +21,8 @@ COPY css ./css
 COPY js ./js
 COPY sites ./sites
 COPY app ./app
+# Git writes files that only their owner can read if the umask of the deploying shell says so.
+RUN chmod -R a+rX css js sites app
 
 USER app
 

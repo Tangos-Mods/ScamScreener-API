@@ -159,6 +159,19 @@ scamscreener.example.com {
 
 `X-Forwarded-For` decides which client a request counts for in the rate limits. Private addresses and the published Cloudflare ranges are accepted as proxies. If any other public proxy or CDN sits in front of the server, add its addresses to `CADDY_EXTRA_TRUSTED_PROXIES` (space-separated IPs or CIDR ranges); otherwise all of its visitors share one rate limit.
 
+Behind Cloudflare, the edge proxy also has to pass on the address that Cloudflare sends. Otherwise it only names the Cloudflare machine, and all players behind that machine share one rate limit. A Caddy does so once it trusts Cloudflare. Put this at the top of the edge proxy's own Caddyfile:
+
+```caddyfile
+{
+	servers {
+		trusted_proxies static CLOUDFLARE_RANGES
+		trusted_proxies_strict
+	}
+}
+```
+
+Replace `CLOUDFLARE_RANGES` with the ranges from the `trusted_proxies` line of the `Caddyfile` in this repository. `grep -o '173\.245\.48\.0/20.*' Caddyfile` prints them.
+
 Create the deployment directory:
 
 ```bash
@@ -322,7 +335,7 @@ This performs:
 - `docker compose build --pull`
 - `docker compose up -d --remove-orphans`
 - health waiting for the DB, hub, API, and market services
-- a final recreate of `caddy`
+- a final recreate of `caddy`, which has to become healthy as well
 - removal of the Redis container if Redis has been switched off
 - persistence of an OAuth deployment marker in the shared app-data volume
 - final `docker compose ps`
@@ -365,7 +378,7 @@ Expected:
 - `scamscreener-hub` is `healthy`
 - `scamscreener-api` is `healthy`
 - `marketguard-hub` is `healthy`
-- `caddy` is `running`
+- `caddy` is `healthy`
 
 ## 12) Verify The Public Surface
 
@@ -379,7 +392,8 @@ done
 
 Expected:
 
-- `/`, `/market/`, and `/api/v2/lowestbin` return `200`, `/hub` redirects to the login
+- `/market/` and `/api/v2/lowestbin` return `200`, `/hub` redirects to the login
+- `/` returns `200`, or `303` in releases without a start page
 - `/api/v1/ready` returns `200`, or `206` or `503` during the first minute
 - `/api/v1/health` and `/api/v1/metrics` return `403`. They only answer clients on the Docker network that ask Caddy directly, without the edge proxy
 - `/docs` returns `404` unless you explicitly enabled docs
@@ -467,9 +481,13 @@ Keep two backup layers:
 The dump works while the stack is running:
 
 ```bash
-umask 077
-docker exec scamscreener-db sh -c 'exec mariadb-dump --user=root --password="$(cat /scamscreener-shared/runtime/mariadb/root-password)" --single-transaction --all-databases' | gzip > scamscreener-db-$(date +%Y%m%d).sql.gz
+(
+  umask 077
+  docker exec scamscreener-db sh -c 'exec mariadb-dump --user=root --password="$(cat /scamscreener-shared/runtime/mariadb/root-password)" --single-transaction --all-databases' | gzip > scamscreener-db-$(date +%Y%m%d).sql.gz
+)
 ```
+
+Keep the parentheses. They end the `umask` together with the dump; `git pull` would otherwise write a `Caddyfile` that Caddy cannot read.
 
 Do not copy the files of `scamscreener_db_data` while MariaDB is running. Such a copy cannot be restored reliably; run `docker compose down` first.
 
@@ -512,7 +530,7 @@ Certificates and the ports `80` and `443` belong to the edge proxy, not to this 
 
 ### Visitors get `429` although they send few requests
 
-They probably share one address. Check that the edge proxy sets `X-Forwarded-For`, and that every public proxy in front of it is covered by `CADDY_EXTRA_TRUSTED_PROXIES`, see section 7.
+They probably share one address. Check that the edge proxy sets `X-Forwarded-For`, that it trusts Cloudflare if Cloudflare is in front of it, and that every other public proxy in front of it is covered by `CADDY_EXTRA_TRUSTED_PROXIES`, see section 7.
 
 ### The app keeps redirecting to HTTPS
 

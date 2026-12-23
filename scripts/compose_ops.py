@@ -18,7 +18,8 @@ _LOGICAL_VOLUME_NAMES = (
 _DEPLOYMENT_AUTH_MARKER_PATH = "runtime/deployment-auth-mode"
 _VOLUME_BACKUP_IMAGE = "busybox:1.36.1"
 # Compose ignores services of inactive profiles. Needed to also reach a Redis that is switched off by now.
-ALL_PROFILES = ("--profile", "*")
+# Spelled out because "rm" does not find the service behind a "*" in Compose versions before 2.26.
+ALL_PROFILES = ("--profile", "marketguard-redis")
 
 
 @dataclass(frozen=True)
@@ -166,13 +167,6 @@ def wait_for_service_health(
         time.sleep(poll_interval_seconds)
 
     raise RuntimeError(f"Timed out waiting for compose service {service_name} to become healthy.")
-
-
-def ensure_service_running(context: ComposeContext, service_name: str) -> None:
-    container_id = service_container_id(context, service_name)
-    running_state = inspect_container(container_id, "{{.State.Running}}", cwd=context.repo_root)
-    if running_state != "true":
-        raise RuntimeError(f"Compose service {service_name} is not running.")
 
 
 def show_compose_logs(context: ComposeContext, *, tail_lines: int) -> None:

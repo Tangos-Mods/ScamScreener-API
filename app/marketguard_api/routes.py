@@ -83,22 +83,25 @@ class _ProductsEncoder:
 
 
 def _lowestbin_products(items: Mapping[str, LowestBinV2Entry]) -> dict[str, dict[str, object]]:
-    return {
-        item_key: {
-            "price": entry.price,
-            "auctioneerUuid": entry.auctioneer_uuid,
-            "item_name": entry.item_name,
-            "count": entry.stack_count,
-            "avg7d": _round_lowestbin_average(entry.avg_7d),
-            "avg30d": _round_lowestbin_average(entry.avg_30d),
-        }
-        for item_key, entry in items.items()
+    return {item_key: _lowestbin_product(entry) for item_key, entry in items.items()}
+
+
+def _lowestbin_product(entry: LowestBinV2Entry) -> dict[str, object]:
+    product: dict[str, object] = {
+        "price": entry.price,
+        "auctioneerUuid": entry.auctioneer_uuid,
+        "item_name": entry.item_name,
+        "count": entry.stack_count,
     }
+    # Left out instead of null: released MarketGuard versions only check whether the field is there.
+    if entry.avg_7d is not None:
+        product["avg7d"] = _round_lowestbin_average(entry.avg_7d)
+    if entry.avg_30d is not None:
+        product["avg30d"] = _round_lowestbin_average(entry.avg_30d)
+    return product
 
 
-def _round_lowestbin_average(value: float | None) -> int | None:
-    if value is None:
-        return None
+def _round_lowestbin_average(value: float) -> int:
     return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
