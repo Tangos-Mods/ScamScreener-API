@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 
 from app.training_hub.config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TrainingHubSettings
 from app.training_hub.core import common
+from app.training_hub.core.access_policies import ACCESS_POLICY_DISABLE_SIGNUP, _set_access_policy
+from app.training_hub.core.account_ops import _delete_user_account
 from app.training_hub.core.content_scrubbing import _create_content_scrub_rule
 from app.training_hub.core.session_auth import _create_session
 from app.training_hub.infra import db as sqlite3
@@ -278,3 +280,163 @@ def test_numbers_dates_and_sizes_are_easy_to_read() -> None:
     assert common._format_file_size(512) == "512 B"
     assert common._format_file_size(829_440) == "810 KB"
     assert common._format_file_size(1_258_291) == "1.2 MB"
+
+
+def test_devices_get_a_friendly_name() -> None:
+    webkit = "AppleWebKit/537.36 (KHTML, like Gecko)"
+    names = {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0": "Firefox on Windows",
+        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) {webkit} Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0": "Edge on Windows",
+        f"Mozilla/5.0 (Linux; Android 10; K) {webkit} Chrome/143.0.0.0 Mobile Safari/537.36": "Chrome on Android",
+        f"Mozilla/5.0 (X11; Linux x86_64) {webkit} Chrome/143.0.0.0 Safari/537.36 OPR/125.0.0.0": "Opera on Linux",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15": "Safari on Mac",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0.7499.92 Mobile/15E148 Safari/604.1": "Chrome on iPhone",
+        "Mozilla/5.0 (Windows NT 10.0)": "Windows",
+        "curl/8.5.0": "Unknown device",
+        "-": "Unknown device",
+        None: "Unknown device",
+    }
+
+    assert {agent: common._format_device_name(agent) for agent in names} == names
+
+
+def test_deleted_accounts_leave_no_row_that_points_to_them(settings: TrainingHubSettings, admin: TestClient) -> None:
+    # MariaDB refuses to delete a user while such a row exists, SQLite only lists it
+    _signed_in(settings, username="second-boss", is_admin=True)
+    _upload(admin, _case("case-a", "hello"))
+    with sqlite3.connect(settings.database_path) as connection:
+        user_id = connection.execute("SELECT id FROM users WHERE username = 'boss'").fetchone()[0]
+    _create_content_scrub_rule(
+        settings.database_path, actor_user_id=user_id, pattern_text="spam", match_mode="contains", use_regex=False
+    )
+    _set_access_policy(
+        settings.database_path, policy_key=ACCESS_POLICY_DISABLE_SIGNUP, enabled=True, actor_user_id=user_id
+    )
+
+    assert _delete_user_account(settings, user_id)["ok"]
+
+    with sqlite3.connect(settings.database_path) as connection:
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("SELECT COUNT(*) FROM content_scrub_rules").fetchone()[0] == 1
+
+
+def _restarted(client: TestClient, settings: TrainingHubSettings) -> TestClient:
+    again = TestClient(create_training_hub_app(settings), follow_redirects=False)
+    again.cookies.update(client.cookies)
+    return again
+
+
+def _post(client: TestClient, path: str, **fields: str):
+    return client.post(path, data={"csrf_token": client.cookies[CSRF_COOKIE_NAME], **fields})
+
+
+def _link_client(settings: TrainingHubSettings, client_id: str) -> None:
+    now = "2026-01-02T03:04:05Z"
+    with sqlite3.connect(settings.database_path) as connection:
+        connection.execute(
+            "INSERT INTO client_identities (created_at, normalized_client_id, linked_user_id, linked_at, last_seen_at) VALUES (?, ?, 1, ?, ?)",
+            (now, client_id, now, now),
+        )
+        connection.commit()
+
+
+def _question(html: str, action: str) -> str:
+    return next(part for part in re.findall(r"<details.*?</details>", html, re.S) if f'action="{action}"' in part)
+
+
+def test_session_list_tells_the_devices_apart(settings: TrainingHubSettings, member: TestClient) -> None:
+    alone = member.get("/account/sessions").text
+    assert alone.count("This device") == 1
+    assert "/revoke" not in alone
+
+    _create_session(
+        settings.database_path,
+        user_id=1,
+        ttl_minutes=60,
+        remote_addr="198.51.100.23",
+        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0",
+        secret_key=settings.secret_key,
+    )
+    both = member.get("/account/sessions").text
+    assert both.count("This device") == 1
+    assert 'aria-label="Sign out Firefox on Windows, session 2"' in both
+    assert 'action="/account/sessions/1/revoke"' not in both
+
+    assert "Signed out session 2." in _post(member, "/account/sessions/2/revoke").text
+    assert "That session has already ended." in _post(member, "/account/sessions/2/revoke").text
+    everywhere = _post(member, "/account/sessions/revoke-others").text
+    assert "Signed out everywhere else. Sessions ended: 0." in everywhere
+
+
+def test_security_page_says_why_the_admin_pages_are_locked(settings: TrainingHubSettings, admin: TestClient) -> None:
+    assert "admin-mfa-setup" not in admin.get("/account/security").text
+
+    page = _restarted(admin, replace(settings, admin_mfa_required=True)).get("/account/security").text
+
+    assert '/account/security?notice=Complete+MFA+setup#admin-mfa-setup"' in page
+    assert 'id="admin-mfa-setup"' in page
+
+
+def test_confirm_page_comes_before_the_provider(settings: TrainingHubSettings, member: TestClient) -> None:
+    _link_client(settings, "7d0f8e2b-41c7-4c1d-9a52-3f2a9c147b1e")
+    member = _restarted(member, replace(settings, github_oauth_client_id="id", github_oauth_client_secret="secret"))
+
+    question = _question(member.get("/account/clients").text, "/account/clients/1/unlink")
+    assert "Unlink client 7d0f8e2b?" in question
+    assert ">Unlink</button>" in question
+
+    # A form may not lead on to another site, form-action 'self' counts for its redirects too
+    assert _post(member, "/account/clients/1/unlink").headers["location"] == "/account/confirm"
+    page = member.get("/account/confirm")
+    assert page.status_code == 200
+    assert "<h1>Unlink this client</h1>" in page.text
+    assert "Client ID: 7d0f8e2b-41c7-4c1d-9a52-3f2a9c147b1e" in page.text
+    assert 'href="/account/confirm/external/github"' in page.text
+    assert '<a class="btn btn-soft" href="/account/clients">' in page.text
+
+
+@pytest.mark.parametrize(
+    ("path", "other_path"),
+    [
+        ("/account/privacy/data/purge", "/account/privacy/account/delete"),
+        ("/account/privacy/account/delete", "/account/privacy/data/purge"),
+    ],
+)
+def test_wrong_confirmation_keeps_only_that_question_open(member: TestClient, path: str, other_path: str) -> None:
+    response = _post(member, path, confirmation="yes please")
+
+    assert response.status_code == 400
+    question = _question(response.text, path)
+    assert re.match(r"<details[^>]* open[ >]", question)
+    assert 'value="yes please"' in question
+    assert 'role="alert"' in question
+    other = _question(response.text, other_path)
+    assert not re.match(r"<details[^>]* open[ >]", other)
+    assert "yes please" not in other
+    assert 'role="alert"' not in other
+
+
+def test_exports_need_email_and_show_their_state(settings: TrainingHubSettings, member: TestClient) -> None:
+    request_form = 'action="/account/privacy/data-export/request"'
+    without_email = member.get("/account/privacy").text
+    assert request_form not in without_email
+    assert "exports are switched off" in without_email
+
+    member = _restarted(member, replace(settings, smtp_host="smtp.example.com", smtp_from_email="hub@example.com"))
+    ready = member.get("/account/privacy").text
+    assert request_form in ready
+    assert " disabled>Request export" not in ready
+
+    with sqlite3.connect(settings.database_path) as connection:
+        for status, size, error in [("sent", 184320, ""), ("failed", 0, "Mailbox full"), ("pending", 0, "")]:
+            connection.execute(
+                """
+                INSERT INTO data_export_requests (user_id, created_at, requested_email, status, size_bytes, delivery_error)
+                VALUES (1, '2026-01-02T03:04:05Z', 'mia@example.com', ?, ?, ?)
+                """,
+                (status, size, error),
+            )
+        connection.commit()
+    waiting = member.get("/account/privacy").text
+    assert " disabled>Request export" in waiting
+    assert all(text in waiting for text in ("Sent</span>", "180 KB", "Failed</span>", "Mailbox full", "Pending</span>"))

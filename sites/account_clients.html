@@ -1,81 +1,75 @@
-{% extends "base.html" %}
-{% from "_action_disclosure.html" import sensitive_action %}
+{% extends "app.html" %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Account Clients{% endblock %}
-{% block page_eyebrow %}Account{% endblock %}
+{% block title %}Training Hub Clients{% endblock %}
 {% block page_title %}Clients{% endblock %}
-{% block page_intro %}Link known ScamScreener mod client IDs to this account and manage historical ownership visibility.{% endblock %}
+{% block page_intro %}Connect the mod with your account, so that its uploads count as yours.{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
+{% set provider = linked_external_identities|map(attribute="provider_label")|unique|join(" or ") or "your sign-in provider" %}
+<div class="columns">
+    <section class="card main-column" aria-labelledby="link-title">
+        <h2 id="link-title">Link a client</h2>
+        <p class="about">The mod marks its uploads with a random client ID instead of your name. Link that ID, and everything it has sent or will send shows up under Uploads.</p>
+        <form method="post" action="/account/clients/link" class="form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <div class="field">
+                <label for="client_id">Client ID</label>
+                <input id="client_id" class="input" type="text" name="client_id" maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Paste your client ID" value="{{ action_values.get('client_id', '') }}" aria-describedby="client_id_hint" required>
+                <p id="client_id_hint" class="hint">This works once the mod has uploaded something. Next you confirm with {{ provider }}.</p>
+            </div>
+            <div class="form-actions"><button type="submit" class="btn btn-gold">Link client</button></div>
+        </form>
     </section>
-{% endif %}
+    <section class="card" aria-labelledby="find-title">
+        <h2 id="find-title">Where to find it</h2>
+        <ol class="how-to">
+            <li>Type <code>/ss settings</code> in the game chat.</li>
+            <li>Click “Contribute Training Data”.</li>
+            <li>Click the client ID to copy it.</li>
+        </ol>
+    </section>
+</div>
 
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Mod Linking</p>
-            <h2>Linked client IDs</h2>
-            <p class="section-copy">Only client IDs already seen by this server can be linked to an account.</p>
-        </div>
-        {% call sensitive_action("client-link", active_action, action_error, "Link Client ID", "primary") %}
-            <form method="post" action="/account/clients/link" class="surface-form">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <div class="form-row">
-                    <label for="client_id">Client ID</label>
-                    <input id="client_id" class="form-control" type="text" name="client_id" maxlength="128" autocomplete="off" placeholder="scamscreener-client-id" value="{{ action_values.get('client_id', '') }}" required>
-                </div>
-                <div class="surface-actions surface-actions-between">
-                    <button type="submit" class="btn btn-primary">Continue</button>
-                    <span class="muted">Historical uploads appear in your workspace after linking.</span>
-                </div>
-            </form>
-        {% endcall %}
-    </div>
-    <div class="table-shell" style="margin-top: 1rem;">
-        <table class="table align-middle mb-0">
+<section class="card" aria-labelledby="clients-title">
+    <h2 id="clients-title">Linked clients</h2>
+    {% if linked_client_identities %}
+        <table class="list">
             <thead>
             <tr>
-                <th>Client ID</th>
-                <th>Linked</th>
-                <th>Last Seen</th>
-                <th>Uploads</th>
-                <th>Cases</th>
-                <th>Action</th>
+                <th scope="col"><span class="wide-only">Client ID</span><span class="narrow-only">Client ID, times in UTC</span></th>
+                <th scope="col" class="wide-only">Linked (UTC)</th>
+                <th scope="col" class="wide-only">Last seen (UTC)</th>
+                <th scope="col" class="num wide-only">Uploads</th>
+                <th scope="col" class="num wide-only">Cases</th>
+                <th scope="col" class="num">Unlink</th>
             </tr>
             </thead>
             <tbody>
-            {% if linked_client_identities %}
-                {% for row in linked_client_identities %}
-                    <tr>
-                        <td><code>{{ row.normalized_client_id }}</code></td>
-                        <td>{% if row.linked_at %}{{ row.linked_at|datetime_utc }}{% else %}<span class="muted">-</span>{% endif %}</td>
-                        <td>{% if row.last_seen_at %}{{ row.last_seen_at|datetime_utc }}{% else %}<span class="muted">-</span>{% endif %}</td>
-                        <td>{{ row.upload_count }}</td>
-                        <td>{{ row.case_count }}</td>
-                        <td>
-                            {% call sensitive_action("client-unlink-" ~ row.id, active_action, action_error, "Unlink", "secondary", "sm") %}
-                                <form method="post" action="/account/clients/{{ row.id }}/unlink" class="surface-form surface-form-compact">
-                                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                                    <button type="submit" class="btn btn-outline-secondary btn-sm">Continue</button>
-                                </form>
-                            {% endcall %}
-                        </td>
-                    </tr>
-                {% endfor %}
-            {% else %}
-                <tr><td colspan="6" class="table-empty">No linked client IDs.</td></tr>
-            {% endif %}
+            {% for row in linked_client_identities %}
+                <tr>
+                    <th scope="row">
+                        <code>{{ row.normalized_client_id }}</code>
+                        <span class="narrow-only">
+                            <span class="sub">{{ row.upload_count|int_grouped }} {{ "upload" if row.upload_count == 1 else "uploads" }}, {{ row.case_count|int_grouped }} {{ "case" if row.case_count == 1 else "cases" }}</span>
+                            <span class="sub">Linked {{ row.linked_at|day_time or "-" }}</span>
+                            <span class="sub">Last seen {{ row.last_seen_at|day_time or "-" }}</span>
+                        </span>
+                    </th>
+                    <td class="wide-only nowrap">{{ row.linked_at|day_time or "-" }}</td>
+                    <td class="wide-only nowrap">{{ row.last_seen_at|day_time or "-" }}</td>
+                    <td class="num wide-only">{{ row.upload_count|int_grouped }}</td>
+                    <td class="num wide-only"><strong>{{ row.case_count|int_grouped }}</strong></td>
+                    <td class="ask-cell">{{ ui.ask("Unlink client " ~ row.normalized_client_id[:8], "/account/clients/" ~ row.id ~ "/unlink", csrf_token, button="Unlink", icon_name="cross") }}</td>
+                </tr>
+            {% endfor %}
             </tbody>
         </table>
-    </div>
+        <p class="list-end">Unlinking deletes nothing. The uploads stay on the hub, they only leave your account. You confirm it with {{ provider }}.</p>
+    {% else %}
+        <div class="empty empty-start">
+            <img src="/css/img/island-training.svg" alt="" width="640" height="520">
+            <p><strong>No client linked yet</strong>Once you link one, you see here what it has uploaded.</p>
+        </div>
+    {% endif %}
 </section>
 {% endblock %}

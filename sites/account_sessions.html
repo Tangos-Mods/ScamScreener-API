@@ -1,72 +1,74 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Account Sessions{% endblock %}
-{% block page_eyebrow %}Account{% endblock %}
+{# Long IPv6 addresses may only break after a colon #}
+{% macro address(value) -%}
+    {% for part in value.split(":") %}{{ part }}{% if not loop.last %}:<wbr>{% endif %}{% endfor %}
+{%- endmacro %}
+
+{% block title %}Training Hub Sessions{% endblock %}
 {% block page_title %}Sessions{% endblock %}
-{% block page_intro %}Review active logins and revoke sessions you no longer trust.{% endblock %}
+{% block page_intro %}Every device that is signed in to your account right now.{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
+{% set others = sessions|rejectattr("is_current")|list %}
+<section class="card" aria-labelledby="devices-title">
+    <div class="action-row">
+        <div><h2 id="devices-title">Signed-in devices</h2></div>
+        {% if others %}
+            <form method="post" action="/account/sessions/revoke-others">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-soft">Sign out everywhere else</button>
+            </form>
         {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-    </section>
-{% endif %}
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
-        <div>
-            <p class="section-kicker">Sessions</p>
-            <h2>Active logins</h2>
-        </div>
-        <form method="post" action="/account/sessions/revoke-others" class="inline-form">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button type="submit" class="btn btn-outline-secondary btn-sm">Revoke Other Sessions</button>
-        </form>
     </div>
-    <div class="table-shell">
-        <table class="table align-middle mb-0">
+    {% if sessions %}
+        <table class="list">
             <thead>
             <tr>
-                <th>ID</th>
-                <th>Created</th>
-                <th>Expires</th>
-                <th>IP</th>
-                <th>User Agent</th>
-                <th>Action</th>
+                <th scope="col"><span class="wide-only">Device</span><span class="narrow-only">Device, times in UTC</span></th>
+                <th scope="col" class="wide-only">Signed in (UTC)</th>
+                <th scope="col" class="wide-only">Ends (UTC)</th>
+                <th scope="col" class="wide-only">IP address</th>
+                <th scope="col"><span class="visually-hidden">Action</span></th>
             </tr>
             </thead>
             <tbody>
-            {% if sessions %}
-                {% for row in sessions %}
-                    <tr>
-                        <td>{{ row.id }}</td>
-                        <td>{{ row.created_at|datetime_utc }}</td>
-                        <td>{{ row.expires_at|datetime_utc }}</td>
-                        <td>{{ row.remote_addr }}</td>
-                        <td class="table-wrap">{{ row.user_agent }}</td>
-                        <td>
-                            {% if row.is_current %}
-                                <span class="muted">current session</span>
-                            {% else %}
-                                <form method="post" action="/account/sessions/{{ row.id }}/revoke" class="inline-form">
-                                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                                    <button type="submit" class="btn btn-outline-secondary btn-sm">Revoke</button>
-                                </form>
-                            {% endif %}
-                        </td>
-                    </tr>
-                {% endfor %}
-            {% else %}
-                <tr><td colspan="6" class="table-empty">No active sessions.</td></tr>
-            {% endif %}
+            {% for row in sessions|sort(attribute="is_current", reverse=true) %}
+                {% set device = row.user_agent|device_name %}
+                <tr>
+                    <th scope="row">
+                        <details class="device">
+                            <summary><span>{{ device }}{{ ui.icon("sort") }}</span>{% if row.is_current %}{{ ui.chip("green", "check", "This device") }}{% endif %}</summary>
+                            <p class="sub">Session {{ row.id }}. {{ row.user_agent }}</p>
+                        </details>
+                        <span class="narrow-only">
+                            <span class="sub">Since {{ row.created_at|day_time }}</span>
+                            <span class="sub">Until {{ row.expires_at|day_time }}</span>
+                            <span class="sub">IP {{ address(row.remote_addr) }}</span>
+                        </span>
+                    </th>
+                    <td class="wide-only nowrap">{{ row.created_at|day_time }}</td>
+                    <td class="wide-only nowrap">{{ row.expires_at|day_time }}</td>
+                    <td class="wide-only">{{ address(row.remote_addr) }}</td>
+                    <td class="num nowrap">
+                        {% if not row.is_current %}
+                            <form method="post" action="/account/sessions/{{ row.id }}/revoke">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                <button type="submit" class="btn btn-soft" aria-label="Sign out {{ device }}, session {{ row.id }}">Sign out</button>
+                            </form>
+                        {% endif %}
+                    </td>
+                </tr>
+            {% endfor %}
             </tbody>
         </table>
-    </div>
+    {% else %}
+        <p class="muted">No signed-in device found.</p>
+    {% endif %}
+    {% if others %}<p class="list-end">
+        Every sign-in is listed, so a device can show up more than once.
+        {% if sessions|length >= 20 %}These are the 20 newest, “Sign out everywhere else” ends the older ones too.{% endif %}
+        Something looks unfamiliar? Sign it out, then check your {{ linked_external_identities|map(attribute="provider_label")|unique|join(" and ") or "provider" }} account.
+    </p>{% endif %}
 </section>
 {% endblock %}

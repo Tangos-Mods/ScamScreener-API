@@ -25,6 +25,7 @@ from ..core.hub_core import (
     _revoke_other_user_sessions,
     _revoke_user_session_by_id,
     _unlink_client_identity_from_user,
+    _user_linked_client_identities,
     _validate_csrf_token,
 )
 from ..core.mfa import (
@@ -69,28 +70,28 @@ def _account_action_metadata(action: str) -> dict[str, str]:
     metadata = {
         "client-link": {
             "page": "clients",
-            "title": "Confirm client ID link",
-            "description": "Confirm this action with one of your linked external identity providers before linking the client ID.",
+            "title": "Link this client",
+            "description": "Its uploads, old and new, then belong to your account.",
         },
         "client-unlink": {
             "page": "clients",
-            "title": "Confirm client ID unlink",
-            "description": "Confirm this action with one of your linked external identity providers before unlinking the client ID.",
+            "title": "Unlink this client",
+            "description": "Its uploads stay on the hub, but they leave your account.",
         },
         "data-export-request": {
             "page": "privacy",
-            "title": "Confirm data export request",
-            "description": "Confirm this action with one of your linked external identity providers before queueing a data export.",
+            "title": "Email your data",
+            "description": "Your data is packed into a ZIP file and sent to your email address.",
         },
         "data-purge": {
             "page": "privacy",
-            "title": "Confirm upload data purge",
-            "description": "Confirm this action with one of your linked external identity providers before deleting uploads and case contributions.",
+            "title": "Delete your uploads and cases",
+            "description": "Every file you uploaded is deleted, and every case that only you sent in. There is no undo.",
         },
         "account-delete": {
             "page": "privacy",
-            "title": "Confirm account deletion",
-            "description": "Confirm this action with one of your linked external identity providers before permanently deleting this account.",
+            "title": "Delete your account",
+            "description": "Your account is deleted, with your uploads and every case that only you sent in. There is no undo.",
         },
     }
     return dict(metadata.get(str(action), {}))
@@ -105,10 +106,8 @@ def _account_action_page(payload: dict[str, str]) -> str:
 def _account_action_summary(payload: dict[str, str]) -> str:
     base_action = str(payload.get("action", "")).split(":", 1)[0]
     values = dict(payload.get("values", {})) if isinstance(payload.get("values"), dict) else {}
-    if base_action == "client-link" and values.get("client_id"):
+    if base_action in {"client-link", "client-unlink"} and values.get("client_id"):
         return f"Client ID: {values['client_id']}"
-    if base_action == "client-unlink" and values.get("client_identity_id"):
-        return f"Linked client entry #{values['client_identity_id']}"
     return ""
 
 
@@ -593,9 +592,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             )
             _clear_account_confirm_cookie(response, settings)
             return response
-        if len(provider_options) == 1:
-            provider_name = str(provider_options[0].get("name", "")).strip().lower()
-            return RedirectResponse(url=f"/account/confirm/external/{provider_name}", status_code=303)
+        # No redirect to the provider here: this follows a form, and form-action 'self' blocks that
         return await _render_account_confirm(
             app=app,
             request=request,
@@ -736,7 +733,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             templates=app.state.templates,
             settings=settings,
             user=refreshed_user,
-            notice=f"Revoked {revoked_count} other sessions.",
+            notice=f"Signed out everywhere else. Sessions ended: {revoked_count}.",
             page="sessions",
         )
 
@@ -755,7 +752,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 templates=app.state.templates,
                 settings=settings,
                 user=user,
-                error="Use logout to end your current session.",
+                error="This is the device you are using. Sign it out in the menu.",
                 status_code=400,
                 page="sessions",
             )
@@ -774,7 +771,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 templates=app.state.templates,
                 settings=settings,
                 user=user,
-                error="Session not found or already revoked.",
+                error="That session has already ended.",
                 status_code=404,
                 page="sessions",
             )
@@ -798,7 +795,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             templates=app.state.templates,
             settings=settings,
             user=refreshed_user,
-            notice=f"Revoked session #{session_id}.",
+            notice=f"Signed out session {session_id}.",
             page="sessions",
         )
 
@@ -834,12 +831,14 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             return RedirectResponse(url="/login", status_code=303)
         _validate_csrf_token(request, csrf_token)
         source_ip, user_agent = _request_meta(request, settings)
+        clients = await run_in_threadpool(_user_linked_client_identities, settings.database_path, int(user["id"]))
+        client_id = next((row["normalized_client_id"] for row in clients if row["id"] == client_identity_id), "")
         return _start_account_confirm_response(
             settings,
             user_id=int(user["id"]),
             page="clients",
             action="client-unlink",
-            values={"client_identity_id": str(int(client_identity_id))},
+            values={"client_identity_id": str(int(client_identity_id)), "client_id": client_id},
             source_ip=source_ip,
             user_agent=user_agent,
         )

@@ -33,7 +33,7 @@ from .core.hub_core import (
     _process_next_data_export_request,
     _run_retention_cleanup,
 )
-from .core.common import _format_day_time, _format_file_size, _format_integer_grouped, _format_utc_timestamp
+from .core.common import _format_day_time, _format_device_name, _format_file_size, _format_integer_grouped, _format_utc_timestamp
 from .core.mfa import _user_requires_admin_mfa_setup
 from .routes import register_admin_routes, register_public_routes
 from .config.settings import CSRF_COOKIE_NAME, TrainingHubSettings
@@ -181,6 +181,7 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
     app.state.templates = Jinja2Templates(directory=str(base_dir / "sites"))
     app.state.templates.env.filters["datetime_utc"] = _format_utc_timestamp
     app.state.templates.env.filters["day_time"] = _format_day_time
+    app.state.templates.env.filters["device_name"] = _format_device_name
     app.state.templates.env.filters["file_size"] = _format_file_size
     app.state.templates.env.filters["int_grouped"] = _format_integer_grouped
     app.state.templates.env.globals["asset_version"] = asset_version(base_dir)

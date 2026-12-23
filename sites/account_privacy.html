@@ -1,132 +1,123 @@
-{% extends "base.html" %}
-{% from "_action_disclosure.html" import sensitive_action %}
+{% extends "app.html" %}
+{% import "_ui.html" as ui %}
 
-{% block shell_mode %}app{% endblock %}
-{% block title %}Account Privacy{% endblock %}
-{% block page_eyebrow %}Account{% endblock %}
+{% macro export_chip(status) -%}
+    {% set look = {"pending": ("blue", "clock"), "processing": ("gold", "gear"), "sent": ("green", "check"), "failed": ("red", "warn")}.get(status, ("grey", "clock")) %}
+    {{- ui.chip(look[0], look[1], status|capitalize) }}
+{%- endmacro %}
+
+{% macro confirm_field(id, phrase, action) %}
+    <div class="field">
+        <label for="{{ id }}">Type {{ phrase }}</label>
+        <input id="{{ id }}" class="input" type="text" name="confirmation" placeholder="{{ phrase }}" autocomplete="off" spellcheck="false" value="{{ action_values.get('confirmation', '') if active_action == action }}"{% if active_action == action %} aria-invalid="true" autofocus{% endif %} required>
+    </div>
+{% endmacro %}
+
+{% block title %}Training Hub Privacy{% endblock %}
 {% block page_title %}Privacy{% endblock %}
-{% block page_intro %}Request exports and manage destructive account actions from a deliberately separated privacy surface.{% endblock %}
+{% block page_intro %}Get a copy of your data, or delete it.{% endblock %}
 
 {% block content %}
-{% if notice or error %}
-    <section class="notice-stack">
-        {% if notice %}
-            <div class="message ok" role="status">{{ notice }}</div>
-        {% endif %}
-        {% if error %}
-            <div class="message error" role="alert">{{ error }}</div>
-        {% endif %}
-    </section>
-{% endif %}
-
-<section class="section-shell workspace-section">
-    <div class="section-header">
+{% set provider = linked_external_identities|map(attribute="provider_label")|unique|join(" or ") or "your sign-in provider" %}
+<section class="card" aria-labelledby="export-title">
+    <div class="action-row">
+        <span class="tile">{{ ui.icon("down") }}</span>
         <div>
-            <p class="section-kicker">Privacy</p>
-            <h2>Data export</h2>
-            <p class="section-copy">Request a ZIP export of the account data currently stored for <code>{{ current_user.email }}</code>.</p>
+            <h2 id="export-title">Your data as a ZIP file</h2>
+            {% if email_exports_enabled %}
+                <p class="about">Account details, sessions, uploads, linked clients, cases and activity, sent by email to {{ current_user.email }}.</p>
+                <p class="hint">
+                    {% if pending_export_count %}You can request the next one when your last export is finished.
+                    {% else %}Next you confirm with {{ provider }}. You can ask for a new file {{ data_export_cooldown_minutes }} {{ "minute" if data_export_cooldown_minutes == 1 else "minutes" }} after the last request.{% endif %}
+                </p>
+            {% else %}
+                <p class="about">This hub cannot send email at the moment, so exports are switched off. The <a href="/privacy">privacy notice</a> names a contact you can ask for your data.</p>
+            {% endif %}
         </div>
         {% if email_exports_enabled %}
-            {% call sensitive_action("data-export-request", active_action, action_error, "Email My Data Export", "primary") %}
-                <form method="post" action="/account/privacy/data-export/request" class="surface-form surface-form-compact">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <div class="surface-actions surface-actions-between">
-                        <button type="submit" class="btn btn-primary">Continue</button>
-                        <span class="muted">Another export can be requested after {{ data_export_cooldown_minutes }} minutes.</span>
-                    </div>
-                </form>
-            {% endcall %}
+            <form method="post" action="/account/privacy/data-export/request">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-gold"{% if pending_export_count %} disabled{% endif %}>Request export</button>
+            </form>
         {% endif %}
     </div>
     {% if data_export_requests %}
-        <div class="table-shell">
-            <table class="table align-middle mb-0">
-                <thead>
+        <table class="list">
+            <thead>
+            <tr>
+                <th scope="col" class="wide-only">ID</th>
+                <th scope="col">Requested (UTC)</th>
+                <th scope="col">Status</th>
+                <th scope="col" class="wide-only">Finished (UTC)</th>
+                <th scope="col" class="wide-only">Result</th>
+            </tr>
+            </thead>
+            <tbody>
+            {% for row in data_export_requests %}
+                {% set day, _, time = (row.created_at|day_time).partition(", ") %}
+                {% set finished = (row.completed_at or row.failed_at)|day_time %}
+                {% set result = row.size_bytes|file_size if row.size_bytes else row.delivery_error %}
                 <tr>
-                    <th>ID</th>
-                    <th>Requested</th>
-                    <th>Status</th>
-                    <th>Finished</th>
-                    <th>Size</th>
+                    <td class="wide-only muted">{{ row.id }}</td>
+                    <th scope="row">
+                        <span class="wide-only">{{ day }}, {{ time }}</span>
+                        <span class="narrow-only nowrap">{{ day }}<span class="sub">{{ time }}, No. {{ row.id }}</span></span>
+                    </th>
+                    <td>
+                        {{ export_chip(row.status|lower) }}
+                        <span class="narrow-only">
+                            {% if result %}<span class="sub">{{ result }}</span>{% endif %}
+                            {% if finished %}<span class="sub">{{ finished }}</span>{% endif %}
+                        </span>
+                    </td>
+                    <td class="wide-only nowrap">{{ finished or "-" }}</td>
+                    <td class="wide-only">{{ result or "-" }}</td>
                 </tr>
-                </thead>
-                <tbody>
-                {% for row in data_export_requests %}
-                    <tr>
-                        <td>{{ row.id }}</td>
-                        <td>{{ row.created_at|datetime_utc }}</td>
-                        <td>{{ row.status }}</td>
-                        <td>
-                            {% if row.completed_at %}
-                                {{ row.completed_at|datetime_utc }}
-                            {% elif row.failed_at %}
-                                {{ row.failed_at|datetime_utc }}
-                            {% else %}
-                                <span class="muted">pending</span>
-                            {% endif %}
-                        </td>
-                        <td>
-                            {% if row.size_bytes %}
-                                {{ row.size_bytes }} B
-                            {% elif row.delivery_error %}
-                                <span class="muted">{{ row.delivery_error }}</span>
-                            {% else %}
-                                <span class="muted">-</span>
-                            {% endif %}
-                        </td>
-                    </tr>
-                {% endfor %}
-                </tbody>
-            </table>
-        </div>
-    {% endif %}
-    {% if not email_exports_enabled %}
-        <div class="message error" role="alert">Account data export email is currently unavailable because SMTP is not configured.</div>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% if data_export_requests|length >= 10 %}<p class="list-end">These are your 10 newest requests.</p>{% endif %}
     {% endif %}
 </section>
 
-<section class="section-shell workspace-section danger-zone">
-    <div class="section-header">
+<section class="card" aria-labelledby="delete-title">
+    <h2 id="delete-title">Delete your data</h2>
+    <p class="about">There is no undo. You confirm with {{ provider }} before anything happens.</p>
+    <div class="deletion">
         <div>
-            <p class="section-kicker">Danger zone</p>
-            <h2>Destructive account actions</h2>
-            <p class="section-copy">These actions delete stored data. They are isolated here so they do not compete with normal account management.</p>
+            <h3>Uploads and cases</h3>
+            <dl class="fate">
+                <dt>Deleted</dt>
+                <dd>All files you uploaded or a linked client sent, with their cases.</dd>
+                <dt>Kept</dt>
+                <dd>Your account, sign-ins and linked clients, and cases that someone else sent in too.</dd>
+            </dl>
         </div>
+        {% call ui.ask_first("Delete uploads and cases", "/account/privacy/data/purge", csrf_token, button="Delete them", keep="Keep them", open=active_action == "data-purge", error=action_error if active_action == "data-purge") %}
+            {{ confirm_field("purge_confirmation", "ERASE MY DATA", "data-purge") }}
+        {% endcall %}
     </div>
-    <div class="danger-grid">
-        <section class="danger-card">
-            <div class="danger-card-header">
-                <h3>Delete uploads and case contributions</h3>
-                {% call sensitive_action("data-purge", active_action, action_error, "Delete My Upload Data", "danger") %}
-                    <form method="post" action="/account/privacy/data/purge" class="surface-form">
-                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                        <div class="form-row">
-                            <label for="purge_confirmation">Confirmation</label>
-                            <input id="purge_confirmation" class="form-control" type="text" name="confirmation" placeholder="ERASE MY DATA" autocomplete="off" value="{{ action_values.get('confirmation', '') }}" required>
-                        </div>
-                        <button type="submit" class="btn btn-outline-danger">Continue</button>
-                    </form>
-                {% endcall %}
-            </div>
-            <p>Removes your uploads and deletes or rebuilds related cases from remaining uploads.</p>
-        </section>
-
-        <section class="danger-card">
-            <div class="danger-card-header">
-                <h3>Delete entire account</h3>
-                {% call sensitive_action("account-delete", active_action, action_error, "Delete My Account", "danger") %}
-                    <form method="post" action="/account/privacy/account/delete" class="surface-form">
-                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                        <div class="form-row">
-                            <label for="delete_account_confirmation">Confirmation</label>
-                            <input id="delete_account_confirmation" class="form-control" type="text" name="confirmation" placeholder="DELETE MY ACCOUNT" autocomplete="off" value="{{ action_values.get('confirmation', '') }}" required>
-                        </div>
-                        <button type="submit" class="btn btn-danger">Continue</button>
-                    </form>
-                {% endcall %}
-            </div>
-            <p>Permanently removes your account, sessions, uploads, and related records where policy permits it.</p>
-        </section>
+    <div class="deletion">
+        <div>
+            <h3>Your account</h3>
+            <dl class="fate">
+                <dt>Deleted</dt>
+                <dd>Your uploads and cases as above, and your account with its sign-ins, sessions, export requests and activity.{% if current_user.is_admin == 1 %} Training runs you started go too, with their bundles.{% endif %}</dd>
+                <dt>Kept</dt>
+                <dd>The client IDs, no longer linked to you. The mod can go on uploading.</dd>
+                {% if pending_export_count or current_user.is_admin == 1 %}
+                    <dt>Note</dt>
+                    <dd>
+                        {% if pending_export_count %}This has to wait until your export is finished.{% endif %}
+                        {% if current_user.is_admin == 1 %}The last admin account cannot be deleted.{% endif %}
+                    </dd>
+                {% endif %}
+            </dl>
+        </div>
+        {% call ui.ask_first("Delete your account", "/account/privacy/account/delete", csrf_token, button="Delete account", keep="Keep it", open=active_action == "account-delete", error=action_error if active_action == "account-delete") %}
+            {{ confirm_field("delete_account_confirmation", "DELETE MY ACCOUNT", "account-delete") }}
+        {% endcall %}
     </div>
+    <p class="list-end">Existing backups and training bundles hold a copy until they are cleaned up, the <a href="/privacy">privacy notice</a> lists how long they are kept. Cases that the content filter held back stay on the server.</p>
 </section>
 {% endblock %}
