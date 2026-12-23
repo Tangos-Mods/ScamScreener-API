@@ -1259,6 +1259,215 @@
     }
 }
 
+/* Account */
+
+.about {
+    margin-top: 6px;
+    color: var(--text);
+    overflow-wrap: anywhere;
+}
+
+.about + .hint {
+    margin-top: 4px;
+}
+
+.about + .form,
+.about + .deletion,
+.action-row + .list {
+    margin-top: 14px;
+}
+
+.action-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px 20px;
+}
+
+.action-row > div {
+    flex: 1 1 250px;
+    min-width: 0;
+}
+
+.sign-ins {
+    display: grid;
+    gap: 10px;
+    margin: 12px 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.sign-ins + .about {
+    margin-top: 12px;
+}
+
+.sign-ins li {
+    display: grid;
+    grid-template-columns: auto 1fr minmax(9em, auto);
+    align-items: center;
+    gap: 4px 20px;
+    padding: 16px 20px 16px 16px;
+    border-radius: 20px;
+    background: #edf7ff;
+    overflow-wrap: anywhere;
+}
+
+.sign-ins .tile {
+    background: #fff;
+}
+
+.columns.even {
+    align-items: stretch;
+}
+
+.kept {
+    margin: 10px 0 12px;
+    padding: 0;
+    list-style: none;
+}
+
+.kept li {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-height: 44px;
+    border-top: 1px solid var(--line);
+    font-weight: 700;
+}
+
+.kept .icon {
+    color: var(--link);
+}
+
+.device summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    width: fit-content;
+    min-height: 44px;
+    padding: 8px 0;
+    border-radius: 8px;
+    list-style: none;
+    cursor: pointer;
+}
+
+.device summary::-webkit-details-marker {
+    display: none;
+}
+
+.device span:first-child > .icon {
+    margin-left: 4px;
+    color: var(--link);
+    vertical-align: -5px;
+}
+
+.device[open] span:first-child > .icon {
+    transform: rotate(180deg);
+}
+
+/* The long text must not push the other columns around */
+.device p {
+    contain: inline-size;
+    padding-bottom: 6px;
+}
+
+.how-to {
+    margin: 8px 0 0;
+    padding-left: 20px;
+}
+
+.how-to li {
+    padding: 6px 0 6px 4px;
+}
+
+.how-to li::marker {
+    color: var(--link);
+    font-weight: 800;
+}
+
+.deletion {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 14px 36px;
+    padding: 18px 0;
+    border-top: 1px solid var(--line);
+}
+
+.deletion > div {
+    flex: 999 1 380px;
+}
+
+.deletion > .ask {
+    flex: 1 1 280px;
+}
+
+.deletion summary {
+    width: 100%;
+}
+
+/* Without JavaScript the button stays visible, it closes the question again */
+@media (scripting: none) {
+    .deletion .form {
+        margin-top: 12px;
+    }
+}
+
+.fate {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 6px 16px;
+    margin: 8px 0 0;
+}
+
+.fate dt {
+    font-weight: 700;
+}
+
+.fate dd {
+    margin: 0;
+    color: var(--text);
+    text-wrap: pretty;
+}
+
+@container (max-width: 460px) {
+    .sign-ins li {
+        grid-template-columns: auto 1fr;
+    }
+
+    .sign-ins li > p {
+        grid-column: 2;
+    }
+
+    /* Leaves room for a date and a time in one line */
+    tr:has(.device) > th {
+        padding-right: 10px;
+    }
+
+    tr:has(.device) .btn {
+        padding: 0 10px;
+    }
+}
+
+/* No headline above, so the card starts level with the menu */
+.confirm {
+    justify-content: center;
+    margin-top: -8px;
+}
+
+.confirm > .card {
+    flex: 0 1 560px;
+}
+
+.confirm-what {
+    padding: 12px 16px;
+    border-radius: 14px;
+    background: #edf7ff;
+    font-weight: 700;
+    overflow-wrap: anywhere;
+}
+
 /* Narrow columns, on phones and next to the menu on small screens */
 
 @container (max-width: 860px) {

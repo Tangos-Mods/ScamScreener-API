@@ -26,14 +26,14 @@
 {%- endmacro %}
 
 {# Asks before something gets deleted. A <details> element, so it also works without JavaScript. #}
-{% macro ask(label, action, csrf_token) -%}
+{% macro ask(label, action, csrf_token, button="Delete", icon_name="trash") -%}
     <details class="ask" name="ask">
-        <summary class="icon-btn icon-btn-red" aria-label="{{ label }}" title="{{ label }}">{{ icon("trash") }}</summary>
+        <summary class="icon-btn icon-btn-red" aria-label="{{ label }}" title="{{ label }}">{{ icon(icon_name) }}</summary>
         <form method="post" action="{{ action }}" class="ask-box">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             {% if caller %}{{ caller() }}{% endif %}
             <strong class="ask-question">{{ label }}?</strong>
-            <button type="submit" class="btn btn-red">Delete</button>
+            <button type="submit" class="btn btn-red">{{ button }}</button>
             <button type="button" class="btn btn-soft" data-keep>Keep</button>
         </form>
     </details>
