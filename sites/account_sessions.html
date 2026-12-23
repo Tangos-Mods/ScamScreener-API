@@ -8,7 +8,7 @@
 
 {% block title %}Training Hub Sessions{% endblock %}
 {% block page_title %}Sessions{% endblock %}
-{% block page_intro %}Every device that is signed in to your account right now.{% endblock %}
+{% block page_intro %}Devices that are signed in to your account.{% endblock %}
 
 {% block content %}
 {% set others = sessions|rejectattr("is_current")|list %}
@@ -67,7 +67,7 @@
         <p class="muted">No signed-in device found.</p>
     {% endif %}
     {% if others %}<p class="list-end">
-        Every sign-in is listed, so a device can show up more than once.
+        A device shows up once per sign-in.
         {% if sessions|length >= 20 %}These are the 20 newest, “Sign out everywhere else” ends the older ones too.{% endif %}
         Something looks unfamiliar? Sign it out, then check your {{ linked_external_identities|map(attribute="provider_label")|unique|join(" and ") or "provider" }} account.
     </p>{% endif %}

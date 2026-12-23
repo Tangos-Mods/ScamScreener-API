@@ -2,19 +2,26 @@ from __future__ import annotations
 
 import html
 import logging
+from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 from fastapi import HTTPException, Path as PathParameter, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from ...asset_version import asset_version
 from ..config.settings import TrainingHubSettings
-from ..core.common import _request_client_ip
+from ..core.common import _format_file_size, _request_client_ip
 
 logger = logging.getLogger(__name__)
 
 # A larger number does not fit into the database and would end in a server error.
 RowId = Annotated[int, PathParameter(ge=1, le=2**63 - 1)]
+# Where somebody lands whose confirmation is over. The cookie that knew the page is gone by then.
+CONFIRMATION_OVER = "/account/security?error=" + quote_plus(
+    "This confirmation is no longer valid. It was already used, or its 10 minutes are over."
+)
+_HUB_CSS = f"/css/hub.css?v={asset_version(Path(__file__).resolve().parents[3])}"
 
 
 def same_site_redirect(url: str) -> HTMLResponse:
@@ -27,8 +34,10 @@ def same_site_redirect(url: str) -> HTMLResponse:
     target = html.escape(quote(url, safe=":/%#?=@[]!$&'()*+,;"), quote=True)
     return HTMLResponse(
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
-        f'<meta http-equiv="refresh" content="0;url={target}"><title>Redirecting</title></head>'
-        f'<body><a href="{target}">Continue</a></body></html>'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<meta http-equiv="refresh" content="0;url={target}"><title>Redirecting</title>'
+        f'<link rel="stylesheet" href="{_HUB_CSS}"></head>'
+        f'<body><a class="btn btn-gold passing" href="{target}">Continue</a></body></html>'
     )
 
 
@@ -103,7 +112,9 @@ async def read_upload_bytes(upload_file: UploadFile, max_bytes: int, chunk_size:
             break
         payload.extend(chunk)
         if len(payload) > max_bytes:
-            raise HTTPException(status_code=413, detail=f"File exceeds limit ({max_bytes} bytes).")
+            raise HTTPException(
+                status_code=413, detail=f"The file is bigger than the limit of {_format_file_size(max_bytes)}."
+            )
     return bytes(payload)
 
 

@@ -52,8 +52,9 @@
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <span class="avatar" aria-hidden="true">{{ current_user.username[:1]|upper }}</span>
                     <span class="side-user-name">
-                        <strong title="{{ current_user.username }}, {{ current_user.email }}">{{ current_user.username }}</strong>
+                        <strong title="{{ current_user.username }}">{{ current_user.username }}</strong>
                         <button type="submit">Sign out</button>
+                        <small title="{{ current_user.email }}">{{ current_user.email }}</small>
                     </span>
                 </form>
             </div>

@@ -404,7 +404,7 @@ def test_restore_by_an_admin_the_backup_does_not_know(hub: Hub) -> None:
         (b"", 400, "Uploaded backup file is empty."),
         (b"not an archive", 400, "not a readable backup archive"),
         (b"\x1f\x8b\x08\x00" + b"\x00" * 60, 400, "not a readable backup archive"),
-        (b"x" * 2_000, 413, "File exceeds limit (1000 bytes)."),
+        (b"x" * 2_000, 413, "The file is bigger than the limit of 1000 B."),
     ],
     ids=["empty", "text", "broken-gzip", "too-large"],
 )

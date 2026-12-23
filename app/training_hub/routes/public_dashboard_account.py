@@ -7,7 +7,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ..config.settings import SESSION_COOKIE_NAME, TrainingHubSettings
-from ..core.account_ops import _user_linked_client_identities
+from ..core.account_ops import _find_client_identity_to_link, _user_linked_client_identities
 from ..core.external_auth import (
     create_external_auth_redirect,
     external_auth_provider_display_name,
@@ -33,7 +33,7 @@ from ..core.mfa import (
     _create_auth_flow,
     _load_auth_flow,
 )
-from .public_utils import RowId, request_meta as _request_meta, same_site_redirect
+from .public_utils import CONFIRMATION_OVER, RowId, request_meta as _request_meta, same_site_redirect
 
 ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
 ACCOUNT_CONFIRM_TTL_MINUTES = 10
@@ -86,12 +86,12 @@ def _account_action_metadata(action: str) -> dict[str, str]:
         "data-purge": {
             "page": "privacy",
             "title": "Delete your uploads and cases",
-            "description": "Every file you uploaded is deleted, and every case that only you sent in. There is no undo.",
+            "description": "Every file you uploaded or a linked client sent is deleted, and every case that only you sent in. There is no undo.",
         },
         "account-delete": {
             "page": "privacy",
             "title": "Delete your account",
-            "description": "Your account is deleted, with your uploads and every case that only you sent in. There is no undo.",
+            "description": "Your account is deleted, with every file you uploaded or a linked client sent and every case that only you sent in. There is no undo.",
         },
     }
     return dict(metadata.get(str(action), {}))
@@ -291,16 +291,13 @@ async def _execute_confirmed_account_action(
             user_agent=user_agent,
         )
         refreshed_user = await run_in_threadpool(_refresh_user, settings.database_path, int(user["id"])) or user
-        notice = f"Client ID {link_result['normalized_client_id']} linked."
-        if str(link_result.get('status', '')) == "already-linked":
-            notice = f"Client ID {link_result['normalized_client_id']} is already linked to your account."
         return await run_in_threadpool(
             _render_account,
             request=request,
             templates=app.state.templates,
             settings=settings,
             user=refreshed_user,
-            notice=notice,
+            notice=f"Client ID {link_result['normalized_client_id']} linked.",
             page=page,
         )
 
@@ -573,8 +570,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             user_agent=user_agent,
         )
         if not bool(flow.get("ok")):
-            message = quote_plus(str(flow.get("error", "Confirmation required.")))
-            response = RedirectResponse(url=f"/account/{_account_action_page({})}?error={message}", status_code=303)
+            response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response
         if int(flow["user_id"]) != int(user["id"]):
@@ -615,7 +611,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             user_agent=user_agent,
         )
         if not bool(flow.get("ok")):
-            response = RedirectResponse(url="/account/security?error=Confirmation+required", status_code=303)
+            response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response
         if int(flow.get("user_id", 0)) != int(user["id"]):
@@ -637,7 +633,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
 
         confirm_token = str(request.cookies.get(ACCOUNT_CONFIRM_COOKIE_NAME, "")).strip()
         if not confirm_token:
-            response = RedirectResponse(url="/account/security?error=Confirmation+required", status_code=303)
+            response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response
         try:
@@ -676,7 +672,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             user_agent=user_agent,
         )
         if not bool(flow.get("ok")) or int(flow.get("user_id", 0)) != int(user["id"]):
-            response = RedirectResponse(url="/account/security?error=Confirmation+required", status_code=303)
+            response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response
         payload = dict(flow["payload"])
@@ -807,6 +803,21 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         if user is None:
             return RedirectResponse(url="/login", status_code=303)
         _validate_csrf_token(request, csrf_token)
+        client = await run_in_threadpool(
+            _find_client_identity_to_link, settings.database_path, int(user["id"]), client_id
+        )
+        if not bool(client["ok"]):
+            return await run_in_threadpool(
+                _render_account,
+                request=request,
+                templates=app.state.templates,
+                settings=settings,
+                user=user,
+                error=str(client["error"]),
+                status_code=int(client["status_code"]),
+                page="clients",
+                action_values=_action_values(client_id=client_id),
+            )
         source_ip, user_agent = _request_meta(request, settings)
         return _start_account_confirm_response(
             settings,

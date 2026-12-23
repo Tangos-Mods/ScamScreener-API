@@ -1,5 +1,5 @@
 {% extends "app.html" %}
-{% from "_upload_box.html" import upload_box, upload_result_box %}
+{% from "_upload_box.html" import unusual_name, upload_box, upload_result_box %}
 {% set active_page = "/dashboard/uploads" %}
 
 {% block title %}Training Hub Uploads{% endblock %}
@@ -7,7 +7,7 @@
 {% block page_intro %}Send in new cases and manage the files you already shared.{% endblock %}
 
 {% block content %}
-{% if upload_result %}{{ upload_result_box(upload_result) }}{% else %}{{ upload_box(csrf_token, max_mb) }}{% endif %}
+{% if upload_result %}{{ upload_result_box(upload_result) }}{% else %}{{ upload_box(csrf_token, max_upload_bytes) }}{% endif %}
 
 <section class="card" aria-labelledby="mine-title">
     <div class="card-head">
@@ -35,12 +35,12 @@
                     <td class="wide-only nowrap">{{ day }}, {{ time }}</td>
                     <th scope="row">
                         <span class="wide-only">{{ row.original_file_name }}</span>
-                        <span class="narrow-only nowrap">{{ day }}<span class="sub">{{ time }}, No. {{ row.id }}</span></span>
+                        <span class="narrow-only"><span class="nowrap">{{ day }}</span><span class="sub">{{ time }}, No. {{ row.id }}</span>{{ unusual_name(row.original_file_name) }}</span>
                         {% if row.status == "quarantined" %}{{ ui.chip("gold", "shield", "Held back") }}{% endif %}
                     </th>
                     <td class="num"><strong>{{ row.case_count|int_grouped }}</strong></td>
                     <td class="num wide-only nowrap">{{ row.size_bytes|file_size }}</td>
-                    <td class="wide-only"><code class="muted">{{ row.payload_sha256[:16] }}…</code></td>
+                    <td class="wide-only nowrap"><code class="muted">{{ row.payload_sha256[:10] }}…</code></td>
                     <td class="ask-cell">
                         <span class="row-actions">
                             <a class="icon-btn" href="/dashboard/uploads/{{ row.id }}/download" aria-label="Download upload {{ row.id }}" title="Download">{{ ui.icon("down") }}</a>

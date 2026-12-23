@@ -51,7 +51,7 @@ def register_public_dashboard_upload_routes(app: FastAPI, settings: TrainingHubS
             )
             status_code = {"accepted": 201, "quarantined": 202, "quota-exceeded": 429}.get(upload_result["status"], 200)
         except HTTPException as exception:
-            upload_result = {"error": str(exception.detail)}
+            upload_result = {"error": str(exception.detail), "unreadable": exception.status_code == 400}
             status_code = exception.status_code
 
         return await run_in_threadpool(

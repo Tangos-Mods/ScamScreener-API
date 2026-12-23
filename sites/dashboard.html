@@ -1,5 +1,5 @@
 {% extends "app.html" %}
-{% from "_upload_box.html" import upload_box %}
+{% from "_upload_box.html" import unusual_name, upload_box %}
 {% set active_page = "/dashboard" %}
 
 {% block title %}Training Hub Overview{% endblock %}
@@ -22,7 +22,7 @@
 {% endblock %}
 
 {% block content %}
-{{ upload_box(csrf_token, max_mb) }}
+{{ upload_box(csrf_token, max_upload_bytes) }}
 
 <div class="columns">
     <section class="card main-column" aria-labelledby="latest-title">
@@ -49,7 +49,8 @@
                         <td class="wide-only nowrap">{{ day }}, {{ time }}</td>
                         <th scope="row">
                             <span class="wide-only">{{ row.original_file_name }}</span>
-                            <span class="narrow-only nowrap">{{ day }}<span class="sub">{{ time }}, No. {{ row.id }}</span></span>
+                            <span class="narrow-only"><span class="nowrap">{{ day }}</span><span class="sub">{{ time }}, No. {{ row.id }}</span>{{ unusual_name(row.original_file_name) }}</span>
+                            {% if row.status == "quarantined" %}{{ ui.chip("gold", "shield", "Held back") }}{% endif %}
                         </th>
                         <td class="num"><strong>{{ row.case_count|int_grouped }}</strong></td>
                         <td class="num"><a class="icon-btn" href="/dashboard/uploads/{{ row.id }}/download" aria-label="Download upload {{ row.id }}" title="Download">{{ ui.icon("down") }}</a></td>

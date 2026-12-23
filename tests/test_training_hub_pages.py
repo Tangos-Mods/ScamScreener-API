@@ -120,6 +120,13 @@ def test_visitors_see_the_landing_page_with_real_numbers(visitor: TestClient, me
     assert "<strong>1</strong> uploads so far" in response.text
 
 
+def test_landing_page_offers_an_export_only_if_it_can_be_emailed(settings: TrainingHubSettings, visitor: TestClient) -> None:
+    assert "Once signed in you can delete uploads and your account." in visitor.get("/").text
+
+    with_email = _restarted(visitor, replace(settings, smtp_host="smtp.example.com", smtp_from_email="hub@example.com"))
+    assert "export your data by email, or delete uploads and your account." in with_email.get("/").text
+
+
 def test_signed_in_users_skip_the_landing_page(member: TestClient) -> None:
     response = member.get("/")
 
@@ -152,7 +159,26 @@ def test_upload_page_says_when_the_content_filter_held_cases_back(
     response = _upload(member, _case("case-c", "join discord.gg/y"))
     assert response.status_code == 202
     assert 'data-state="held"' in response.text
-    assert "0 of 1 cases accepted" in response.text
+    assert "0 of 1 case accepted" in response.text
+
+
+def test_upload_page_does_not_count_cases_a_moderator_rejected_before(
+    settings: TrainingHubSettings, member: TestClient, admin: TestClient
+) -> None:
+    _upload(member, _case("case-a", "hello"))
+    _set_case_status(settings, "case-a", "rejected")
+    _post(admin, "/admin/cases/rejected/delete")
+
+    mixed = _upload(member, _case("case-a", "hello again"), _case("case-b", "hi")).text
+    assert 'data-state="held"' in mixed
+    assert "1 of 2 cases accepted" in mixed
+    assert "1 skipped because a moderator rejected it before" in mixed
+    assert "Thank you!" in mixed
+
+    nothing_new = _upload(member, _case("case-a", "hello once more")).text
+    assert 'data-state="held"' in nothing_new
+    assert "0 of 1 case accepted" in nothing_new
+    assert "Thank you!" not in nothing_new
 
 
 def test_upload_page_recognises_a_file_sent_twice(member: TestClient) -> None:
@@ -169,7 +195,7 @@ def test_upload_page_recognises_a_file_sent_twice(member: TestClient) -> None:
     [
         (b"", 400, "Uploaded file is empty."),
         (b"no json", 400, "Invalid JSON on line 1"),
-        (b"x" * (1024 * 1024 + 1), 413, "File exceeds limit (1048576 bytes)."),
+        (b"x" * (1024 * 1024 + 1), 413, "The file is bigger than the limit of 1 MB."),
     ],
     ids=["empty", "broken", "too-big"],
 )
@@ -181,6 +207,53 @@ def test_upload_page_explains_why_a_file_was_refused(
     assert response.status_code == status_code
     assert 'data-state="error"' in response.text
     assert message in response.text
+    assert ("This is not a case file from the mod." in response.text) == (status_code == 400)
+
+
+def test_upload_box_names_the_exact_limit(settings: TrainingHubSettings, member: TestClient) -> None:
+    page = _restarted(member, replace(settings, max_upload_bytes=1_500_000)).get("/dashboard").text
+
+    assert 'data-max-bytes="1500000"' in page
+    assert "Up to 1.4 MB per file." in page
+
+
+@pytest.mark.parametrize("path", ["/dashboard", "/dashboard/uploads"])
+def test_upload_lists_mark_files_that_were_held_back(
+    settings: TrainingHubSettings, member: TestClient, path: str
+) -> None:
+    _upload(member, _case("case-a", "hello"))
+    assert "/dashboard/uploads/1/download" in member.get(path).text
+    assert "Held back</span>" not in member.get(path).text
+
+    _create_content_scrub_rule(
+        settings.database_path, actor_user_id=1, pattern_text="discord.gg", match_mode="contains", use_regex=False
+    )
+    _upload(member, _case("case-b", "join discord.gg/x"))
+    assert member.get(path).text.count("Held back</span>") == 1
+
+
+@pytest.mark.parametrize("path", ["/dashboard", "/dashboard/uploads"])
+def test_upload_lists_name_unusual_files_on_phones_too(member: TestClient, path: str) -> None:
+    csrf_token = member.cookies[CSRF_COOKIE_NAME]
+    for number, name in enumerate(["training-cases-v2.jsonl", "from-my-laptop.jsonl"]):
+        content = json.dumps(_case(f"case-{number}", "hello")).encode()
+        member.post("/dashboard/upload", data={"csrf_token": csrf_token}, files={"training_file": (name, content)})
+
+    page = member.get(path).text
+    # Once in the column of wide screens and once below the date, but the usual name only in the column
+    assert page.count(">from-my-laptop.jsonl<") == 2
+    assert page.count(">training-cases-v2.jsonl<") == 1
+
+
+def test_a_new_case_shows_its_messages_and_can_be_reviewed(admin: TestClient, member: TestClient) -> None:
+    _upload(member, _case("case-a", "free coins", label="safe"))
+
+    page = admin.get("/admin/cases/1").text
+
+    assert "<p>free coins</p>" in page
+    chips = [_text(chip).strip() for chip in re.findall(r'<span class="chip .*?</span>', page, re.S)]
+    assert chips[:2] == ["Submitted", "Safe"]
+    assert [_hidden_fields(form)["action"] for form in _forms(page, "/admin/cases/1/status")] == ["approve", "reject"]
 
 
 def test_case_list_filters_by_status_label_and_text(settings: TrainingHubSettings, admin: TestClient) -> None:
@@ -246,6 +319,52 @@ def test_blocked_requests_show_a_page(settings: TrainingHubSettings) -> None:
     assert response.headers["content-type"].startswith("text/html")
 
 
+def test_error_pages_say_what_to_do(member: TestClient) -> None:
+    too_old = member.post("/logout", data={"csrf_token": "from-yesterday"})
+    assert too_old.status_code == 403
+    assert "This page was open too long" in too_old.text
+    assert "Nothing was changed." in too_old.text
+    assert "CSRF" not in _text(too_old.text)
+
+    typed_by_hand = member.get("/dashboard/upload")
+    assert typed_by_hand.status_code == 405
+    assert typed_by_hand.headers["allow"] == "POST"
+    assert "This address only works through a button on its page." in typed_by_hand.text
+
+
+def test_too_many_requests_say_when_it_goes_on(settings: TrainingHubSettings, visitor: TestClient) -> None:
+    client = _restarted(visitor, replace(settings, enable_rate_limit=True))
+    for _ in range(20):
+        assert client.get("/auth/external/github").status_code == 303
+
+    limited = client.get("/auth/external/github")
+
+    assert limited.status_code == 429
+    minutes = -(-int(limited.headers["retry-after"]) // 60)
+    assert f"It works again in {minutes} minute" in limited.text
+
+
+def test_unexpected_errors_show_a_page_without_details(settings: TrainingHubSettings) -> None:
+    app = create_training_hub_app(settings)
+
+    def broken() -> None:
+        raise RuntimeError("secret detail")
+
+    app.add_api_route("/broken", broken)
+    app.add_api_route("/api/v1/broken", broken)
+    client = TestClient(app, raise_server_exceptions=False)
+
+    page = client.get("/broken")
+    assert page.status_code == 500
+    assert "Something broke on our side" in page.text
+    assert "secret detail" not in page.text
+    assert "default-src 'self'" in page.headers["content-security-policy"]
+    assert page.headers["cache-control"] == "no-store, max-age=0"
+
+    api = client.get("/api/v1/broken")
+    assert (api.status_code, api.text) == (500, "Internal Server Error")
+
+
 def test_fonts_and_pictures_are_served(visitor: TestClient) -> None:
     assert visitor.get("/css/fonts/nunito.woff2").headers["content-type"] == "font/woff2"
     assert visitor.get("/css/img/mark-training.svg").headers["content-type"].startswith("image/svg+xml")
@@ -281,6 +400,7 @@ def test_numbers_dates_and_sizes_are_easy_to_read() -> None:
     assert common._format_file_size(512) == "512 B"
     assert common._format_file_size(829_440) == "810 KB"
     assert common._format_file_size(1_258_291) == "1.2 MB"
+    assert common._format_file_size(5 * 1024 * 1024) == "5 MB"
 
 
 def test_devices_get_a_friendly_name() -> None:
@@ -369,6 +489,13 @@ def test_session_list_tells_the_devices_apart(settings: TrainingHubSettings, mem
     assert "Signed out everywhere else. Sessions ended: 0." in everywhere
 
 
+def test_every_signed_in_page_names_the_account(member: TestClient) -> None:
+    menu = member.get("/account/sessions").text.partition('class="side-user"')[2]
+
+    assert ">mia</strong>" in menu
+    assert ">mia@example.com<" in menu
+
+
 def test_security_page_says_why_the_admin_pages_are_locked(settings: TrainingHubSettings, admin: TestClient) -> None:
     assert "admin-mfa-setup" not in admin.get("/account/security").text
 
@@ -396,6 +523,30 @@ def test_confirm_page_comes_before_the_provider(settings: TrainingHubSettings, m
     assert '<a class="btn btn-soft" href="/account/clients">' in page.text
 
 
+def test_a_client_that_cannot_be_linked_is_named_before_the_provider(
+    settings: TrainingHubSettings, member: TestClient, admin: TestClient
+) -> None:
+    mine, theirs, unknown = (f"7d0f8e2b-41c7-4c1d-9a52-3f2a9c147b1{end}" for end in "abc")
+    _link_client(settings, mine)
+    _link_client(settings, theirs)
+    with sqlite3.connect(settings.database_path) as connection:
+        connection.execute("UPDATE client_identities SET linked_user_id = 2 WHERE normalized_client_id = ?", (theirs,))
+        connection.commit()
+
+    refused = _post(member, "/account/clients/link", client_id=unknown)
+    assert refused.status_code == 404
+    assert "Client ID is unknown. Upload once from the mod before linking it here." in refused.text
+    assert f'value="{unknown}"' in refused.text
+
+    taken = _post(member, "/account/clients/link", client_id=theirs)
+    assert taken.status_code == 409
+    assert "Client ID is already linked to another account." in taken.text
+
+    known = _post(member, "/account/clients/link", client_id=mine.upper())
+    assert known.status_code == 409
+    assert "Client ID is already linked to your account." in known.text
+
+
 @pytest.mark.parametrize(
     ("path", "other_path"),
     [
@@ -415,6 +566,17 @@ def test_wrong_confirmation_keeps_only_that_question_open(member: TestClient, pa
     assert not re.match(r"<details[^>]* open[ >]", other)
     assert "yes please" not in other
     assert 'role="alert"' not in other
+
+
+def test_questions_have_a_name_and_errors_belong_to_their_field(member: TestClient) -> None:
+    _upload(member, _case("case-a", "hello"))
+
+    assert 'role="group" aria-label="Delete upload 1?"' in member.get("/dashboard/uploads").text
+    assert 'role="group" aria-label="Delete your account?"' in member.get("/account/privacy").text
+
+    refused = _post(member, "/account/privacy/data/purge", confirmation="erase it").text
+    assert refused.count('aria-invalid="true" aria-describedby="question-error"') == 1
+    assert refused.count('id="question-error"') == 1
 
 
 def test_exports_need_email_and_show_their_state(settings: TrainingHubSettings, member: TestClient) -> None:
@@ -743,6 +905,12 @@ def test_deleting_an_account_offers_an_email_only_if_it_can_be_sent(
     box = re.search(r'<input type="checkbox" name="notify_user_email" value="yes"[^>]*>', form)[0]
     assert ("disabled" in box) is not bool(smtp_host)
     assert ("Email is not set up on this server" in form) is not bool(smtp_host)
+
+
+def test_user_list_names_the_roles(admin: TestClient, member: TestClient) -> None:
+    rows = re.findall(r'<th scope="row">(\w+).*?<span class="chip .*?</svg>(\w+)', admin.get("/admin/users").text, re.S)
+
+    assert dict(rows) == {"boss": "Admin", "mia": "Member"}
 
 
 def test_user_list_shows_names_and_addresses_as_text(settings: TrainingHubSettings, admin: TestClient) -> None:

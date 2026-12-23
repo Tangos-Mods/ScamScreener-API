@@ -29,7 +29,7 @@
 {% macro ask(label, action, csrf_token, button="Delete", icon_name="trash") -%}
     <details class="ask" name="ask">
         <summary class="icon-btn icon-btn-red" aria-label="{{ label }}" title="{{ label }}">{{ icon(icon_name) }}</summary>
-        <form method="post" action="{{ action }}" class="ask-box">
+        <form method="post" action="{{ action }}" class="ask-box" role="group" aria-label="{{ label }}?">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             {% if caller is defined %}{{ caller() }}{% endif %}
             <strong class="ask-question">{{ label }}?</strong>
@@ -43,10 +43,10 @@
 {% macro ask_first(label, action, csrf_token, button="Delete", keep="Keep", tone="red", open=false, error="", enctype="") -%}
     <details class="ask ask-inline"{% if open %} open{% endif %}>
         <summary class="btn btn-{{ tone }}">{{ label }}</summary>
-        <form method="post" action="{{ action }}"{% if enctype %} enctype="{{ enctype }}"{% endif %} class="form">
+        <form method="post" action="{{ action }}"{% if enctype %} enctype="{{ enctype }}"{% endif %} class="form" role="group" aria-label="{{ label|striptags }}?">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             {{ caller() }}
-            {% if error %}<p class="field-error" role="alert">{{ error }}</p>{% endif %}
+            {% if error %}<p id="question-error" class="field-error" role="alert">{{ error }}</p>{% endif %}
             <div class="form-actions">
                 <button type="submit" class="btn btn-{{ 'red' if tone == 'red' else 'gold' }}">{{ button }}</button>
                 <button type="button" class="btn btn-soft" data-keep>{{ keep }}</button>

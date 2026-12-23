@@ -25,7 +25,7 @@ from ..core.hub_core import (
     _validate_csrf_token,
 )
 from ..core.mfa import _consume_auth_flow_by_id, _create_auth_flow, _load_auth_flow
-from .public_utils import logger, request_meta as _request_meta, same_site_redirect
+from .public_utils import CONFIRMATION_OVER, logger, request_meta as _request_meta, same_site_redirect
 
 _ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
 _ACCOUNT_CONFIRM_TTL_MINUTES = 10
@@ -170,10 +170,11 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
             logger.exception("External auth callback failed for provider=%s.", provider)
             return RedirectResponse(url="/login?error=External+sign-in+failed", status_code=303)
         if not bool(callback_result.get("ok")):
-            return RedirectResponse(
-                url=f"/login?error={quote_plus(str(callback_result.get('error', 'External sign-in failed.')))}",
-                status_code=303,
-            )
+            error = str(callback_result.get("error", "External sign-in failed."))
+            if _step_up_confirm_token(str(callback_result.get("redirect_path", ""))):
+                # Still signed in, and the question is still open: back to it instead of to the login page.
+                return same_site_redirect(f"/account/confirm?error={quote_plus(error + ' Nothing was changed.')}")
+            return RedirectResponse(url=f"/login?error={quote_plus(error)}", status_code=303)
 
         redirect_path = str(callback_result.get("redirect_path", "/dashboard"))
         confirm_token = _step_up_confirm_token(redirect_path)
@@ -186,7 +187,7 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
                 user_agent=user_agent,
             )
             if not bool(flow.get("ok")):
-                return same_site_redirect("/account/security?error=External+confirmation+expired")
+                return same_site_redirect(CONFIRMATION_OVER)
 
             profile = callback_result["profile"]
             linked_result = await run_in_threadpool(lookup_external_identity_user, settings, profile)

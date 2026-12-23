@@ -130,8 +130,15 @@ def complete_external_auth_exchange(
     if not bool(flow.get("ok")):
         return flow
 
+    redirect_path = str(flow["redirect_path"])
     if not code.strip():
-        return {"ok": False, "error": "Authorization code is missing.", "status_code": 400}
+        # That is how a provider sends back somebody who cancelled
+        return {
+            "ok": False,
+            "error": "The sign-in was not completed.",
+            "status_code": 400,
+            "redirect_path": redirect_path,
+        }
 
     if normalized_provider == EXTERNAL_AUTH_PROVIDER_GITHUB:
         profile = _github_profile_from_code(
@@ -151,11 +158,11 @@ def complete_external_auth_exchange(
 
     allowed_result = _authorize_external_profile(settings, profile)
     if not bool(allowed_result.get("ok")):
-        return allowed_result
+        return {**allowed_result, "redirect_path": redirect_path}
 
     return {
         "ok": True,
-        "redirect_path": str(flow["redirect_path"]),
+        "redirect_path": redirect_path,
         "profile": profile,
     }
 
@@ -324,21 +331,21 @@ def _consume_external_auth_state(
             (state_hash,),
         ).fetchone()
         if row is None or row["consumed_at"] is not None:
-            return {"ok": False, "error": "Authorization state is invalid or expired.", "status_code": 400}
+            return {"ok": False, "error": "This sign-in is no longer valid. Please start again.", "status_code": 400}
         if str(row["provider"] or "").strip() != provider:
             connection.execute(
                 "UPDATE external_auth_states SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
                 (now_iso, int(row["id"])),
             )
             connection.commit()
-            return {"ok": False, "error": "Authorization state is invalid or expired.", "status_code": 400}
+            return {"ok": False, "error": "This sign-in is no longer valid. Please start again.", "status_code": 400}
         if str(row["expires_at"] or "") <= now_iso:
             connection.execute(
                 "UPDATE external_auth_states SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
                 (now_iso, int(row["id"])),
             )
             connection.commit()
-            return {"ok": False, "error": "Authorization state has expired.", "status_code": 400}
+            return {"ok": False, "error": "This sign-in took longer than 10 minutes. Please start again.", "status_code": 400}
 
         expected_user_agent = _normalize_user_agent_for_binding(str(row["user_agent"] or ""))
         actual_user_agent = _normalize_user_agent_for_binding(user_agent)
@@ -348,7 +355,7 @@ def _consume_external_auth_state(
                 (now_iso, int(row["id"])),
             )
             connection.commit()
-            return {"ok": False, "error": "Authorization state is invalid for this client.", "status_code": 400}
+            return {"ok": False, "error": "This sign-in began in another browser. Please start again.", "status_code": 400}
 
         connection.execute(
             "UPDATE external_auth_states SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",

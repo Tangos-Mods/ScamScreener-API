@@ -24,6 +24,9 @@
         const close = event.target.closest("[data-close-notice]");
         if (close) {
             close.closest(".notice").remove();
+            const heading = document.querySelector("h1");
+            heading.tabIndex = -1;
+            heading.focus({ preventScroll: true });
         }
     });
 
@@ -96,6 +99,7 @@
 
     input.addEventListener("change", pick);
     box.querySelector(".drop-reset").addEventListener("click", function () {
+        window.stop();
         reset();
         input.focus();
     });
@@ -122,9 +126,15 @@
         });
     });
     box.addEventListener("drop", function (event) {
-        if (event.dataTransfer.files.length === 1 && box.dataset.state !== "sending") {
-            input.files = event.dataTransfer.files;
-            pick();
+        if (box.dataset.state === "sending" || !event.dataTransfer.files.length) {
+            return;
         }
+        if (event.dataTransfer.files.length > 1) {
+            input.value = "";
+            show("error", "One file at a time", "Nothing was uploaded. Drop a single file here.", "#i-warn");
+            return;
+        }
+        input.files = event.dataTransfer.files;
+        pick();
     });
 })();

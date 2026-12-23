@@ -80,7 +80,7 @@ def _dashboard_context(
     page: str,
 ) -> dict[str, Any]:
     context = _signed_in_context(request, settings, user, notice, error)
-    context["max_mb"] = settings.max_upload_bytes // (1024 * 1024)
+    context["max_upload_bytes"] = settings.max_upload_bytes
     user_id = int(user["id"])
     summary = _user_upload_summary(settings.database_path, user_id)
     context["upload_count"] = summary["upload_count"]

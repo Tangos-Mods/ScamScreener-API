@@ -71,11 +71,12 @@ def _user_linked_client_identities(database_path: Path | str, user_id: int) -> l
     ]
 
 
-def _link_client_identity_to_user(database_path: Path | str, user_id: int, client_id: str) -> dict[str, Any]:
+def _find_client_identity_to_link(database_path: Path | str, user_id: int, client_id: str) -> dict[str, Any]:
+    """Look up a client ID and say whether this user can link it. Changes nothing."""
     try:
         normalized_client_id = _normalize_client_id(client_id)
     except HTTPException as exception:
-        return {"ok": False, "error": str(exception.detail), "status_code": int(exception.status_code)}
+        return {"ok": False, "error": "This is not a client ID.", "status_code": int(exception.status_code)}
 
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
@@ -85,63 +86,55 @@ def _link_client_identity_to_user(database_path: Path | str, user_id: int, clien
                 ci.id,
                 ci.normalized_client_id,
                 ci.linked_user_id,
-                ci.linked_at,
                 COUNT(up.id) AS upload_count,
                 COALESCE(SUM(up.case_count), 0) AS case_count
             FROM client_identities ci
             LEFT JOIN uploads up ON up.client_identity_id = ci.id
             WHERE ci.normalized_client_id = ?
-            GROUP BY ci.id, ci.normalized_client_id, ci.linked_user_id, ci.linked_at
+            GROUP BY ci.id, ci.normalized_client_id, ci.linked_user_id
             """,
             (normalized_client_id,),
         ).fetchone()
-        if row is None:
-            return {
-                "ok": False,
-                "error": "Client ID is unknown. Upload once from the mod before linking it here.",
-                "status_code": 404,
-            }
-
-        linked_user_id = row["linked_user_id"]
-        if linked_user_id is not None and int(linked_user_id) != int(user_id):
-            return {
-                "ok": False,
-                "error": "Client ID is already linked to another account.",
-                "status_code": 409,
-            }
-
-        if linked_user_id is None:
-            linked_at = _now_utc_iso()
-            cursor = connection.execute(
-                """
-                UPDATE client_identities
-                SET linked_user_id = ?, linked_at = ?
-                WHERE id = ? AND linked_user_id IS NULL
-                """,
-                (int(user_id), linked_at, int(row["id"])),
-            )
-            if int(cursor.rowcount or 0) != 1:
-                connection.rollback()
-                return {
-                    "ok": False,
-                    "error": "Client ID link could not be completed. Please retry.",
-                    "status_code": 409,
-                }
-            connection.commit()
-            status = "linked"
-        else:
-            linked_at = str(row["linked_at"] or "")
-            status = "already-linked"
-
+    if row is None:
+        return {
+            "ok": False,
+            "error": "Client ID is unknown. Upload once from the mod before linking it here.",
+            "status_code": 404,
+        }
+    if row["linked_user_id"] is not None:
+        owner = "your" if int(row["linked_user_id"]) == int(user_id) else "another"
+        return {"ok": False, "error": f"Client ID is already linked to {owner} account.", "status_code": 409}
     return {
         "ok": True,
-        "status": status,
         "client_identity_id": int(row["id"]),
         "normalized_client_id": normalized_client_id,
-        "linked_at": linked_at,
         "upload_count": int(row["upload_count"] or 0),
         "case_count": int(row["case_count"] or 0),
     }
+
+
+def _link_client_identity_to_user(database_path: Path | str, user_id: int, client_id: str) -> dict[str, Any]:
+    client = _find_client_identity_to_link(database_path, user_id, client_id)
+    if not client["ok"]:
+        return client
+    with sqlite3.connect(database_path) as connection:
+        cursor = connection.execute(
+            """
+            UPDATE client_identities
+            SET linked_user_id = ?, linked_at = ?
+            WHERE id = ? AND linked_user_id IS NULL
+            """,
+            (int(user_id), _now_utc_iso(), client["client_identity_id"]),
+        )
+        linked = int(cursor.rowcount or 0) == 1
+        connection.commit()
+    if not linked:
+        return {
+            "ok": False,
+            "error": "Client ID link could not be completed. Please retry.",
+            "status_code": 409,
+        }
+    return client
 
 
 def _unlink_client_identity_from_user(database_path: Path | str, user_id: int, client_identity_id: int) -> dict[str, Any]:

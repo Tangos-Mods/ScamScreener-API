@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from starlette.background import BackgroundTask
 
 from ..config.settings import TrainingHubSettings
+from ..core.common import _format_file_size
 from ..core.hub_core import (
     _create_audit_log,
     _create_backup_archive,
@@ -92,7 +93,7 @@ def register_admin_backup_routes(app: FastAPI, settings: TrainingHubSettings) ->
         size_bytes = int(backup_file.size or 0)
         max_bytes = int(settings.backup_restore_max_bytes)
         if size_bytes > max_bytes:
-            return await run_in_threadpool(_render_error, f"File exceeds limit ({max_bytes} bytes).", 413)
+            return await run_in_threadpool(_render_error, f"The file is bigger than the limit of {_format_file_size(max_bytes)}.", 413)
         if size_bytes == 0:
             return await run_in_threadpool(_render_error, "Uploaded backup file is empty.", 400)
 

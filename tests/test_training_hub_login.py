@@ -114,6 +114,13 @@ def test_first_sign_in_creates_the_account_and_a_session(hub: Hub, provider: Pro
     assert audit_actions(hub) == ["auth.external.login.success"]
 
 
+def test_cancelled_sign_in_says_so(hub: Hub, provider: Provider) -> None:
+    client = TestClient(hub.create_app())
+    response = finish(client, begin(client), code="")
+    assert "The sign-in was not completed." in client.get(response.headers["location"]).text
+    assert hub.scalar("SELECT COUNT(*) FROM users") == 0
+
+
 # --- confirmation of account actions ------------------------------------------------------------------------------
 
 
@@ -143,8 +150,29 @@ def test_confirmed_action_runs_once(hub: Hub, provider: Provider) -> None:
     assert next_page(finish(client, state)) == "/account/confirm/complete"
     assert "Deleted 0 uploads." in client.get("/account/confirm/complete").text
     response = client.get("/account/confirm/complete", follow_redirects=False)
-    assert response.headers["location"] == "/account/security?error=Confirmation+required"
+    assert "This confirmation is no longer valid." in client.get(response.headers["location"]).text
     assert audit_actions(hub).count("account.data.purged") == 1
+
+
+def test_cancelled_confirmation_changes_nothing_and_can_be_tried_again(hub: Hub, provider: Provider) -> None:
+    client = TestClient(hub.create_app())
+    sign_in(client)
+    request_purge(client)
+
+    # The session cookie only comes along if the way back leads over a page of this site.
+    page = client.get(next_page(finish(client, begin_confirmation(client), code="")))
+
+    assert "<h1>Delete your uploads and cases</h1>" in page.text
+    assert "The sign-in was not completed. Nothing was changed." in page.text
+    assert "account.data.purged" not in audit_actions(hub)
+    assert next_page(finish(client, begin_confirmation(client))) == "/account/confirm/complete"
+
+
+def test_page_on_the_way_to_the_provider_belongs_to_the_hub(hub: Hub, provider: Provider) -> None:
+    client = TestClient(hub.create_app())
+    page = sign_in(client).text
+    assert re.search(r'<link rel="stylesheet" href="/css/hub\.css\?v=\w+">', page)
+    assert '<a class="btn btn-gold passing" href="/dashboard">Continue</a>' in page
 
 
 def test_confirmation_by_another_identity_is_refused(hub: Hub, provider: Provider) -> None:

@@ -5,7 +5,7 @@ import contextlib
 import logging
 from dataclasses import replace
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from urllib.parse import urlsplit
 
 from fastapi.concurrency import run_in_threadpool
@@ -208,24 +208,35 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
     app.mount("/css", StaticFiles(directory=str(base_dir / "css")), name="css")
     app.mount("/js", StaticFiles(directory=str(base_dir / "js")), name="js")
 
-    def _error_response(request: Request, status_code: int, message: str) -> Response:
+    def _error_response(
+        request: Request, status_code: int, message: str, headers: Mapping[str, str] | None = None
+    ) -> Response:
         """People get a page, the mod and other API clients keep their short answers."""
         if request.url.path.startswith("/api/"):
-            return PlainTextResponse(message, status_code=status_code)
-        context = {"status_code": status_code, "message": message}
-        return app.state.templates.TemplateResponse(request, "error.html", context, status_code=status_code)
+            return PlainTextResponse(message, status_code=status_code, headers=headers)
+        context = {"status_code": status_code, "message": message, "headers": headers or {}}
+        return app.state.templates.TemplateResponse(
+            request, "error.html", context, status_code=status_code, headers=headers
+        )
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exception: HTTPException) -> Response:
         if request.url.path.startswith("/api/"):
             return await http_exception_handler(request, exception)
-        return _error_response(request, exception.status_code, str(exception.detail))
+        return _error_response(request, exception.status_code, str(exception.detail), exception.headers)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exception: RequestValidationError) -> Response:
         if request.url.path.startswith("/api/"):
             return await request_validation_exception_handler(request, exception)
         return _error_response(request, 422, "The request was incomplete or had an unexpected value.")
+
+    @app.exception_handler(Exception)
+    async def unexpected_error(request: Request, exception: Exception) -> Response:
+        # This answer does not pass the middleware below, so it gets its headers here.
+        response = _error_response(request, 500, "Internal Server Error")
+        _apply_no_store_headers(response, request)
+        return _apply_security_headers(response, settings.enforce_https, request.url.path)
 
     async def _persistent_api_metrics_worker() -> None:
         while True:
@@ -310,8 +321,9 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
                         window_seconds,
                     )
                     if not allowed:
-                        limited = _error_response(request, 429, "Too many requests.")
-                        limited.headers["Retry-After"] = str(retry_after)
+                        limited = _error_response(
+                            request, 429, "Too many requests.", {"Retry-After": str(retry_after)}
+                        )
                         if set_csrf_cookie:
                             limited.set_cookie(
                                 CSRF_COOKIE_NAME,

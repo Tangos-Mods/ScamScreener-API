@@ -10,7 +10,7 @@
 {% macro confirm_field(id, phrase, action) %}
     <div class="field">
         <label for="{{ id }}">Type {{ phrase }}</label>
-        <input id="{{ id }}" class="input" type="text" name="confirmation" placeholder="{{ phrase }}" autocomplete="off" spellcheck="false" value="{{ action_values.get('confirmation', '') if active_action == action }}"{% if active_action == action %} aria-invalid="true" autofocus{% endif %} required>
+        <input id="{{ id }}" class="input" type="text" name="confirmation" placeholder="{{ phrase }}" autocomplete="off" spellcheck="false" value="{{ action_values.get('confirmation', '') if active_action == action }}"{% if active_action == action %} aria-invalid="true" aria-describedby="question-error" autofocus{% endif %} required>
     </div>
 {% endmacro %}
 

@@ -289,7 +289,7 @@
 
 .prices {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     align-items: center;
     gap: 32px 48px;
 }
@@ -315,6 +315,11 @@
 .prices tbody th {
     padding-block: 9px;
     overflow-wrap: normal;
+}
+
+/* Without a width the picture asks for 300px and pushes the table out of the card */
+.prices .balance-track {
+    width: 0;
 }
 
 .prices td.num {
@@ -357,6 +362,10 @@
 
 .data p {
     color: #cfe0f2;
+}
+
+.data :focus-visible {
+    outline-color: currentColor;
 }
 
 .data-icon {
@@ -647,6 +656,16 @@
     white-space: nowrap;
 }
 
+.side-user small {
+    flex: 1 0 100%;
+    margin-top: -8px;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 14px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .side-user button {
     min-height: 44px;
     padding: 0;
@@ -878,6 +897,12 @@
     overflow-wrap: anywhere;
 }
 
+.drop-text small {
+    display: block;
+    color: var(--muted);
+    font-size: 15px;
+}
+
 .drop-progress {
     display: none;
     height: 12px;
@@ -915,12 +940,18 @@
     display: none;
 }
 
-[data-state="ready"] :is(.drop-send, .drop-reset) {
+[data-state="ready"] :is(.drop-send, .drop-reset),
+[data-state="sending"] .drop-reset {
     display: inline-flex;
 }
 
 [data-state="sending"] .drop-progress {
     display: block;
+}
+
+/* Its label is gone in these states, so the field may not take the focus either */
+:is([data-state="ready"], [data-state="sending"]) input[type="file"] {
+    visibility: hidden;
 }
 
 @media (scripting: none) {
@@ -1455,11 +1486,11 @@
 
 @container (max-width: 460px) {
     .sign-ins li {
-        grid-template-columns: auto 1fr;
+        display: block;
     }
 
-    .sign-ins li > p {
-        grid-column: 2;
+    .sign-ins .tile {
+        display: none;
     }
 
     /* Leaves room for a date and a time in one line */
@@ -1747,6 +1778,8 @@
     height: 30px;
     border-radius: 15px;
     background: radial-gradient(circle at 15px, #fff 11px, transparent 12px) #5f7288;
+    /* Contrast themes would paint over the knob */
+    forced-color-adjust: none;
 }
 
 .switch[aria-checked="true"]::after {
@@ -2261,7 +2294,7 @@
 
     .hero,
     .prices {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 
     .hero-text {
@@ -2309,6 +2342,18 @@
     .bar .other-hub,
     .prices .balance-track {
         display: none;
+    }
+
+    .prices .card {
+        padding: 16px 16px 10px;
+    }
+
+    .prices .list :is(td, th) {
+        padding-inline: 0 4px;
+    }
+
+    .prices .balance > span {
+        width: auto;
     }
 
     .shell.clouds {
