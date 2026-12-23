@@ -157,7 +157,6 @@ def _ingest_cases_from_upload(
     upload_id: int,
     parsed_cases: list[dict[str, Any]],
     linked_user_id: int | None = None,
-    batch_size: int = _CASE_BATCH_SIZE,
 ) -> tuple[int, int, int]:
     """Index the cases of an upload and bring the reviewed cases up to date.
 
@@ -188,22 +187,15 @@ def _ingest_cases_from_upload(
     known = 0
     skipped_rejected = 0
 
-    def _ingest_batch(batch: dict[str, dict[str, Any]]) -> None:
-        nonlocal inserted, known, skipped_rejected
-        rows_by_case_id = _lock_training_cases(connection, list(batch))
-        if len(batch) == 1:
-            rows_by_case_id = dict(zip(batch, rows_by_case_id.values()))
-        elif any(case_id not in batch for case_id in rows_by_case_id):
-            # The query returned other IDs than asked for. One by one, each ID gets its own answer.
-            for case_id, payload in batch.items():
-                _ingest_batch({case_id: payload})
-            return
-
+    # A file may repeat a caseId. The last version wins, as it does across uploads.
+    latest_by_case_id = {_case_id(payload): payload for payload in parsed_cases}
+    for batch in _batches(list(latest_by_case_id.items()), _CASE_BATCH_SIZE):
+        rows_by_case_id = _lock_training_cases(connection, [case_id for case_id, _ in batch])
         accepted: dict[str, dict[str, Any]] = {}
         new_rows: list[tuple[Any, ...]] = []
         changed_rows: list[tuple[Any, ...]] = []
         unchanged_ids: list[int] = []
-        for case_id, payload in batch.items():
+        for case_id, payload in batch:
             existing = rows_by_case_id.get(case_id)
             if existing is not None and _is_tombstoned_case(existing):
                 skipped_rejected += 1
@@ -275,10 +267,6 @@ def _ingest_cases_from_upload(
                 (now, upload_id, *unchanged_ids),
             )
 
-    # A file may repeat a caseId. The last version wins, as it does across uploads.
-    latest_by_case_id = {_case_id(payload): payload for payload in parsed_cases}
-    for batch in _batches(list(latest_by_case_id.items()), batch_size):
-        _ingest_batch(dict(batch))
     return inserted, known, skipped_rejected
 
 

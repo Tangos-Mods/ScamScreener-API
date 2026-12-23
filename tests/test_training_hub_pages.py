@@ -165,6 +165,7 @@ def test_ids_that_do_not_fit_into_the_database_are_refused(hub: Hub) -> None:
             f"/admin/scrub-rules/{row_id}/delete",
             f"/dashboard/uploads/{row_id}/delete",
             f"/account/sessions/{row_id}/revoke",
+            f"/account/clients/{row_id}/unlink",
         ):
             assert client.post(path, data=form).status_code == 422, path
     assert client.get(f"/admin/cases/{2**63 - 1}").status_code == 404

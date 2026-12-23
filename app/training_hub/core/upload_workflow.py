@@ -86,13 +86,7 @@ def _accept_training_upload(
             quarantined_case_count,
         )
 
-    attempts = 0
-
     def _store_upload(connection) -> dict[str, Any]:
-        nonlocal attempts
-        attempts += 1
-        # Writing the cases together has failed twice, so write them one by one.
-        ingest_options = {"batch_size": 1} if attempts > 2 else {}
         client_identity_id: int | None = None
         linked_user_id: int | None = None
         if normalized_client_id:
@@ -151,7 +145,6 @@ def _accept_training_upload(
                     linked_user_id=linked_user_id,
                     upload_id=int(own_existing["id"]),
                     parsed_cases=accepted_cases,
-                    **ingest_options,
                 )
             return {
                 "status": "duplicate",
@@ -224,7 +217,6 @@ def _accept_training_upload(
             linked_user_id=linked_user_id,
             upload_id=upload_id,
             parsed_cases=accepted_cases,
-            **ingest_options,
         )
 
         details_suffix = audit_details_suffix

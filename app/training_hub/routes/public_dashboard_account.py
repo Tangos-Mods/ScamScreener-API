@@ -824,7 +824,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
     @app.post("/account/clients/{client_identity_id}/unlink", response_class=HTMLResponse)
     async def unlink_client_id(
         request: Request,
-        client_identity_id: int,
+        client_identity_id: RowId,
         csrf_token: str = Form(...),
     ):
         user = request.state.user
