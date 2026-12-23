@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ subject }}</title>
+</head>
+<body bgcolor="#EAF6FF" style="margin:0;padding:0;background-color:#EAF6FF;">
+<div style="display:none;max-height:0;overflow:hidden;font-size:1px;line-height:1px;color:#EAF6FF;mso-hide:all;">{{ self.intro() }}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#EAF6FF" style="background-color:#EAF6FF;">
+    <tr>
+        <td align="center" style="padding:24px 12px;">
+            <!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
+            <table role="presentation" width="100%" cellpadding="20" cellspacing="0" border="0" style="max-width:600px;">
+                <tr>
+                    <td bgcolor="#79C6FF" style="padding:18px 28px;background-color:#79C6FF;border-radius:22px 22px 0 0;font-family:Nunito,'Segoe UI',Arial,sans-serif;font-size:14px;line-height:1.3;color:#10233F;">
+                        <strong style="font-size:22px;">ScamScreener</strong><br>Training Hub
+                    </td>
+                </tr>
+                <tr>
+                    <td bgcolor="#FFFFFF" style="padding:26px 28px 28px;background-color:#FFFFFF;border-radius:0 0 22px 22px;font-family:Nunito,'Segoe UI',Arial,sans-serif;font-size:16px;line-height:1.6;color:#24384F;">
+                        <h1 style="margin:0 0 8px;font-size:26px;line-height:1.25;color:#10233F;">{% block heading %}{% endblock %}</h1>
+                        <p style="margin:0 0 20px;">{% block intro %}{% endblock %}</p>
+                        <table role="presentation" width="100%" cellpadding="12" cellspacing="0" border="0" bgcolor="#EDF7FF" style="background-color:#EDF7FF;border-radius:16px;">
+                            {% for label, value in facts %}
+                                <tr>
+                                    <td style="padding:{{ 16 if loop.first else 0 }}px 20px 14px;font-family:Nunito,'Segoe UI',Arial,sans-serif;font-size:16px;line-height:1.5;color:#10233F;word-break:break-word;overflow-wrap:anywhere;">
+                                        <span style="font-size:14px;color:#44566F;">{{ label }}</span><br><strong>{{ value }}</strong>
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </table>
+                        <p style="margin:20px 0 0;">{% block note %}{% endblock %}</p>
+                    </td>
+                </tr>
+                <tr>
+                    <td style="padding:18px 28px 0;font-family:Nunito,'Segoe UI',Arial,sans-serif;font-size:14px;line-height:1.7;color:#44566F;">
+                        Sent by {{ site_label }}. Contact: {{ support_email }}<br>
+                        {% if site_url %}
+                            <a href="{{ site_url }}" style="color:#1561AF;">Open ScamScreener</a><br>
+                        {% endif %}
+                        ScamScreener is not affiliated with Minecraft, Microsoft or Mojang.
+                    </td>
+                </tr>
+            </table>
+            <!--[if mso]></td></tr></table><![endif]-->
+        </td>
+    </tr>
+</table>
+</body>
+</html>
