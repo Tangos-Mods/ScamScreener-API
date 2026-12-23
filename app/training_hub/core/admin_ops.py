@@ -183,6 +183,21 @@ def _admin_cases(
     return cases, total
 
 
+def _json_for_page(text: str) -> Any:
+    """Read stored JSON for a page. None when it is not readable."""
+    try:
+        # A cut emoji is legal in JSON, but a page that contains one cannot be sent.
+        return json.loads(json.dumps(json.loads(text), ensure_ascii=False).encode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _nested_object(value: Any, *keys: str) -> dict[str, Any]:
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
 def _case_text_search_patterns(text: str) -> list[str]:
     """Cases are stored as ASCII-only JSON, so the search text has to be escaped in the same way."""
     patterns: list[str] = []
@@ -226,26 +241,11 @@ def _admin_case_detail(database_path: Path, case_db_id: int) -> dict[str, Any] |
     if row is None or str(row["content_deleted_at"] or "").strip():
         return None
 
-    payload_text = str(row["payload_json"] or "{}")
-    try:
-        payload_obj = json.loads(payload_text)
-    except json.JSONDecodeError:
-        payload_obj = {}
-    if not isinstance(payload_obj, dict):
-        payload_obj = {}
+    payload_obj = _nested_object(_json_for_page(str(row["payload_json"])))
 
-    case_data = payload_obj.get("caseData", {})
-    if not isinstance(case_data, dict):
-        case_data = {}
-    observed = payload_obj.get("observedPipeline", {})
-    if not isinstance(observed, dict):
-        observed = {}
-    supervision = payload_obj.get("supervision", {})
-    if not isinstance(supervision, dict):
-        supervision = {}
-    context_stage = supervision.get("contextStage", {})
-    if not isinstance(context_stage, dict):
-        context_stage = {}
+    case_data = _nested_object(payload_obj, "caseData")
+    observed = _nested_object(payload_obj, "observedPipeline")
+    context_stage = _nested_object(payload_obj, "supervision", "contextStage")
 
     signal_message_indices = _normalize_int_list(context_stage.get("signalMessageIndices", []))
     context_message_indices = _normalize_int_list(context_stage.get("contextMessageIndices", []))
@@ -260,10 +260,7 @@ def _admin_case_detail(database_path: Path, case_db_id: int) -> dict[str, Any] |
     stage_results = _normalize_stage_results(observed.get("stageResults", []))
     signal_tags = _normalize_str_list(case_data.get("caseSignalTagIds", []))
 
-    try:
-        db_tags = json.loads(str(row["tag_ids_json"] or "[]"))
-    except json.JSONDecodeError:
-        db_tags = []
+    db_tags = _json_for_page(str(row["tag_ids_json"]))
     if isinstance(db_tags, list):
         for value in db_tags:
             normalized = str(value).strip()
@@ -337,7 +334,7 @@ def _normalize_case_messages(
         else:
             index_value = index
             role = "message"
-            text_value = str(item)
+            text_value = "" if item is None else str(item)
 
         normalized_index = _coerce_int(index_value)
         messages.append(
@@ -385,10 +382,10 @@ def _normalize_int_list(value: Any) -> list[int]:
         return []
     out: list[int] = []
     for item in value:
-        try:
-            out.append(int(item))
-        except (TypeError, ValueError, OverflowError):
-            continue
+        number = _coerce_int(item)
+        # The mod counts its messages with 32 bits
+        if number is not None and abs(number) < 2**31:
+            out.append(number)
     return out
 
 

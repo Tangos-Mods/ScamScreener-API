@@ -333,6 +333,19 @@ def test_case_list_says_how_many_cases_match(admin: TestClient, monkeypatch: pyt
     assert "2 cases" in _text(re.search(r'<p class="list-end".*?</p>', admin.get("/admin/cases?filter=coins").text)[0])
 
 
+def test_a_cut_emoji_does_not_break_the_page_of_a_case(admin: TestClient) -> None:
+    case = _case("case-a", "")
+    case["caseData"]["messages"] = [{"index": "0 \ud83d", "text": "free coins \ud83d"}]
+    case["caseData"]["caseSignalTagIds"] = ["tag \ud83d"]
+    case["observedPipeline"]["stageResults"] = [{"stageId": "stage.rule", "reason": "says \ud83d"}]
+    _upload(admin, case)
+
+    detail = admin.get("/admin/cases/1").text
+
+    assert "free coins ?" in detail
+    assert "says ?" in detail
+
+
 def test_case_list_offers_the_order_as_links(admin: TestClient) -> None:
     _upload(admin, _case("case-a", "hello"))
 

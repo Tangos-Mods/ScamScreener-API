@@ -538,7 +538,7 @@ def test_uploads_during_a_cleanup_do_not_restore_deleted_content(hub: Hub) -> No
 def test_a_case_with_numbers_out_of_range_can_still_be_opened(hub: Hub) -> None:
     payload = case_payload("case-1")
     _upload(hub, payload)
-    stored = json.dumps(payload)[:-1] + ', "supervision": {"contextStage": {"signalMessageIndices": [1e999, 3]}}}'
+    stored = json.dumps(payload)[:-1] + ', "supervision": {"contextStage": {"signalMessageIndices": [1e999, 2147483648, 3]}}}'
     hub.execute("UPDATE training_cases SET payload_json = ?", (stored,))
 
     detail = _admin_case_detail(hub.settings.database_path, int(_case(hub, "case-1")["id"]))
