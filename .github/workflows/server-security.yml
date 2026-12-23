@@ -22,7 +22,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
           pip install pip-audit
 
       - name: Run tests
@@ -39,3 +39,26 @@ jobs:
           severity: CRITICAL,HIGH
           format: table
           exit-code: "1"
+
+  containers:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build the image
+        run: docker build --tag scamscreener-app:local .
+
+      - name: Import every app inside the image
+        run: >-
+          docker run --rm --entrypoint python scamscreener-app:local
+          -c "import app.main, app.training_hub.main, app.marketguard_api.main, app.marketguard_hub.main"
+
+      - name: Check the Compose file and the Caddyfile
+        run: |
+          cp .env.example .env.production
+          docker network create scamscreener-edge
+          docker compose --env-file .env.production --profile "*" config --quiet
+          docker compose --env-file .env.production run --rm --no-deps caddy \
+            caddy validate --config /etc/caddy/Caddyfile

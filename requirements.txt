@@ -7,6 +7,5 @@ PyMySQL==1.2.4
 cryptography==51.0.1
 webauthn==3.1.0
 qrcode==8.3.1
-pytest==9.2.0
 httpx==0.29.0
 redis==8.2.1
