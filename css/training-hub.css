@@ -1333,6 +1333,41 @@
 
 .chores {
     margin: 12px 0 0;
+/* Legal texts */
+
+.legal {
+    display: grid;
+    grid-template-columns: 290px minmax(0, 1fr);
+    gap: 22px;
+    width: min(1000px, 100% - 48px);
+    margin: 0 auto;
+    padding: 14px 0 20px;
+}
+
+.legal .welcome {
+    grid-column: 1 / -1;
+}
+
+.legal .welcome p {
+    margin-bottom: 0;
+}
+
+.legal .welcome img {
+    width: 270px;
+}
+
+.legal .stack {
+    position: relative;
+}
+
+.legal nav {
+    position: sticky;
+    top: 20px;
+    padding: 14px 12px;
+}
+
+.legal nav ul {
+    columns: 220px;
     padding: 0;
     list-style: none;
 }
@@ -1486,6 +1521,119 @@
     }
 
     tr:has(.device) .btn {
+.legal .rail:first-child {
+    margin-top: 0;
+}
+
+.legal .rail:first-child > :first-child {
+    padding-top: 0;
+    border-top: 0;
+}
+
+.legal address {
+    font-style: normal;
+    white-space: pre-line;
+}
+
+.legal .notice {
+    align-items: flex-start;
+    padding: 14px 16px;
+    font-weight: 500;
+}
+
+.legal .notice .icon {
+    margin-top: 7px;
+}
+
+.legal .notice :is(ul, p) {
+    margin-top: 6px;
+}
+
+.legal-text {
+    padding: 20px 50px 28px;
+    color: var(--text);
+    font-size: 17px;
+    line-height: 1.6;
+}
+
+.legal-text section + section {
+    margin-top: 26px;
+    padding-top: 24px;
+    border-top: 1px solid var(--line);
+}
+
+.legal-text h2 {
+    margin-bottom: 10px;
+    scroll-margin-top: 24px;
+}
+
+.legal-text :is(h2, dd) {
+    color: var(--ink);
+}
+
+.legal-text .card-head {
+    align-items: baseline;
+    min-height: 0;
+    padding: 0;
+}
+
+.legal-text :is(p, ul) + :is(p, dl) {
+    margin-top: 12px;
+}
+
+.legal-text ul,
+.legal .notice ul {
+    padding-left: 22px;
+}
+
+.legal-text li {
+    text-wrap: pretty;
+}
+
+.legal-text li + li {
+    margin-top: 6px;
+}
+
+.legal-text dt {
+    flex: 0 0 150px;
+}
+
+.legal-text .rail div {
+    justify-content: flex-start;
+}
+
+.legal-text code {
+    font-size: 0.9em;
+}
+
+@media (max-width: 860px) {
+    .legal {
+        grid-template-columns: minmax(0, 1fr);
+        width: min(640px, 100% - 48px);
+    }
+
+    .legal nav {
+        position: static;
+    }
+
+    .legal-text {
+        padding: 20px 24px 24px;
+    }
+}
+
+@media (max-width: 640px) {
+    .legal .welcome img {
+        display: none;
+    }
+
+    .legal-text .rail div {
+        display: block;
+    }
+}
+
+/* Keeps "Overview" on one line with the name in the bar */
+@media (max-width: 380px) {
+    .bar-sign-in[href="/dashboard"] {
         padding: 0 10px;
     }
 }
@@ -1918,6 +2066,46 @@
     .figures-rows dd {
         font-size: 26px;
         white-space: nowrap;
+@media print {
+    body:has(.legal),
+    .outside:has(.legal) {
+        display: block;
+        background: #fff;
+    }
+
+    .outside:has(.legal) > :is(.bar, .foot),
+    .legal :is(nav, img) {
+        display: none;
+    }
+
+    .legal,
+    .legal .stack {
+        --ink: #000;
+        --text: #000;
+        --muted: #000;
+        --line: #999;
+        display: block;
+        width: auto;
+        color: #000;
+    }
+
+    .legal :is(.card, .notice) {
+        padding: 0 0 22px;
+        background: none;
+        box-shadow: none;
+        color: #000;
+    }
+
+    .legal .legal-text {
+        font-size: 11pt;
+    }
+
+    .legal h2 {
+        break-after: avoid;
+    }
+
+    .legal :is(li, p, .rail div) {
+        break-inside: avoid;
     }
 }
 

@@ -13,7 +13,7 @@
         {% block bar %}
         <div class="bar-end">
             <a class="other-hub" href="/market/"><img src="/css/img/mark-market.svg" alt="" width="26" height="26">MarketGuard Hub</a>
-            <a class="btn btn-gold bar-sign-in" href="{{ '/dashboard' if signed_in else '/login' }}">{{ "Your overview" if signed_in else "Sign in" }}</a>
+            <a class="btn btn-gold bar-sign-in" href="{{ '/dashboard' if signed_in else '/login' }}">{{ "Overview" if signed_in else "Sign in" }}</a>
         </div>
         {% endblock %}
     </header>

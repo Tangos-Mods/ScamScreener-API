@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 import sys
+from html import unescape
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
@@ -27,7 +29,7 @@ def test_account_data_export_email_includes_zip_attachment_and_html_alternative(
 
     assert len(sent_messages) == 1
     message = sent_messages[0]
-    assert message["Subject"] == "ScamScreener Account Data Export"
+    assert message["Subject"] == "ScamScreener account data export"
 
     plain_body = message.get_body(preferencelist=("plain",))
     html_body = message.get_body(preferencelist=("html",))
@@ -35,9 +37,9 @@ def test_account_data_export_email_includes_zip_attachment_and_html_alternative(
 
     assert plain_body is not None
     assert html_body is not None
-    assert "Requested at (UTC): 2026-03-28 18:00 UTC" in plain_body.get_content()
+    assert "Requested at: 2026-03-28 18:00 UTC" in plain_body.get_content()
     assert "account-data-export.zip (9 bytes)" in plain_body.get_content()
-    assert "Account Data Export" in html_body.get_content()
+    assert "Your account data export</h1>" in html_body.get_content()
     assert "account-data-export.zip" in html_body.get_content()
     assert "2026-03-28 18:00 UTC" in html_body.get_content()
     assert len(attachments) == 1
@@ -59,7 +61,7 @@ def test_account_deletion_email_includes_deleted_timestamp_and_username(tmp_path
 
     assert len(sent_messages) == 1
     message = sent_messages[0]
-    assert message["Subject"] == "ScamScreener Account Deleted"
+    assert message["Subject"] == "ScamScreener account deleted"
 
     plain_body = message.get_body(preferencelist=("plain",))
     html_body = message.get_body(preferencelist=("html",))
@@ -67,10 +69,28 @@ def test_account_deletion_email_includes_deleted_timestamp_and_username(tmp_path
     assert plain_body is not None
     assert html_body is not None
     assert "Username: alice" in plain_body.get_content()
-    assert "Deleted at (UTC): 2026-03-28 18:00 UTC" in plain_body.get_content()
-    assert "Account Deleted" in html_body.get_content()
+    assert "Deleted at: 2026-03-28 18:00 UTC" in plain_body.get_content()
+    assert "Your account was deleted</h1>" in html_body.get_content()
     assert "alice" in html_body.get_content()
     assert "2026-03-28 18:00 UTC" in html_body.get_content()
+
+
+def test_both_parts_of_an_email_say_the_same(tmp_path: Path, monkeypatch) -> None:
+    settings = _settings(tmp_path)
+    sent_messages = []
+
+    monkeypatch.setattr(mailer, "_send_message", lambda _settings, message: sent_messages.append(message))
+
+    mailer.send_account_data_export_email(
+        settings, "alice@example.com", "2026-03-28T18:00:00Z", "account-data-export.zip", b"zip-bytes", 829440
+    )
+    mailer.send_account_deletion_email(settings, "alice@example.com", "alice", "2026-03-28T18:00:00Z")
+
+    for message in sent_messages:
+        html = message.get_body(preferencelist=("html",)).get_content()
+        shown = " ".join(unescape(re.sub(r"<[^>]+>", " ", html)).split())
+        for line in message.get_body(preferencelist=("plain",)).get_content().split("\n"):
+            assert line.replace(": ", " ", 1) in shown
 
 
 def test_format_utc_timestamp_normalizes_iso_and_preserves_seconds() -> None:
