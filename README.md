@@ -256,7 +256,8 @@ Production-mode startup checks (`TRAINING_HUB_ENV=production`) enforce:
 - explicit `TRAINING_HUB_ALLOWED_HOSTS` (no wildcard)
 - MariaDB selected by default unless `TRAINING_HUB_DB_DRIVER` is explicitly overridden
 - MariaDB TLS enabled for external MariaDB connections unless the managed internal compose database is used
-- at least one external sign-in provider must be configured
+
+`scripts/preflight.sh` also wants at least one external sign-in provider. Without one the hub starts, but nobody can sign in.
 
 Admin trigger creates a training bundle and records the run as `prepared`.
 
