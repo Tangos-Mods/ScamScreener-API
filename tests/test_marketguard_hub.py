@@ -214,6 +214,7 @@ def test_marketguard_hub_pages_say_what_they_show_and_start_with_the_most_useful
     assert re.search(r"<option.*</option>", page).group() == first_order
     assert '<a href="/legal-notice">' in page
     assert '<a href="/privacy">' in page
+    assert "Made with ❤️ using Claude Code." in page
 
 
 @pytest.mark.parametrize(("seconds", "words"), [(60, "every minute."), (90, "every 90 seconds.")])

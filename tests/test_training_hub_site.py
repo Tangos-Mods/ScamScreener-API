@@ -33,6 +33,14 @@ def test_pages_with_personal_content_are_never_cached(hub: Hub) -> None:
     assert "no-store" not in client.get("/css/training-hub.css").headers.get("cache-control", "")
 
 
+def test_every_layout_says_that_claude_code_was_used(hub: Hub) -> None:
+    client = TestClient(hub.create_app())
+    hub.login(client, hub.add_user("alice"))
+
+    for path in ("/", "/privacy", "/dashboard"):
+        assert client.get(path).text.count("Made with ❤️ using Claude Code.") == 1, path
+
+
 def test_templates_have_no_inline_handlers_that_the_policy_blocks() -> None:
     for template in SITES.glob("*.html"):
         assert not re.search(r"\son[a-z]+\s*=\s*[\"']", template.read_text(encoding="utf-8")), template.name
