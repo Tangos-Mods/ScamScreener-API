@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import tarfile
 import tempfile
 from collections.abc import Callable
@@ -61,6 +62,10 @@ def _fill(hub: Hub) -> int:
 
 
 def _snapshot(hub: Hub) -> dict:
+    """Everything a restore brings back, so all rows without the IP addresses."""
+    hub.execute("UPDATE uploads SET source_ip = '', user_agent = ''")
+    hub.execute("UPDATE upload_quarantine_files SET source_ip = ''")
+    hub.execute("UPDATE audit_logs SET source_ip = '', user_agent = ''")
     tables = {
         table: sorted(json.dumps(row, sort_keys=True, default=str) for row in hub.rows(f"SELECT * FROM {table}"))
         for table in _RESTORED_TABLES
@@ -129,19 +134,11 @@ def test_restore_ends_sessions_and_login_attempts(hub: Hub) -> None:
     backup = _create_backup_archive(hub.settings)
     own_session = int(hub.scalar("SELECT id FROM sessions"))
     hub.login(TestClient(hub.create_app()), owner)
-    hub.execute(
-        """
-        INSERT INTO data_export_requests (created_at, user_id, requested_email, status)
-        VALUES ('2026-01-01T00:00:00Z', ?, 'owner@example.com', 'pending')
-        """,
-        (owner,),
-    )
 
     _restore_backup_archive(hub.settings, Path(backup["backup_path"]), keep_session_id=own_session)
 
     assert [int(row["id"]) for row in hub.rows("SELECT id FROM sessions")] == [own_session]
     assert client.get("/admin", follow_redirects=False).status_code == 200
-    assert hub.scalar("SELECT COUNT(*) FROM data_export_requests") == 0
 
 
 def test_backup_contains_no_login_secrets(hub: Hub) -> None:
@@ -155,6 +152,50 @@ def test_backup_contains_no_login_secrets(hub: Hub) -> None:
     assert sorted(export["tables"]) == sorted(BACKUP_TABLE_ORDER)
     assert export["tables"]["sessions"] == []
     assert export["tables"]["auth_flow_tokens"] == []
+
+
+def test_backup_contains_no_addresses(hub: Hub) -> None:
+    _fill(hub)
+    hub.execute("INSERT INTO audit_logs (created_at, action, details, source_ip) VALUES ('2026', 'a', '', '203.0.113.7')")
+    assert hub.scalar("SELECT COUNT(*) FROM uploads WHERE source_ip = '203.0.113.7'")
+
+    with tarfile.open(_create_backup_archive(hub.settings)["backup_path"]) as archive:
+        contents = b"".join(archive.extractfile(member).read() for member in archive if member.isfile())  # type: ignore[union-attr]
+
+    assert b"203.0.113.7" not in contents
+    assert b"ScamScreener/2.3.0" not in contents
+
+
+def test_restore_of_an_older_backup_leaves_out_what_is_no_longer_stored(hub: Hub, tmp_path: Path) -> None:
+    owner = _fill(hub)
+    hub.execute(
+        "INSERT INTO audit_logs (created_at, action, details) VALUES ('2026', 'security.alert.raised', 'signal=x;count=10')"
+    )
+
+    def _as_before(files: dict[str, bytes]) -> None:
+        export = json.loads(files["database_export.json"])
+        for user in export["tables"]["users"]:
+            user.update(email=f"{user['username']}@example.com", password_hash="secret", last_login_at="2026-01-01")
+        for table in ("uploads", "audit_logs"):
+            for row in export["tables"][table]:
+                row.update(source_ip="192.0.2.99", user_agent="Secret Browser")
+        for row in export["tables"]["audit_logs"]:
+            row["details"] = row["details"].replace("signal=x;", "signal=x;ip=192.0.2.99;")
+        files["database_export.json"] = json.dumps(export, separators=(",", ":")).encode()
+        additional = json.loads(files["database_export_additional.json"])
+        additional["tables"]["user_passkeys"] = [{"id": 1, "user_id": owner, "public_key": "x"}]
+        additional["tables"]["external_identities"][0]["email"] = "owner@example.com"
+        files["database_export_additional.json"] = json.dumps(additional, separators=(",", ":")).encode()
+
+    archive_path = Path(_create_backup_archive(hub.settings)["backup_path"])
+    before = _snapshot(hub)
+    old_backup = _rewrite(archive_path, tmp_path / "older.tar.gz", _as_before, hub.settings.secret_key)
+
+    _restore_backup_archive(hub.settings, old_backup)
+
+    for table in _RESTORED_TABLES:
+        assert not re.search("example.com|secret|192.0.2.99", str(hub.rows(f"SELECT * FROM {table}")), re.I), table
+    assert _snapshot(hub) == before
 
 
 def test_backup_of_the_first_release_can_be_restored(hub: Hub, tmp_path: Path) -> None:

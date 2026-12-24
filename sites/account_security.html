@@ -8,25 +8,12 @@
 {% block content %}
 {% set linked = linked_external_identities|map(attribute="provider_label")|unique|list %}
 {% set offered = external_auth_providers|map(attribute="label")|map("replace", "Continue with ", "")|list %}
-{% set others = offered|reject("in", linked)|join(" or ") %}
-
-{% if admin_navigation_locked %}
-<section id="admin-mfa-setup" class="card" aria-labelledby="locked-title">
-    <div class="action-row">
-        <span class="tile">{{ ui.icon("lock") }}</span>
-        <div>
-            <h2 id="locked-title">The admin pages are locked</h2>
-            <p class="about">This hub asks admins for two-factor sign-in. That comes with GitHub or Authelia, and neither is set up on this server. Add one of them to the server settings and restart the hub, DEPLOY.md shows how.</p>
-        </div>
-    </div>
-</section>
-{% endif %}
 
 <div class="columns">
     <div class="main-column stack">
         <section class="card" aria-labelledby="sign-in-title">
             <h2 id="sign-in-title">How you sign in</h2>
-            <p class="about">Your account on this hub is {{ current_user.username }}, {{ current_user.email }}.</p>
+            <p class="about">Your account on this hub is {{ current_user.username }}.</p>
             {% if linked %}
                 <ul class="sign-ins">
                     {% for row in linked_external_identities %}
@@ -34,9 +21,8 @@
                             <span class="tile">{{ ui.icon("shield") }}</span>
                             <div>
                                 <h3>{{ row.provider_label }}</h3>
-                                <p>{{ row.username or row.subject }}, {{ row.email or "email not shared" }}</p>
+                                <p>{{ row.username or row.subject }}</p>
                             </div>
-                            <p><span class="sub">Last sign-in (UTC)</span>{{ row.last_login_at|day_time or "Unknown" }}</p>
                         </li>
                     {% endfor %}
                 </ul>
@@ -44,13 +30,13 @@
                 <p class="about">No sign-in is linked to this account.</p>
             {% endif %}
             {% if offered %}
-                <p class="about">This hub offers {{ offered|join(" and ") }}.{% if others %} To link {{ others }}{% if linked %} too{% endif %}, sign out and sign in with it once. That account has to be approved here and use the same email address.{% endif %}</p>
+                <p class="about">This hub offers {{ offered|join(" and ") }}. The hub only knows the name and number of your account there, and never asks for your email address.</p>
             {% endif %}
         </section>
         <div class="columns same-height">
             <section class="card" aria-labelledby="stay-title">
                 <h2 id="stay-title">Staying signed in</h2>
-                <p class="about">After you sign in, a cookie from this hub keeps this device signed in. <a href="/account/sessions">Sessions</a> lists all your devices, and you can sign them out there.</p>
+                <p class="about">After you sign in, a cookie from this hub keeps this device signed in. <a href="/account/sessions">Sessions</a> lists where you are signed in, and you can sign out there.</p>
             </section>
             <section class="card" aria-labelledby="again-title">
                 <h2 id="again-title">Extra check</h2>

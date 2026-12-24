@@ -1,9 +1,12 @@
 """Signed backups of the database and the stored files.
 
-The archive keeps the layout of the first release, so older and newer hubs can restore each other's backups:
-``database_export.json`` has the tables that release knew. Tables added later are in a second file that older
-hubs ignore. Sessions, login tokens and rate limits are never part of a backup, and everybody has to sign in
-again after a restore. Otherwise it would bring back sessions that were revoked in the meantime.
+The archive keeps the layout of the first release: ``database_export.json`` has the tables that release knew,
+and tables added later are in a second file. Sessions, login tokens and rate limits are never part of a backup,
+and everybody has to sign in again after a restore. Otherwise it would bring back sessions that were revoked in
+the meantime.
+
+Backups live longer than IP addresses may, so they contain none. Backups of older releases also have email
+addresses, passkeys and other data the hub no longer stores. A restore leaves them out.
 
 Rows and files are streamed. The export of a busy hub is far larger than the memory it runs with.
 """
@@ -30,7 +33,7 @@ from typing import IO, Any
 from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
 from .common import _now_utc_iso
-from .storage_migrations import _allow_repeated_client_uploads
+from .storage_migrations import _DROPPED_TABLES, _allow_repeated_client_uploads, _clear_unneeded_personal_data
 from .stored_files import _FILES_LOCK
 
 logger = logging.getLogger(__name__)
@@ -48,12 +51,7 @@ BACKUP_TABLE_ORDER = [
     "training_cases",
     "upload_cases",
     "audit_logs",
-    "password_reset_tokens",
-    "admin_mfa_challenges",
     "auth_flow_tokens",
-    "user_totp_factors",
-    "user_passkeys",
-    "user_backup_codes",
     "rate_limit_hits",
 ]
 BACKUP_TABLE_COLUMNS: dict[str, set[str]] = {
@@ -155,28 +153,6 @@ BACKUP_TABLE_COLUMNS: dict[str, set[str]] = {
         "source_ip",
         "user_agent",
     },
-    "password_reset_tokens": {
-        "id",
-        "created_at",
-        "user_id",
-        "token_sha256",
-        "expires_at",
-        "consumed_at",
-        "source_ip",
-        "user_agent",
-    },
-    "admin_mfa_challenges": {
-        "id",
-        "created_at",
-        "user_id",
-        "token_sha256",
-        "code_sha256",
-        "expires_at",
-        "consumed_at",
-        "failed_attempts",
-        "source_ip",
-        "user_agent",
-    },
     "auth_flow_tokens": {
         "id",
         "created_at",
@@ -189,35 +165,6 @@ BACKUP_TABLE_COLUMNS: dict[str, set[str]] = {
         "failed_attempts",
         "source_ip",
         "user_agent",
-    },
-    "user_totp_factors": {
-        "id",
-        "created_at",
-        "user_id",
-        "label",
-        "encrypted_secret",
-        "verified_at",
-        "last_used_at",
-    },
-    "user_passkeys": {
-        "id",
-        "created_at",
-        "user_id",
-        "label",
-        "credential_id",
-        "public_key",
-        "sign_count",
-        "aaguid",
-        "credential_device_type",
-        "backed_up",
-        "last_used_at",
-    },
-    "user_backup_codes": {
-        "id",
-        "created_at",
-        "user_id",
-        "code_sha256",
-        "consumed_at",
     },
     "rate_limit_hits": {
         "bucket_key",
@@ -263,13 +210,11 @@ BACKUP_ADDITIONAL_TABLE_COLUMNS: dict[str, set[str]] = {
 # Short-lived rows. They are written as empty tables and cleared by a restore.
 _TRANSIENT_TABLES = (
     "sessions",
-    "password_reset_tokens",
-    "admin_mfa_challenges",
     "auth_flow_tokens",
     "external_auth_states",
-    "data_export_requests",
 )
 _EXCLUDED_TABLES = frozenset({*_TRANSIENT_TABLES, "rate_limit_hits"})
+_ADDRESS_COLUMNS = ("source_ip", "user_agent")
 _EXPORT_FILE_NAME = "database_export.json"
 _ADDITIONAL_EXPORT_FILE_NAME = "database_export_additional.json"
 _MANIFEST_FILE_NAME = "manifest.json"
@@ -364,11 +309,18 @@ def _export_tables(
             target.write(f'{"," if table_index else ""}{_to_json(table)}:[')
             row_counts[table] = 0
             for row in _table_rows(connection, table, table_columns[table]):
+                _clear_addresses(row)
                 target.write(("," if row_counts[table] else "") + _to_json(row))
                 row_counts[table] += 1
             target.write("]")
         target.write(f'}},"version":{BACKUP_FORMAT_VERSION}}}')
     return row_counts
+
+
+def _clear_addresses(row: dict[str, Any]) -> None:
+    for column in _ADDRESS_COLUMNS:
+        if column in row:
+            row[column] = ""
 
 
 def _table_rows(connection, table: str, columns: set[str]) -> Iterator[dict[str, Any]]:
@@ -487,6 +439,7 @@ def _restore_backup_archive(
             }
             _restore_kept_rows(connection, kept_rows)
             _restore_kept_session(connection, kept_session)
+            _clear_unneeded_personal_data(connection)
             with (
                 _FILES_LOCK,
                 _replaced_directories({path: source_root / path.name for path in directories}, temp_dir),
@@ -657,6 +610,10 @@ def _split_export(export_path: Path, rows_dir: Path, table_columns: dict[str, se
                 properties[key] = reader.value()
                 continue
             for table in reader.members():
+                if table in _DROPPED_TABLES:
+                    for _ in reader.elements():
+                        pass
+                    continue
                 if table not in table_columns or table in seen_tables:
                     raise ValueError("Backup archive contains unexpected tables.")
                 seen_tables.add(table)
@@ -695,6 +652,7 @@ def _insert_rows(connection, table: str, rows_path: Path, settings: TrainingHubS
         batch: list[dict[str, Any]] = []
         for line in source:
             row = json.loads(line)
+            _clear_addresses(row)
             if table == "uploads":
                 if row.get("duplicate_of_upload_id") is not None:
                     # The original can have a higher ID than its duplicate, so link them once all rows exist.

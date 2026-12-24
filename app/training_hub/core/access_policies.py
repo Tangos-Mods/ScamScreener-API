@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
 from .common import _now_utc_iso
 
@@ -25,9 +26,11 @@ def _normalize_access_policy_value(value: object) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _access_policies(database_path: Path | str) -> dict[str, bool]:
+def _access_policies(settings: TrainingHubSettings) -> dict[str, bool]:
     policies = dict(_ACCESS_POLICY_DEFAULTS)
-    with sqlite3.connect(database_path) as connection:
+    # Strangers stay out until an admin lets them in.
+    policies[ACCESS_POLICY_DISABLE_SIGNUP] = "*" in settings.github_oauth_allowed_logins
+    with sqlite3.connect(settings.database_path) as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
             """
@@ -63,9 +66,6 @@ def _set_access_policy(
             "SELECT policy_value FROM access_policies WHERE policy_key = ?",
             (normalized_key,),
         ).fetchone()
-        previous_enabled = (
-            _normalize_access_policy_value(existing["policy_value"]) if existing is not None else _ACCESS_POLICY_DEFAULTS[normalized_key]
-        )
         if existing is None:
             connection.execute(
                 """
@@ -87,8 +87,6 @@ def _set_access_policy(
     return {
         "policy_key": normalized_key,
         "enabled": normalized_enabled,
-        "previous_enabled": previous_enabled,
-        "changed": normalized_enabled != previous_enabled,
         "updated_at": updated_at,
     }
 

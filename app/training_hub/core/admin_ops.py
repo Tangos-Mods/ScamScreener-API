@@ -105,9 +105,8 @@ def _admin_users(database_path: Path) -> list[sqlite3.Row]:
             SELECT
                 u.id,
                 u.username,
-                u.email,
                 u.is_admin,
-                u.last_login_at,
+                u.created_at,
                 COALESCE(owned.upload_count, 0) AS upload_count,
                 COALESCE(owned.case_count, 0) AS case_count
             FROM users u

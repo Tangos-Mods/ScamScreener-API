@@ -47,24 +47,22 @@
             <th scope="col">Role</th>
             <th scope="col" class="num wide-only">Uploads</th>
             <th scope="col" class="num wide-only">Cases in uploads</th>
-            <th scope="col" class="wide-only roomy-only">Last sign-in (UTC)</th>
+            <th scope="col" class="wide-only roomy-only">Created (UTC)</th>
             <th scope="col">Actions</th>
         </tr>
         </thead>
         <tbody>
         {% for row in users %}
-            {% set last_sign_in = row.last_login_at|day_time or "Never" %}
             <tr>
                 <td class="wide-only muted">{{ row.id }}</td>
                 <th scope="row">{{ row.username }}
-                    <span class="sub">{{ row.email|e|replace("@", "@<wbr>"|safe) }}</span>
                     <span class="narrow-only sub">No. {{ row.id }}, {{ shared(row) }}</span>
-                    <span class="tight-only sub">Last sign-in: {{ last_sign_in }}{% if row.last_login_at %} UTC{% endif %}</span>
+                    <span class="tight-only sub">Created: {{ row.created_at|day_time }} UTC</span>
                 </th>
                 <td>{% if row.is_admin == 1 %}{{ ui.chip("gold", "shield", "Admin") }}{% else %}{{ ui.chip("blue", "people", "Member") }}{% endif %}</td>
                 <td class="num wide-only">{{ row.upload_count|int_grouped }}</td>
                 <td class="num wide-only">{{ row.case_count|int_grouped }}</td>
-                <td class="wide-only roomy-only nowrap">{{ last_sign_in }}</td>
+                <td class="wide-only roomy-only nowrap">{{ row.created_at|day_time }}</td>
                 <td class="ask-cell">
                     {% if row.id == current_user.id %}
                         <p class="sub">This is you. Only another admin can change your role.</p>
@@ -82,13 +80,9 @@
                         {% endcall %}
                         {% set delete_label %}{{ ui.icon("trash") }}<span class="visually-hidden">Delete {{ row.username }}</span>{% endset %}
                         {% call ui.ask_first(delete_label, "/admin/users/" ~ row.id ~ "/delete", csrf_token, button="Delete account") %}
-                            <p><strong>Delete the account of {{ row.username }}?</strong> It belongs to {{ row.email }} and has {{ shared(row) }}.</p>
+                            <p><strong>Delete the account of {{ row.username }}?</strong> It has {{ shared(row) }}.</p>
                             <p>This cannot be undone. The uploads and cases go with it, and so do training bundles this person built and their entries in the audit log. Cases that somebody else uploaded too stay and wait for a review again. Cases held back by the content filter stay as well.</p>
-                            <div>
-                                <label class="check"><input type="checkbox" name="confirm_delete" value="yes" required>Yes, delete this account</label>
-                                <label class="check"><input type="checkbox" name="notify_user_email" value="yes"{% if not outbound_email_enabled %} disabled{% endif %}>Tell this person by email</label>
-                                {% if not outbound_email_enabled %}<p class="hint">Email is not set up on this server, so nothing can be sent.</p>{% endif %}
-                            </div>
+                            <label class="check"><input type="checkbox" name="confirm_delete" value="yes" required>Yes, delete this account</label>
                         {% endcall %}
                     {% endif %}
                 </td>

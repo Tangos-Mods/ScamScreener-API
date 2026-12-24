@@ -9,13 +9,15 @@ from .storage_migrations import _begin_mariadb_upgrade, _upgrade_mariadb_tables
 def _init_database_mariadb(database_path: Path | str) -> None:
     with sqlite3.connect(database_path) as connection:
         _begin_mariadb_upgrade(connection)
+        # Only older releases fill email, password_hash, last_login_at, remote_addr and the second factor and lockout
+        # columns, and the address and agent of a sign-in. They stay empty here, see storage_migrations.
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
                 id BIGINT PRIMARY KEY AUTO_INCREMENT,
                 created_at VARCHAR(40) NOT NULL,
                 username VARCHAR(64) NOT NULL UNIQUE,
-                email VARCHAR(254) NOT NULL UNIQUE,
+                email VARCHAR(254) UNIQUE,
                 password_hash VARCHAR(255) NOT NULL,
                 is_admin TINYINT NOT NULL DEFAULT 0,
                 mfa_enabled TINYINT NOT NULL DEFAULT 0,
@@ -216,42 +218,6 @@ def _init_database_mariadb(database_path: Path | str) -> None:
         )
         connection.execute(
             """
-            CREATE TABLE IF NOT EXISTS password_reset_tokens (
-                id BIGINT PRIMARY KEY AUTO_INCREMENT,
-                created_at VARCHAR(40) NOT NULL,
-                user_id BIGINT NOT NULL,
-                token_sha256 CHAR(64) NOT NULL UNIQUE,
-                expires_at VARCHAR(40) NOT NULL,
-                consumed_at VARCHAR(40),
-                source_ip VARCHAR(80) NOT NULL DEFAULT '',
-                user_agent VARCHAR(300) NOT NULL DEFAULT '',
-                FOREIGN KEY (user_id) REFERENCES users(id),
-                KEY idx_password_reset_user (user_id),
-                KEY idx_password_reset_expires (expires_at)
-            )
-            """
-        )
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS admin_mfa_challenges (
-                id BIGINT PRIMARY KEY AUTO_INCREMENT,
-                created_at VARCHAR(40) NOT NULL,
-                user_id BIGINT NOT NULL,
-                token_sha256 CHAR(64) NOT NULL UNIQUE,
-                code_sha256 CHAR(64) NOT NULL,
-                expires_at VARCHAR(40) NOT NULL,
-                consumed_at VARCHAR(40),
-                failed_attempts INT NOT NULL DEFAULT 0,
-                source_ip VARCHAR(80) NOT NULL DEFAULT '',
-                user_agent VARCHAR(300) NOT NULL DEFAULT '',
-                FOREIGN KEY (user_id) REFERENCES users(id),
-                KEY idx_admin_mfa_user (user_id),
-                KEY idx_admin_mfa_expires (expires_at)
-            )
-            """
-        )
-        connection.execute(
-            """
             CREATE TABLE IF NOT EXISTS auth_flow_tokens (
                 id BIGINT PRIMARY KEY AUTO_INCREMENT,
                 created_at VARCHAR(40) NOT NULL,
@@ -273,53 +239,6 @@ def _init_database_mariadb(database_path: Path | str) -> None:
         )
         connection.execute(
             """
-            CREATE TABLE IF NOT EXISTS user_totp_factors (
-                id BIGINT PRIMARY KEY AUTO_INCREMENT,
-                created_at VARCHAR(40) NOT NULL,
-                user_id BIGINT NOT NULL,
-                label VARCHAR(80) NOT NULL,
-                encrypted_secret LONGTEXT NOT NULL,
-                verified_at VARCHAR(40),
-                last_used_at VARCHAR(40),
-                FOREIGN KEY (user_id) REFERENCES users(id),
-                KEY idx_user_totp_factors_user (user_id)
-            )
-            """
-        )
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS user_passkeys (
-                id BIGINT PRIMARY KEY AUTO_INCREMENT,
-                created_at VARCHAR(40) NOT NULL,
-                user_id BIGINT NOT NULL,
-                label VARCHAR(80) NOT NULL,
-                credential_id VARCHAR(255) NOT NULL UNIQUE,
-                public_key LONGTEXT NOT NULL,
-                sign_count BIGINT NOT NULL DEFAULT 0,
-                aaguid VARCHAR(64) NOT NULL DEFAULT '',
-                credential_device_type VARCHAR(64) NOT NULL DEFAULT '',
-                backed_up TINYINT NOT NULL DEFAULT 0,
-                last_used_at VARCHAR(40),
-                FOREIGN KEY (user_id) REFERENCES users(id),
-                KEY idx_user_passkeys_user (user_id)
-            )
-            """
-        )
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS user_backup_codes (
-                id BIGINT PRIMARY KEY AUTO_INCREMENT,
-                created_at VARCHAR(40) NOT NULL,
-                user_id BIGINT NOT NULL,
-                code_sha256 CHAR(64) NOT NULL,
-                consumed_at VARCHAR(40),
-                FOREIGN KEY (user_id) REFERENCES users(id),
-                KEY idx_user_backup_codes_user (user_id)
-            )
-            """
-        )
-        connection.execute(
-            """
             CREATE TABLE IF NOT EXISTS rate_limit_hits (
                 bucket_key VARCHAR(190) NOT NULL,
                 bucket_start BIGINT NOT NULL,
@@ -328,28 +247,6 @@ def _init_database_mariadb(database_path: Path | str) -> None:
                 PRIMARY KEY (bucket_key, bucket_start),
                 KEY idx_rate_limit_updated_at (updated_at),
                 KEY idx_rate_limit_bucket_start (bucket_start)
-            )
-            """
-        )
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS data_export_requests (
-                id BIGINT PRIMARY KEY AUTO_INCREMENT,
-                created_at VARCHAR(40) NOT NULL,
-                user_id BIGINT NOT NULL,
-                requested_email VARCHAR(254) NOT NULL,
-                status VARCHAR(32) NOT NULL,
-                requested_from_ip VARCHAR(80) NOT NULL DEFAULT '',
-                request_user_agent VARCHAR(300) NOT NULL DEFAULT '',
-                completed_at VARCHAR(40),
-                failed_at VARCHAR(40),
-                delivery_error VARCHAR(300) NOT NULL DEFAULT '',
-                archive_sha256 CHAR(64) NOT NULL DEFAULT '',
-                size_bytes BIGINT NOT NULL DEFAULT 0,
-                FOREIGN KEY (user_id) REFERENCES users(id),
-                KEY idx_data_export_requests_user (user_id),
-                KEY idx_data_export_requests_status (status),
-                KEY idx_data_export_requests_created_at (created_at)
             )
             """
         )

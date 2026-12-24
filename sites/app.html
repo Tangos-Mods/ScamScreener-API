@@ -32,20 +32,15 @@
                     {{ nav_link("/account/privacy", "eye", "Privacy") }}
                     {% if current_user.is_admin == 1 %}
                         <p>Admin</p>
-                        {% if admin_navigation_locked|default(false) %}
-                            {{ nav_link("/account/security?notice=Complete+MFA+setup#admin-mfa-setup", "shield", "Finish MFA setup") }}
-                            <small>Unlock admin pages after completing the required account authentication setup.</small>
-                        {% else %}
-                            {{ nav_link("/admin", "grid", "Admin overview") }}
-                            {{ nav_link("/admin/users", "people", "Users") }}
-                            {{ nav_link("/admin/cases", "chat", "Cases") }}
-                            {{ nav_link("/admin/scrub-rules", "brush", "Content filter") }}
-                            {{ nav_link("/admin/runs", "play", "Runs") }}
-                            {{ nav_link("/admin/system", "gear", "System") }}
-                            <p>Analytics</p>
-                            {{ nav_link("/admin/analytics/statistics", "bars", "Statistics") }}
-                            {{ nav_link("/admin/analytics/metrics", "pulse", "Metrics") }}
-                        {% endif %}
+                        {{ nav_link("/admin", "grid", "Admin overview") }}
+                        {{ nav_link("/admin/users", "people", "Users") }}
+                        {{ nav_link("/admin/cases", "chat", "Cases") }}
+                        {{ nav_link("/admin/scrub-rules", "brush", "Content filter") }}
+                        {{ nav_link("/admin/runs", "play", "Runs") }}
+                        {{ nav_link("/admin/system", "gear", "System") }}
+                        <p>Analytics</p>
+                        {{ nav_link("/admin/analytics/statistics", "bars", "Statistics") }}
+                        {{ nav_link("/admin/analytics/metrics", "pulse", "Metrics") }}
                     {% endif %}
                 </nav>
                 <form method="post" action="/logout" class="side-user">

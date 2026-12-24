@@ -60,14 +60,7 @@ def _configured_external_providers(context: compose_ops.ComposeContext) -> list[
 
 
 def _bootstrap_admin_summary(context: compose_ops.ComposeContext) -> str:
-    usernames = compose_ops.read_env_value(context.env_file, "TRAINING_HUB_ADMIN_USERNAMES")
-    emails = compose_ops.read_env_value(context.env_file, "TRAINING_HUB_ADMIN_EMAILS")
-    parts: list[str] = []
-    if usernames:
-        parts.append(f"usernames={usernames}")
-    if emails:
-        parts.append(f"emails={emails}")
-    return ", ".join(parts) if parts else "not configured"
+    return compose_ops.read_env_value(context.env_file, "TRAINING_HUB_ADMIN_SUBJECTS") or "not configured"
 
 
 def _assert_not_running_legacy_local_auth_stack(context: compose_ops.ComposeContext) -> None:
@@ -96,7 +89,7 @@ def _print_success_summary(context: compose_ops.ComposeContext) -> None:
         print(f"Login URL: {public_base_url.rstrip('/')}/login")
     if providers:
         print(f"External providers: {', '.join(providers)}")
-    print(f"Bootstrap admin anchors: {_bootstrap_admin_summary(context)}")
+    print(f"Admin account ids: {_bootstrap_admin_summary(context)}")
 
 
 def _write_marker_best_effort(context: compose_ops.ComposeContext) -> None:

@@ -2705,12 +2705,10 @@ def _training_hub_settings(
         storage_dir=tmp_path / "data",
         pipeline_command="",
         project_root=tmp_path,
-        admin_emails=set(),
-        admin_usernames={"alice", "dev", "owner"},
+        admin_subjects=set(),
         trusted_proxies=set(trusted_proxies or set()),
         enable_rate_limit=True,
         enforce_origin_check=True,
-        smtp_use_starttls=False,
         api_docs_enabled=api_docs_enabled,
     )
 

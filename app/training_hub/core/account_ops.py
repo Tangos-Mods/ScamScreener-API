@@ -27,14 +27,8 @@ logger = logging.getLogger(__name__)
 
 _TABLES_OWNED_BY_USER = (
     "sessions",
-    "password_reset_tokens",
-    "admin_mfa_challenges",
     "auth_flow_tokens",
-    "user_totp_factors",
-    "user_passkeys",
-    "user_backup_codes",
     "external_identities",
-    "data_export_requests",
 )
 
 
@@ -259,7 +253,7 @@ def _delete_user_account_rows(connection, settings: TrainingHubSettings, user_id
         for row in connection.execute("SELECT id FROM users WHERE is_admin = 1 ORDER BY id FOR UPDATE").fetchall()
     }
     user_row = connection.execute(
-        "SELECT id, username, email FROM users WHERE id = ? FOR UPDATE",
+        "SELECT id FROM users WHERE id = ? FOR UPDATE",
         (user_id,),
     ).fetchone()
     if user_row is None:
@@ -271,26 +265,9 @@ def _delete_user_account_rows(connection, settings: TrainingHubSettings, user_id
             "status_code": 400,
         }
 
-    pending_export = connection.execute(
-        """
-        SELECT id
-        FROM data_export_requests
-        WHERE user_id = ? AND status IN ('pending', 'processing')
-        LIMIT 1
-        """,
-        (user_id,),
-    ).fetchone()
-    if pending_export is not None:
-        return {
-            "ok": False,
-            "error": "A data export of this account is still running. Try again when it is finished.",
-            "status_code": 409,
-        }
-
     purge_summary = _purge_all_uploads_of_user(connection, user_id)
 
     session_ids = _ids_owned_by_user(connection, "sessions", "user_id", user_id)
-    export_request_ids = _ids_owned_by_user(connection, "data_export_requests", "user_id", user_id)
     run_rows = connection.execute(
         "SELECT id, bundle_path FROM training_runs WHERE started_by_user_id = ?",
         (user_id,),
@@ -303,7 +280,6 @@ def _delete_user_account_rows(connection, settings: TrainingHubSettings, user_id
         purge_summary["deleted_upload_ids"],
         session_ids,
         run_ids,
-        export_request_ids,
     )
     connection.execute("DELETE FROM training_runs WHERE started_by_user_id = ?", (user_id,))
     for table in _TABLES_OWNED_BY_USER:
@@ -318,8 +294,6 @@ def _delete_user_account_rows(connection, settings: TrainingHubSettings, user_id
 
     return {
         "ok": True,
-        "username": str(user_row["username"]),
-        "email": str(user_row["email"]),
         "deleted_uploads": int(purge_summary["deleted_uploads"]),
         "deleted_cases": int(purge_summary["deleted_cases"]),
         "rebuilt_cases": int(purge_summary["rebuilt_cases"]),
@@ -664,7 +638,6 @@ def _delete_audit_logs_for_user_resources(
     upload_ids: list[int],
     session_ids: list[int],
     run_ids: list[int],
-    export_request_ids: list[int],
 ) -> None:
     connection.execute(
         "DELETE FROM audit_logs WHERE actor_user_id = ? OR (target_type = 'user' AND target_id = ?)",
@@ -676,8 +649,6 @@ def _delete_audit_logs_for_user_resources(
         _delete_audit_logs_for_targets(connection, "session", session_ids)
     if run_ids:
         _delete_audit_logs_for_targets(connection, "training_run", run_ids)
-    if export_request_ids:
-        _delete_audit_logs_for_targets(connection, "data_export_request", export_request_ids)
 
 
 def _delete_audit_logs_for_targets(connection, target_type: str, target_ids: list[int]) -> None:

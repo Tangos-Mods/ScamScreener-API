@@ -26,9 +26,11 @@ from .content_scrubbing import (
     _admin_content_scrub_rules,
     _quarantine_storage_summary,
 )
-from .data_exports import _user_data_export_requests
-from .mfa import _user_requires_admin_mfa_setup
-from .external_auth import external_auth_provider_options, external_identities_for_user
+from .external_auth import (
+    external_auth_provider_display_name,
+    external_auth_provider_options,
+    external_identities_for_user,
+)
 from .recovery_retention import _monitoring_snapshot, _operational_metrics
 from .session_auth import _user_active_sessions
 from .training_data import _user_upload_summary, _user_uploads
@@ -57,13 +59,17 @@ def _legal_context(settings: TrainingHubSettings) -> dict[str, Any]:
         "public_base_url": settings.public_base_url or "Not configured",
         "site_operator_identity_complete": settings.site_operator_identity_complete,
         "compliance_warnings": compliance_warnings,
-        "email_features_enabled": settings.outbound_email_enabled,
-        "account_data_export_email_enabled": settings.outbound_email_enabled,
-        "smtp_host": settings.smtp_host or "Not configured",
+        "sign_in_providers": " or ".join(
+            external_auth_provider_display_name(option["name"]) for option in external_auth_provider_options(settings)
+        )
+        or "sign-in provider",
         "session_cookie_name": SESSION_COOKIE_NAME,
         "csrf_cookie_name": CSRF_COOKIE_NAME,
         "retention_sessions_days": settings.retention_sessions_days,
-        "retention_password_reset_days": settings.retention_password_reset_days,
+        "retention_ip_days": settings.retention_ip_days,
+        "retention_every_hours": (
+            -(-settings.retention_auto_interval_minutes // 60) if settings.retention_auto_enabled else 0
+        ),
         "retention_audit_logs_days": settings.retention_audit_logs_days,
         "retention_uploads_days": settings.retention_uploads_days,
         "retention_bundles_days": settings.retention_bundles_days,
@@ -90,21 +96,13 @@ def _dashboard_context(
         context["uploads"] = [dict(row) for row in _user_uploads(settings.database_path, user_id)]
         return context
 
-    data_export_requests = _user_data_export_requests(settings.database_path, user_id)
     context.update(
         recent_uploads=summary["recent_uploads"],
         active_session_count=len(_user_active_sessions(settings.database_path, user_id, None)),
         linked_external_identities=external_identities_for_user(settings, user_id),
         linked_client_identity_count=len(_user_linked_client_identities(settings.database_path, user_id)),
-        data_export_requests=data_export_requests,
-        pending_export_count=_pending_export_count(data_export_requests),
-        email_exports_enabled=settings.outbound_email_enabled,
     )
     return context
-
-
-def _pending_export_count(data_export_requests: list[dict[str, Any]]) -> int:
-    return sum(str(row.get("status", "")).lower() in {"queued", "pending", "processing"} for row in data_export_requests)
 
 
 def _signed_in_context(
@@ -121,9 +119,6 @@ def _signed_in_context(
         "error": error,
         "current_user": user,
         "csrf_token": getattr(request.state, "csrf_token", ""),
-        "admin_navigation_locked": bool(
-            int(user.get("is_admin", 0)) == 1 and _user_requires_admin_mfa_setup(settings, int(user["id"]))
-        ),
     }
 
 
@@ -170,12 +165,6 @@ def _account_context(
         )
     elif page == "clients":
         context["linked_client_identities"] = _user_linked_client_identities(settings.database_path, user_id)
-    elif page == "privacy":
-        data_export_requests = _user_data_export_requests(settings.database_path, user_id)
-        context["data_export_requests"] = data_export_requests
-        context["pending_export_count"] = _pending_export_count(data_export_requests)
-        context["data_export_cooldown_minutes"] = settings.data_export_cooldown_minutes
-        context["email_exports_enabled"] = settings.outbound_email_enabled
     return context
 
 
@@ -191,6 +180,7 @@ def _render_account(
     active_action: str = "",
     action_values: dict[str, Any] | None = None,
     action_error: str = "",
+    data_export_ready: bool = False,
 ):
     template_map = {
         "security": "account_security.html",
@@ -207,6 +197,7 @@ def _render_account(
         active_action=active_action,
         action_values=dict(action_values or {}),
         action_error=action_error,
+        data_export_ready=data_export_ready,
     )
     return templates.TemplateResponse(request, template_name, context, status_code=status_code)
 
@@ -226,9 +217,8 @@ def _admin_context(
         context["quarantine_summary"] = _quarantine_storage_summary(settings.quarantine_dir)
     elif page == "users":
         context["users"] = [dict(row) for row in _admin_users(settings.database_path)]
-        context["access_policies"] = _access_policies(settings.database_path)
+        context["access_policies"] = _access_policies(settings)
         context["signup_closed_by_server"] = _effective_registration_mode(settings.registration_mode, {}) != "open"
-        context["outbound_email_enabled"] = settings.outbound_email_enabled
     elif page == "cases":
         context.update(_admin_cases_context(request, settings))
     elif page == "runs":

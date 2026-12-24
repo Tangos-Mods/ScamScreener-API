@@ -155,8 +155,7 @@ def register_admin_overview_routes(app: FastAPI, settings: TrainingHubSettings) 
         cleanup = await run_in_threadpool(_run_retention_cleanup, settings)
         summary = (
             f"Retention cleanup completed. Sessions: {cleanup['sessions']}, "
-            f"Reset tokens: {cleanup['password_reset_tokens']}, "
-            f"Legacy MFA challenges: {cleanup['admin_mfa_challenges']}, "
+            f"IP addresses: {cleanup['ip_addresses']}, "
             f"Auth flows: {cleanup.get('auth_flow_tokens', 0)}, "
             f"Audit logs: {cleanup['audit_logs']}, "
             f"Uploads: {cleanup['uploads']}, Bundles: {cleanup['bundles']}, "

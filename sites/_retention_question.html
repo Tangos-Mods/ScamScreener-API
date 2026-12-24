@@ -6,8 +6,8 @@
         ("Training runs and bundles", settings.retention_bundles_days),
         ("Audit log entries", settings.retention_audit_logs_days),
         ("Leftover backup files", settings.retention_backups_days),
-        ("Ended sessions", settings.retention_sessions_days),
-        ("Codes and links for signing in", settings.retention_password_reset_days),
+        ("Ended sessions and confirmations", settings.retention_sessions_days),
+        ("IP addresses and browsers of uploads and audit log entries", settings.retention_ip_days),
         ("Counters for rate limits", settings.retention_rate_limit_days),
     ] %}
         <div><dt>{{ name }}</dt><dd>{{ days }} {{ "day" if days == 1 else "days" }}</dd></div>

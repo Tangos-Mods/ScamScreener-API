@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from fastapi import FastAPI, Form, Request
@@ -18,18 +17,14 @@ from ..core.hub_core import (
 )
 from ..core.account_ops import _delete_user_account
 from ..core.session_auth import _revoke_non_admin_sessions
-from ..core.common import _now_utc_iso
 from ..infra import db as sqlite3
 from ..config.settings import TrainingHubSettings
-from ..services.mailer import EmailDeliveryError, send_account_deletion_email
 from .public_utils import (
     RowId,
     redirect_with_message as _redirect_with_message,
     request_meta as _request_meta,
     require_admin as _require_admin,
 )
-
-logger = logging.getLogger(__name__)
 
 
 def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
@@ -213,7 +208,6 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
         request: Request,
         target_user_id: RowId,
         confirm_delete: str = Form(default=""),
-        notify_user_email: str = Form(default=""),
         csrf_token: str = Form(...),
     ):
         user, redirect = _require_admin(request)
@@ -233,14 +227,13 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                 page="users",
             )
 
-        notify_target_user = str(notify_user_email or "").strip().lower() in {"yes", "on", "true", "1"}
         actor_user_id = int(user["id"])
 
         def _delete_target_user() -> dict[str, Any]:
             with sqlite3.connect(settings.database_path) as connection:
                 connection.row_factory = sqlite3.Row
                 target = connection.execute(
-                    "SELECT id, username, email FROM users WHERE id = ?",
+                    "SELECT id FROM users WHERE id = ?",
                     (target_user_id,),
                 ).fetchone()
                 if target is None:
@@ -250,18 +243,11 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                     }
 
                 target_id = int(target["id"])
-                target_name = str(target["username"])
 
                 if target_id == actor_user_id:
                     return {
                         "error": "You can delete your own account under Privacy.",
                         "status_code": 400,
-                    }
-
-                if notify_target_user and not settings.outbound_email_enabled:
-                    return {
-                        "error": "Nothing was deleted, because email is not set up on this server.",
-                        "status_code": 409,
                     }
 
                 delete_result = _delete_user_account(settings, target_id)
@@ -275,14 +261,11 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
                     "audit_action": "user.delete",
                     "target_id": target_id,
                     "audit_details": (
-                        f"Deleted user {target_name}. "
+                        f"Deleted user #{target_id}. "
                         f"Uploads deleted: {int(delete_result.get('deleted_uploads', 0))}, "
                         f"cases deleted: {int(delete_result.get('deleted_cases', 0))}, "
                         f"cases rebuilt: {int(delete_result.get('rebuilt_cases', 0))}."
                     ),
-                    "deleted_user_name": str(delete_result.get("username", target_name)),
-                    "deleted_user_email": str(delete_result.get("email", target["email"])),
-                    "notify_target_user": notify_target_user,
                 }
 
         result = await run_in_threadpool(_delete_target_user)
@@ -311,53 +294,6 @@ def register_admin_user_routes(app: FastAPI, settings: TrainingHubSettings) -> N
             user_agent=user_agent,
         )
 
-        message = {"notice": "The account was deleted."}
-        if bool(result.get("notify_target_user")):
-            deleted_email = str(result.get("deleted_user_email", "") or "")
-            deleted_name = str(result.get("deleted_user_name", "") or "")
-            deleted_at = _now_utc_iso()
-            try:
-                await run_in_threadpool(
-                    send_account_deletion_email,
-                    settings,
-                    recipient_email=deleted_email,
-                    username=deleted_name,
-                    deleted_at=deleted_at,
-                )
-                await run_in_threadpool(
-                    _create_audit_log,
-                    settings.database_path,
-                    actor_user_id=actor_user_id,
-                    action="user.delete.email.sent",
-                    target_type="user",
-                    target_id=int(result["target_id"]),
-                    details=f"Sent account deletion notification email for deleted user {deleted_name}.",
-                    source_ip=source_ip,
-                    user_agent=user_agent,
-                )
-                message = {"notice": "The account was deleted, and an email about it is on its way."}
-            except Exception as exc:
-                reason = str(exc) if isinstance(exc, EmailDeliveryError) else f"Error type: {type(exc).__name__}."
-                logger.exception(
-                    "Account deletion notification email failed for deleted user_id=%s.",
-                    int(result["target_id"]),
-                )
-                await run_in_threadpool(
-                    _create_audit_log,
-                    settings.database_path,
-                    actor_user_id=actor_user_id,
-                    action="user.delete.email.failed",
-                    target_type="user",
-                    target_id=int(result["target_id"]),
-                    details=(
-                        f"Failed to send account deletion notification email for deleted user {deleted_name}. "
-                        f"{reason}"
-                    ),
-                    source_ip=source_ip,
-                    user_agent=user_agent,
-                )
-                message = {"error": "The account was deleted, but the notification email could not be sent."}
-
-        return _redirect_with_message("/admin/users", **message)
+        return _redirect_with_message("/admin/users", notice="The account was deleted.")
 
 

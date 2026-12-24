@@ -4,10 +4,8 @@ import asyncio
 import contextlib
 import logging
 import tempfile
-from dataclasses import replace
 from pathlib import Path
 from collections.abc import Callable, Mapping
-from urllib.parse import urlsplit
 
 from fastapi.concurrency import run_in_threadpool
 from fastapi import FastAPI, Request
@@ -32,13 +30,10 @@ from .core.hub_core import (
     _ensure_storage,
     _init_database,
     _new_csrf_token,
-    _process_next_data_export_request,
     _run_retention_cleanup,
 )
-from .core.common import _format_day_time, _format_device_name, _format_file_size, _format_integer_grouped
-from .core.data_exports import _fail_interrupted_data_export_requests
+from .core.common import _format_day_time, _format_file_size, _format_integer_grouped
 from .core.external_auth import _end_sessions_without_allowed_identity, _log_access_warnings
-from .core.mfa import _user_requires_admin_mfa_setup
 from .core.rendering import _render_admin, _render_dashboard
 from .core.storage_fs import _clear_temp_dir, _temp_dir
 from .core.upload_queue import UploadQueue
@@ -95,30 +90,6 @@ def _body_limit(path: str, settings: TrainingHubSettings) -> int | None:
 def create_training_hub_app(settings: TrainingHubSettings | None = None) -> FastAPI:
     base_dir = Path(__file__).resolve().parents[2]
     settings = settings or TrainingHubSettings.from_env()
-    derived_updates: dict[str, object] = {}
-    if not settings.webauthn_rp_id:
-        derived_rp_id = ""
-        if settings.public_base_url:
-            derived_rp_id = (urlsplit(settings.public_base_url).hostname or "").strip().lower()
-        elif settings.allowed_hosts:
-            derived_rp_id = sorted(settings.allowed_hosts)[0]
-        if not derived_rp_id:
-            derived_rp_id = "testserver"
-        derived_updates["webauthn_rp_id"] = derived_rp_id
-    if not settings.webauthn_origins:
-        if settings.public_base_url:
-            derived_updates["webauthn_origins"] = (settings.public_base_url,)
-        elif settings.allowed_hosts:
-            origin_scheme = "https" if settings.enforce_https else "http"
-            derived_updates["webauthn_origins"] = tuple(
-                f"{origin_scheme}://{host}"
-                for host in sorted(settings.allowed_hosts)
-                if host and "*" not in host
-            )
-        else:
-            derived_updates["webauthn_origins"] = ("http://testserver", "http://localhost", "http://127.0.0.1")
-    if derived_updates:
-        settings = replace(settings, **derived_updates)
     if settings.enforce_https and (settings.secret_key == "change-me-in-env" or len(settings.secret_key) < 32):
         raise ValueError(
             "TRAINING_HUB_SECRET_KEY must be set to a strong value (>=32 chars) when TRAINING_HUB_ENFORCE_HTTPS=true."
@@ -145,32 +116,6 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
     @contextlib.asynccontextmanager
     async def _background_workers(app: FastAPI):
         app.state.retention_task = None
-        app.state.data_export_task = None
-        app.state.data_export_wake = asyncio.Event()
-
-        async def _data_export_worker() -> None:
-            wake: asyncio.Event = app.state.data_export_wake
-            close_unfinished = True
-            while True:
-                try:
-                    if close_unfinished:
-                        interrupted = await run_in_threadpool(
-                            _fail_interrupted_data_export_requests, settings.database_path
-                        )
-                        close_unfinished = False
-                        if interrupted:
-                            logger.warning("Marked %s interrupted account data export requests as failed.", interrupted)
-                    if await run_in_threadpool(_process_next_data_export_request, settings):
-                        continue
-                except Exception:
-                    logger.exception("Account data export worker failed.")
-                    close_unfinished = True
-                # Without the timeout, a request would wait for the next one after a database error.
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(wake.wait(), timeout=60)
-                wake.clear()
-
-        app.state.data_export_task = asyncio.create_task(_data_export_worker(), name="account-data-export-worker")
         app.state.persistent_api_metrics_task = asyncio.create_task(
             _persistent_api_metrics_worker(),
             name="persistent-api-metrics-worker",
@@ -192,11 +137,6 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
         try:
             yield
         finally:
-            data_export_task = getattr(app.state, "data_export_task", None)
-            if data_export_task is not None:
-                data_export_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await data_export_task
             persistent_api_metrics_task = getattr(app.state, "persistent_api_metrics_task", None)
             if persistent_api_metrics_task is not None:
                 persistent_api_metrics_task.cancel()
@@ -227,7 +167,6 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
     app.state.settings = settings
     app.state.templates = Jinja2Templates(directory=str(base_dir / "sites"))
     app.state.templates.env.filters["day_time"] = _format_day_time
-    app.state.templates.env.filters["device_name"] = _format_device_name
     app.state.templates.env.filters["file_size"] = _format_file_size
     app.state.templates.env.filters["int_grouped"] = _format_integer_grouped
     app.state.templates.env.globals["asset_version"] = asset_version(base_dir)
@@ -324,21 +263,6 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
         request.state.user = (
             None if is_static_file else await run_in_threadpool(_current_user_from_request, request, settings)
         )
-        if (
-            request.url.path.startswith("/admin")
-            and request.state.user is not None
-            and int(request.state.user.get("is_admin", 0)) == 1
-        ):
-            requires_setup = await run_in_threadpool(
-                _user_requires_admin_mfa_setup,
-                settings,
-                int(request.state.user["id"]),
-            )
-            if requires_setup:
-                redirect = RedirectResponse(url="/account/security?notice=Complete+account+authentication+setup", status_code=303)
-                _apply_no_store_headers(redirect, request)
-                return _apply_security_headers(redirect, settings.enforce_https, request.url.path)
-
         refused = None
         if request.method == "POST":
             refused = await run_in_threadpool(_refuse_before_reading_the_body, request)

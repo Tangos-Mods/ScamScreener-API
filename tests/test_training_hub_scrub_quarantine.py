@@ -172,12 +172,10 @@ def _training_hub_settings(tmp_path: Path) -> TrainingHubSettings:
         storage_dir=tmp_path / "data",
         pipeline_command="",
         project_root=tmp_path,
-        admin_emails=set(),
-        admin_usernames={"alice"},
+        admin_subjects=set(),
         trusted_proxies=set(),
         enable_rate_limit=True,
         enforce_origin_check=True,
-        smtp_use_starttls=False,
         api_docs_enabled=True,
     )
 

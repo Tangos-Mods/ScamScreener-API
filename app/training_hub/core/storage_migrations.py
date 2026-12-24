@@ -1,8 +1,8 @@
 """Bring databases of older releases to the current schema.
 
 Every step only runs when something is missing, so a normal start changes nothing, and an interrupted
-upgrade simply continues with the next start. No step removes data, and older releases keep working on an
-upgraded database.
+upgrade simply continues with the next start. Older releases keep working on an upgraded database: they create
+the dropped tables again, and the columns they expect are still there, only empty.
 """
 
 from __future__ import annotations
@@ -28,19 +28,43 @@ _ADDED_COLUMNS = (
     ("training_cases", "content_deleted_at", "TEXT", "VARCHAR(40) NULL"),
     ("audit_logs", "source_ip", "TEXT NOT NULL DEFAULT ''", "VARCHAR(80) NOT NULL DEFAULT ''"),
     ("audit_logs", "user_agent", "TEXT NOT NULL DEFAULT ''", "VARCHAR(300) NOT NULL DEFAULT ''"),
-    ("password_reset_tokens", "source_ip", "TEXT NOT NULL DEFAULT ''", "VARCHAR(80) NOT NULL DEFAULT ''"),
-    ("password_reset_tokens", "user_agent", "TEXT NOT NULL DEFAULT ''", "VARCHAR(300) NOT NULL DEFAULT ''"),
-    ("admin_mfa_challenges", "failed_attempts", "INTEGER NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0"),
-    ("admin_mfa_challenges", "source_ip", "TEXT NOT NULL DEFAULT ''", "VARCHAR(80) NOT NULL DEFAULT ''"),
-    ("admin_mfa_challenges", "user_agent", "TEXT NOT NULL DEFAULT ''", "VARCHAR(300) NOT NULL DEFAULT ''"),
     ("content_scrub_rules", "match_count", "INTEGER NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT 0"),
 )
 
-# Anonymous uploads and system events have no account. The first release required one.
-_NULLABLE_ACCOUNT_COLUMNS = (
-    ("uploads", "user_id"),
-    ("audit_logs", "actor_user_id"),
-    ("training_cases", "created_by_user_id"),
+# Anonymous uploads and system events have no account, and accounts have no email address. Older releases
+# required them. The last value is the MariaDB type.
+_NULLABLE_COLUMNS = (
+    ("uploads", "user_id", "BIGINT"),
+    ("audit_logs", "actor_user_id", "BIGINT"),
+    ("training_cases", "created_by_user_id", "BIGINT"),
+    ("users", "email", "VARCHAR(254)"),
+)
+
+# Passwords, second factors and emailed exports of older releases. GitHub checks who somebody is.
+_DROPPED_TABLES = (
+    "password_reset_tokens",
+    "admin_mfa_challenges",
+    "user_totp_factors",
+    "user_passkeys",
+    "user_backup_codes",
+    "data_export_requests",
+)
+
+# Personal data that older releases stored and the hub does not need: table, column, empty value.
+_CLEARED_COLUMNS = (
+    ("users", "email", "NULL"),
+    ("users", "password_hash", "''"),
+    ("users", "mfa_enabled", "0"),
+    ("users", "last_login_at", "NULL"),
+    ("external_identities", "email", "''"),
+    ("external_identities", "last_login_at", "NULL"),
+    ("external_identities", "updated_at", "created_at"),  # Was the time of the last sign-in.
+    ("sessions", "remote_addr", "''"),
+    ("sessions", "user_agent", "''"),
+    ("external_auth_states", "source_ip", "''"),
+    ("external_auth_states", "user_agent", "''"),
+    ("auth_flow_tokens", "source_ip", "''"),
+    ("auth_flow_tokens", "user_agent", "''"),
 )
 
 # These values must match exactly, as they do in SQLite and in the application. Otherwise two different case
@@ -71,9 +95,28 @@ def _upgrade_sqlite_tables(connection: sqlite3.Connection) -> None:
     for table, column, sqlite_definition, _ in _ADDED_COLUMNS:
         if column not in _sqlite_columns(connection, table):
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sqlite_definition}")
-    for table, column in _NULLABLE_ACCOUNT_COLUMNS:
+    for table, column, _ in _NULLABLE_COLUMNS:
         if _sqlite_columns(connection, table)[column]:
             _make_sqlite_column_nullable(connection, table, column)
+    for table in _DROPPED_TABLES:
+        if _sqlite_columns(connection, table):
+            connection.execute(f"DROP TABLE {table}")
+    _clear_unneeded_personal_data(connection)
+
+
+def _clear_unneeded_personal_data(connection: sqlite3.Connection) -> None:
+    for table, column, empty in _CLEARED_COLUMNS:
+        filled = f"{column} IS NOT NULL" if empty == "NULL" else f"{column} <> {empty}"
+        # Look first: an UPDATE would wait for every row another process is using, even without a match.
+        if connection.execute(f"SELECT 1 FROM {table} WHERE {filled} LIMIT 1").fetchone() is not None:
+            connection.execute(f"UPDATE {table} SET {column} = {empty} WHERE {filled}")
+    # Older releases wrote the address into the text of a security alert too.
+    alerts = connection.execute(
+        "SELECT id, details FROM audit_logs WHERE action = 'security.alert.raised' AND details LIKE ?", ("%;ip=%",)
+    ).fetchall()
+    for alert in alerts:
+        details = re.sub(r";ip=[^;]*", "", str(alert[1]))
+        connection.execute("UPDATE audit_logs SET details = ? WHERE id = ?", (details, alert[0]))
 
 
 def _sqlite_columns(connection: sqlite3.Connection, table: str) -> dict[str, bool]:
@@ -86,7 +129,7 @@ def _make_sqlite_column_nullable(connection: sqlite3.Connection, table: str, col
     create_sql = str(
         connection.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
     )
-    nullable_sql, changes = re.subn(rf"(\b{column}\s+INTEGER)\s+NOT\s+NULL", r"\1", create_sql, count=1)
+    nullable_sql, changes = re.subn(rf"(\b{column}\s+\w+)\s+NOT\s+NULL", r"\1", create_sql, count=1)
     copy_sql, renames = re.subn(rf'(CREATE\s+TABLE\s+)"?{table}"?', rf"\1{table}__migration", nullable_sql, count=1)
     if changes != 1 or renames != 1:
         raise RuntimeError(f"Table {table} has an unexpected definition and cannot be upgraded.")
@@ -123,10 +166,10 @@ def _upgrade_mariadb_tables(connection: sqlite3.Connection) -> None:
     for table, column, _, mariadb_definition in _ADDED_COLUMNS:
         if (table, column) not in columns:
             changes.setdefault(table, []).append(f"ADD COLUMN {column} {mariadb_definition}")
-    for table, column in _NULLABLE_ACCOUNT_COLUMNS:
+    for table, column, mariadb_type in _NULLABLE_COLUMNS:
         nullable, _ = columns[(table, column)]
         if not nullable:
-            changes.setdefault(table, []).append(f"MODIFY {column} BIGINT NULL")
+            changes.setdefault(table, []).append(f"MODIFY {column} {mariadb_type} NULL")
     for table, column, length in _EXACT_TEXT_COLUMNS:
         _, collation = columns[(table, column)]
         if collation != _EXACT_COLLATION:
@@ -142,6 +185,12 @@ def _upgrade_mariadb_tables(connection: sqlite3.Connection) -> None:
         if (table, name) not in indexes:
             connection.execute(f"CREATE INDEX {name} ON {table} ({', '.join(index_columns)})")
     _ensure_unique_client_uploads(connection, indexes)
+    existing_tables = {table for table, _ in columns}
+    for table in _DROPPED_TABLES:
+        if table in existing_tables:
+            logger.info("Dropping table %s, which is no longer used.", table)
+            connection.execute(f"DROP TABLE {table}")
+    _clear_unneeded_personal_data(connection)
 
 
 def _mariadb_indexes(connection: sqlite3.Connection) -> dict[tuple[str, str], bool]:

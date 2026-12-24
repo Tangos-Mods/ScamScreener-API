@@ -12,8 +12,8 @@ from fastapi.responses import RedirectResponse
 
 from ..infra import db as sqlite3
 from ..config.settings import SESSION_COOKIE_NAME, TrainingHubSettings
-from .common import _authorization_bearer_token, _normalize_user_agent_for_binding, _request_client_ip
-from .session_auth_revoke import _revoke_session_by_token, _session_token_hash
+from .common import _authorization_bearer_token
+from .session_auth_revoke import _session_token_hash
 
 
 def _current_user_from_request(request: Request, settings: TrainingHubSettings) -> dict[str, Any] | None:
@@ -23,15 +23,7 @@ def _current_user_from_request(request: Request, settings: TrainingHubSettings) 
     if not session_token:
         return None
 
-    current_ip = _request_client_ip(request, settings)
-    current_user_agent = str(request.headers.get("user-agent", ""))
-    resolved = _resolve_user_from_session(
-        settings.database_path,
-        session_token,
-        settings,
-        current_ip,
-        current_user_agent,
-    )
+    resolved = _resolve_user_from_session(settings, session_token)
     if resolved is None:
         return None
 
@@ -49,14 +41,7 @@ def _session_csrf_token(session_token: str, secret_key: str) -> str:
     return hmac.new(secret_key.encode("utf-8"), f"csrf:{session_token}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def _create_session(
-    database_path: Path,
-    user_id: int,
-    ttl_minutes: int,
-    remote_addr: str,
-    user_agent: str,
-    secret_key: str,
-) -> str:
+def _create_session(database_path: Path, user_id: int, ttl_minutes: int, secret_key: str) -> str:
     session_token = secrets.token_urlsafe(48)
     token_sha = _session_token_hash(session_token, secret_key)
     now = datetime.now(timezone.utc)
@@ -65,51 +50,30 @@ def _create_session(
     with sqlite3.connect(database_path) as connection:
         connection.execute(
             """
-            INSERT INTO sessions (
-                created_at,
-                user_id,
-                token_sha256,
-                expires_at,
-                revoked_at,
-                remote_addr,
-                user_agent,
-                revoke_reason
-            ) VALUES (?, ?, ?, ?, NULL, ?, ?, '')
+            INSERT INTO sessions (created_at, user_id, token_sha256, expires_at) VALUES (?, ?, ?, ?)
             """,
             (
                 now.isoformat().replace("+00:00", "Z"),
                 user_id,
                 token_sha,
                 expires_at.isoformat().replace("+00:00", "Z"),
-                (remote_addr or "").strip(),
-                (user_agent or "").strip()[:300],
             ),
         )
         connection.commit()
     return session_token
 
 
-def _resolve_user_from_session(
-    database_path: Path,
-    session_token: str,
-    settings: TrainingHubSettings,
-    current_ip: str,
-    current_user_agent: str,
-) -> dict[str, Any] | None:
+def _resolve_user_from_session(settings: TrainingHubSettings, session_token: str) -> dict[str, Any] | None:
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    with sqlite3.connect(database_path) as connection:
+    with sqlite3.connect(settings.database_path) as connection:
         connection.row_factory = sqlite3.Row
         row = connection.execute(
             """
             SELECT
                 s.id AS session_id,
-                s.remote_addr,
-                s.user_agent,
                 u.id AS user_id,
                 u.username,
-                u.email,
-                u.is_admin,
-                u.mfa_enabled
+                u.is_admin
             FROM sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token_sha256 = ?
@@ -121,29 +85,12 @@ def _resolve_user_from_session(
     if row is None:
         return None
 
-    session_remote_addr = str(row["remote_addr"] or "").strip()
-    session_user_agent = str(row["user_agent"] or "").strip()
-
-    # A session that was created with an address or agent only fits a request that shows the same one.
-    if settings.session_bind_ip and session_remote_addr and session_remote_addr != current_ip:
-        _revoke_session_by_token(database_path, session_token, "session-ip-mismatch", settings.secret_key)
-        return None
-
-    if settings.session_bind_user_agent:
-        expected_agent = _normalize_user_agent_for_binding(session_user_agent)
-        actual_agent = _normalize_user_agent_for_binding(current_user_agent)
-        if expected_agent and expected_agent != actual_agent:
-            _revoke_session_by_token(database_path, session_token, "session-ua-mismatch", settings.secret_key)
-            return None
-
     return {
         "session_id": int(row["session_id"]),
         "user": {
             "id": int(row["user_id"]),
             "username": str(row["username"]),
-            "email": str(row["email"]),
             "is_admin": int(row["is_admin"]),
-            "mfa_enabled": int(row["mfa_enabled"] or 0),
         },
     }
 
@@ -152,21 +99,17 @@ def _refresh_user(database_path: Path, user_id: int) -> dict[str, Any] | None:
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
         row = connection.execute(
-            "SELECT id, username, email, is_admin, mfa_enabled FROM users WHERE id = ?",
+            "SELECT id, username, is_admin FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
     return dict(row) if row is not None else None
 
 
-def _set_session_cookie(response: RedirectResponse, settings: TrainingHubSettings, user_id: int, request: Request) -> None:
-    remote_addr = _request_client_ip(request, settings)
-    user_agent = str(request.headers.get("user-agent", ""))
+def _set_session_cookie(response: RedirectResponse, settings: TrainingHubSettings, user_id: int) -> None:
     token = _create_session(
         settings.database_path,
         user_id=user_id,
         ttl_minutes=settings.session_ttl_minutes,
-        remote_addr=remote_addr,
-        user_agent=user_agent,
         secret_key=settings.secret_key,
     )
     response.set_cookie(

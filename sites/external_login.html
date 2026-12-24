@@ -11,7 +11,7 @@
     <img class="float" src="/css/img/island-training.svg" width="640" height="520" alt="A floating island with a tree and a hut, guarded by a golden shield and an eye">
     <section class="card login-card">
         <h1>Good to see you</h1>
-        <p>Sign in with an account that has been approved for the Training Hub.</p>
+        <p>You sign in with an account you already have. We store its name and number, never your email address or password.</p>
         {% if notice %}<div class="notice" role="status">{{ ui.icon("check") }}<span>{{ notice }}</span></div>{% endif %}
         {% if error %}<div class="notice notice-error" role="alert">{{ ui.icon("warn") }}<span>{{ error }}</span></div>{% endif %}
         {% for provider in providers %}
@@ -26,7 +26,7 @@
             {{ ui.icon("warn") }}
             <span><strong>Never enter your Minecraft login here.</strong> We do not need it and will never ask for it.</span>
         </div>
-        <p>No approved account? You can still share cases straight from the mod, without signing in.</p>
+        <p>No account? You can still share cases straight from the mod, without signing in.</p>
     </section>
 </main>
 {% endblock %}

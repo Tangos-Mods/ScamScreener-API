@@ -115,12 +115,11 @@ def test_from_env_disables_api_docs_by_default_in_production(monkeypatch) -> Non
     assert settings.api_docs_enabled is False
 
 
-def test_from_env_allows_external_auth_in_production_without_local_admin_mfa(monkeypatch) -> None:
+def test_from_env_allows_external_auth_in_production(monkeypatch) -> None:
     _clear_training_hub_env(monkeypatch)
     settings_module = _load_settings_module()
     monkeypatch.setattr(settings_module, "load_dotenv", lambda *_args, **_kwargs: None)
     _set_production_env(monkeypatch)
-    monkeypatch.setenv("TRAINING_HUB_ADMIN_MFA_REQUIRED", "false")
     monkeypatch.setenv("TRAINING_HUB_PUBLIC_BASE_URL", "https://scamscreener.example.com")
     monkeypatch.setenv("TRAINING_HUB_GITHUB_OAUTH_CLIENT_ID", "github-client")
     monkeypatch.setenv("TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET", "github-secret")
@@ -130,7 +129,7 @@ def test_from_env_allows_external_auth_in_production_without_local_admin_mfa(mon
 
     assert settings.external_auth_enabled is True
     assert settings.github_oauth_enabled is True
-    assert settings.admin_mfa_required is False
+    assert settings.admin_subjects == {"1001"}
 
 
 def test_from_env_requires_external_auth_allowlist(monkeypatch) -> None:
@@ -147,6 +146,33 @@ def test_from_env_requires_external_auth_allowlist(monkeypatch) -> None:
         assert "GitHub OAuth allowlist" in str(exception)
     else:
         raise AssertionError("Expected allowlist validation error for GitHub OAuth.")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"TRAINING_HUB_ADMIN_SUBJECTS": ""}, "TRAINING_HUB_ADMIN_SUBJECTS"),
+        ({"TRAINING_HUB_ADMIN_SUBJECTS": "", "TRAINING_HUB_ADMIN_USERNAMES": "owner"}, "were replaced by"),
+        ({"TRAINING_HUB_ADMIN_SUBJECTS": "", "TRAINING_HUB_ADMIN_EMAILS": "o@example.com"}, "were replaced by"),
+        ({"TRAINING_HUB_ADMIN_SUBJECTS": "owner"}, "numeric GitHub user ids"),
+        ({"TRAINING_HUB_ADMIN_SUBJECTS": "", "TRAINING_HUB_ENV": "development"}, "TRAINING_HUB_ADMIN_SUBJECTS"),
+    ],
+)
+def test_from_env_refuses_to_start_when_a_stranger_could_become_admin(monkeypatch, overrides, message) -> None:
+    _clear_training_hub_env(monkeypatch)
+    settings_module = _load_settings_module()
+    monkeypatch.setattr(settings_module, "load_dotenv", lambda *_args, **_kwargs: None)
+    _set_production_env(monkeypatch)
+    monkeypatch.setenv("TRAINING_HUB_PUBLIC_BASE_URL", "https://scamscreener.example.com")
+    monkeypatch.setenv("TRAINING_HUB_GITHUB_OAUTH_CLIENT_ID", "github-client")
+    monkeypatch.setenv("TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET", "github-secret")
+    monkeypatch.setenv("TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS", "*")
+    assert settings_module.TrainingHubSettings.from_env().github_oauth_allowed_logins == ("*",)
+    for name, value in overrides.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValueError, match=message):
+        settings_module.TrainingHubSettings.from_env()
 
 
 def test_from_env_loads_site_legal_configuration(monkeypatch) -> None:
@@ -246,10 +272,8 @@ def _set_production_env(monkeypatch) -> None:
     monkeypatch.setenv("TRAINING_HUB_DB_REQUIRE_TLS", "true")
     monkeypatch.setenv("TRAINING_HUB_DB_SSL_CA", "/etc/ssl/certs/db-ca.pem")
     monkeypatch.setenv("TRAINING_HUB_SECRET_KEY", "x" * 32)
-    monkeypatch.setenv("TRAINING_HUB_ADMIN_MFA_REQUIRED", "true")
+    monkeypatch.setenv("TRAINING_HUB_ADMIN_SUBJECTS", "1001")
     monkeypatch.setenv("TRAINING_HUB_ENFORCE_HTTPS", "true")
-    monkeypatch.setenv("TRAINING_HUB_SMTP_HOST", "smtp.internal")
-    monkeypatch.setenv("TRAINING_HUB_SMTP_FROM_EMAIL", "no-reply@scamscreener.example.com")
 
 
 def _load_settings_module():

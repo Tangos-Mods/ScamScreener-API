@@ -1,20 +1,15 @@
 {% extends "app.html" %}
 {% set active_page = "/account/sessions" %}
 
-{# Long IPv6 addresses may only break after a colon #}
-{% macro address(value) -%}
-    {% for part in value.split(":") %}{{ part }}{% if not loop.last %}:<wbr>{% endif %}{% endfor %}
-{%- endmacro %}
-
 {% block title %}Training Hub Sessions{% endblock %}
 {% block page_title %}Sessions{% endblock %}
-{% block page_intro %}Devices that are signed in to your account.{% endblock %}
+{% block page_intro %}Where your account is signed in at the moment.{% endblock %}
 
 {% block content %}
 {% set others = sessions|rejectattr("is_current")|list %}
-<section class="card" aria-labelledby="devices-title">
+<section class="card" aria-labelledby="sessions-title">
     <div class="action-row">
-        <div><h2 id="devices-title">Signed-in devices</h2></div>
+        <div><h2 id="sessions-title">Active sessions</h2></div>
         {% if others %}
             <form method="post" action="/account/sessions/revoke-others">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -26,36 +21,30 @@
         <table class="list">
             <thead>
             <tr>
-                <th scope="col"><span class="wide-only">Device</span><span class="narrow-only">Device, times in UTC</span></th>
+                <th scope="col"><span class="wide-only">Session</span><span class="narrow-only">Session, times in UTC</span></th>
                 <th scope="col" class="wide-only">Signed in (UTC)</th>
                 <th scope="col" class="wide-only">Ends (UTC)</th>
-                <th scope="col" class="wide-only roomy-only">IP address</th>
                 <th scope="col"><span class="visually-hidden">Action</span></th>
             </tr>
             </thead>
             <tbody>
             {% for row in sessions|sort(attribute="is_current", reverse=true) %}
-                {% set device = row.user_agent|device_name %}
                 <tr>
                     <th scope="row">
-                        <details class="device">
-                            <summary><span>{{ device }}{{ ui.icon("sort") }}</span>{% if row.is_current %}{{ ui.chip("green", "check", "This device") }}{% endif %}</summary>
-                            <p class="sub">Session {{ row.id }}. {{ row.user_agent }}</p>
-                        </details>
+                        No. {{ row.id }}
+                        {% if row.is_current %}{{ ui.chip("green", "check", "This device") }}{% endif %}
                         <span class="narrow-only">
                             <span class="sub">Since {{ row.created_at|day_time }}</span>
                             <span class="sub">Until {{ row.expires_at|day_time }}</span>
                         </span>
-                        <span class="tight-only sub">IP {{ address(row.remote_addr) }}</span>
                     </th>
                     <td class="wide-only nowrap">{{ row.created_at|day_time }}</td>
                     <td class="wide-only nowrap">{{ row.expires_at|day_time }}</td>
-                    <td class="wide-only roomy-only">{{ address(row.remote_addr) }}</td>
                     <td class="num nowrap">
                         {% if not row.is_current %}
                             <form method="post" action="/account/sessions/{{ row.id }}/revoke">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                                <button type="submit" class="btn btn-soft" aria-label="Sign out {{ device }}, session {{ row.id }}">Sign out</button>
+                                <button type="submit" class="btn btn-soft" aria-label="Sign out session {{ row.id }}">Sign out</button>
                             </form>
                         {% endif %}
                     </td>
@@ -64,12 +53,12 @@
             </tbody>
         </table>
     {% else %}
-        <p class="muted">No signed-in device found.</p>
+        <p class="muted">No active session found.</p>
     {% endif %}
     {% if others %}<p class="list-end">
-        A device shows up once per sign-in.
+        Every sign-in is a session of its own. This hub does not store the device or its address.
         {% if sessions|length >= 20 %}These are the 20 newest, “Sign out everywhere else” ends the older ones too.{% endif %}
-        Something looks unfamiliar? Sign it out, then check your {{ linked_external_identities|map(attribute="provider_label")|unique|join(" and ") or "provider" }} account.
+        You did not sign in at one of these times? Sign that session out, then check your {{ linked_external_identities|map(attribute="provider_label")|unique|join(" and ") or "provider" }} account.
     </p>{% endif %}
 </section>
 {% endblock %}
