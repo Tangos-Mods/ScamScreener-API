@@ -447,6 +447,7 @@ def test_containers_only_get_the_secrets_they_use() -> None:
         "TRAINING_HUB_SECRET_KEY",
         "TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET",
         "TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET",
+        "TRAINING_HUB_SMTP_PASSWORD",
     }
     secrets = hub_secrets | {
         "MARKETGUARD_HYPIXEL_API_KEY",
