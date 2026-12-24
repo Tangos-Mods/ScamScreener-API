@@ -1235,7 +1235,7 @@ def _access_switch(html: str, policy_key: str) -> tuple[str, dict[str, str]]:
 @pytest.mark.parametrize(
     ("policy_key", "blocked", "allowed"),
     [
-        ("disable_login_non_admin", "Members can no longer sign in.", "Members can sign in again."),
+        ("disable_login_non_admin", "Members can no longer sign in and were signed out.", "Members can sign in again."),
         ("disable_signup", "New accounts can no longer be created.", "New accounts can be created again."),
     ],
 )

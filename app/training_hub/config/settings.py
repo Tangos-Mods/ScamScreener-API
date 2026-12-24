@@ -150,6 +150,7 @@ class TrainingHubSettings:
     max_upload_bytes_per_day_per_user: int = 200 * 1024 * 1024
     max_upload_cases_per_day_per_user: int = 20_000
     max_uploads_per_day_per_ip: int = 120
+    max_upload_bytes_per_day_per_ip: int = 100 * 1024 * 1024
     global_upload_storage_cap_bytes: int = 5 * 1024 * 1024 * 1024
     data_export_cooldown_minutes: int = 60
     data_export_max_archive_bytes: int = 20 * 1024 * 1024
@@ -304,6 +305,12 @@ class TrainingHubSettings:
         )
         max_upload_cases_per_day_per_user = _env_int("TRAINING_HUB_MAX_UPLOAD_CASES_PER_DAY_PER_USER", 20_000, 1, 1_000_000)
         max_uploads_per_day_per_ip = _env_int("TRAINING_HUB_MAX_UPLOADS_PER_DAY_PER_IP", 120, 1, 100000)
+        max_upload_bytes_per_day_per_ip = _env_int(
+            "TRAINING_HUB_MAX_UPLOAD_BYTES_PER_DAY_PER_IP",
+            100 * 1024 * 1024,
+            1 * 1024 * 1024,
+            10 * 1024 * 1024 * 1024,
+        )
         global_upload_storage_cap_bytes = _env_int(
             "TRAINING_HUB_GLOBAL_UPLOAD_STORAGE_CAP_BYTES",
             5 * 1024 * 1024 * 1024,
@@ -581,6 +588,7 @@ class TrainingHubSettings:
             max_upload_bytes_per_day_per_user=max_upload_bytes_per_day_per_user,
             max_upload_cases_per_day_per_user=max_upload_cases_per_day_per_user,
             max_uploads_per_day_per_ip=max_uploads_per_day_per_ip,
+            max_upload_bytes_per_day_per_ip=max_upload_bytes_per_day_per_ip,
             global_upload_storage_cap_bytes=global_upload_storage_cap_bytes,
             data_export_cooldown_minutes=data_export_cooldown_minutes,
             data_export_max_archive_bytes=data_export_max_archive_bytes,

@@ -22,7 +22,8 @@ from app.training_hub.core.admin_ops import (
     _update_training_case_label,
     _update_training_case_status,
 )
-from app.training_hub.core.content_scrubbing import _create_content_scrub_rule, _scrub_regex_value
+from app.training_hub.core.content_scrubbing import _create_content_scrub_rule
+from app.training_hub.core.scrub_matching import count_regex_matches
 from app.training_hub.core.pipeline import _run_training_pipeline
 from app.training_hub.core.recovery_retention import _run_retention_cleanup
 from app.training_hub.core.upload_workflow import _accept_training_upload
@@ -756,19 +757,21 @@ def test_uploads_that_match_the_same_rules_do_not_deadlock(hub: Hub) -> None:
 
 
 @pytest.mark.parametrize(
-    ("pattern", "text", "rest"),
+    ("pattern", "text"),
     [
-        (r"\d{4}", "call 0151234", "call 015"),
-        (r"[A-Z]{2}", "ABC", "A"),
-        (r"(?i)DISCORD", "join discord", "join "),
-        (r"a|bc", "xbc", "x"),
-        (r"(?x) \d+  # a number", "code 12", "code "),
-        (r"foo$", "a foo", "a "),
+        (r"\d{4}", "call 0151234"),
+        (r"[A-Z]{2}", "ABC"),
+        (r"(?i)DISCORD", "join discord"),
+        (r"(?#invites)(?i)DISCORD", "join discord"),
+        ("(?x) # invites\n (?i) DISCORD", "join discord"),
+        (r"a|bc", "xbc"),
+        (r"(?x) \d+  # a number", "code 12"),
+        (r"foo$", "a foo"),
     ],
 )
-def test_regex_rules_match_at_the_very_end(pattern: str, text: str, rest: str) -> None:
-    assert _scrub_regex_value(text, re.compile(pattern), "ends_with") == (rest, 1)
-    assert _scrub_regex_value(text + " .", re.compile(pattern), "ends_with") == (text + " .", 0)
+def test_regex_rules_match_at_the_very_end(pattern: str, text: str) -> None:
+    assert count_regex_matches(text, re.compile(pattern), "ends_with") == 1
+    assert count_regex_matches(text + " .", re.compile(pattern), "ends_with") == 0
 
 
 def test_large_uploads_are_indexed_completely(hub: Hub) -> None:

@@ -11,9 +11,9 @@ from fastapi import HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 from ..infra import db as sqlite3
-from ..config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TrainingHubSettings
+from ..config.settings import SESSION_COOKIE_NAME, TrainingHubSettings
 from .common import _authorization_bearer_token, _normalize_user_agent_for_binding, _request_client_ip
-from .session_auth_revoke import _revoke_session_by_token
+from .session_auth_revoke import _revoke_session_by_token, _session_token_hash
 
 
 def _current_user_from_request(request: Request, settings: TrainingHubSettings) -> dict[str, Any] | None:
@@ -36,15 +36,17 @@ def _current_user_from_request(request: Request, settings: TrainingHubSettings) 
         return None
 
     request.state.session_id = int(resolved["session_id"])
+    request.state.csrf_token = _session_csrf_token(session_token, settings.secret_key)
     return resolved["user"]
 
 
-def _session_token_hash(session_token: str, secret_key: str = "") -> str:
-    token_bytes = (session_token or "").encode("utf-8")
-    secret = (secret_key or "").encode("utf-8")
-    if secret:
-        return hmac.new(secret, token_bytes, hashlib.sha256).hexdigest()
-    return hashlib.sha256(token_bytes).hexdigest()
+def _session_csrf_token(session_token: str, secret_key: str) -> str:
+    """Derive the form token from the session.
+
+    It must not depend on a cookie of its own: a visit from a link on another site arrives without the
+    SameSite=Strict cookies, gets new ones, and forms that are still open in another tab would stop working.
+    """
+    return hmac.new(secret_key.encode("utf-8"), f"csrf:{session_token}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def _create_session(
@@ -94,66 +96,43 @@ def _resolve_user_from_session(
     current_ip: str,
     current_user_agent: str,
 ) -> dict[str, Any] | None:
-    token_sha = _session_token_hash(session_token, settings.secret_key)
-    legacy_token_sha = _session_token_hash(session_token)
-    token_hashes = [token_sha] if token_sha == legacy_token_sha else [token_sha, legacy_token_sha]
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
-        if len(token_hashes) == 1:
-            row = connection.execute(
-                """
-                SELECT
-                    s.id AS session_id,
-                    s.remote_addr,
-                    s.user_agent,
-                    u.id AS user_id,
-                    u.username,
-                    u.email,
-                    u.is_admin,
-                    u.mfa_enabled
-                FROM sessions s
-                JOIN users u ON u.id = s.user_id
-                WHERE s.token_sha256 = ?
-                  AND s.revoked_at IS NULL
-                  AND s.expires_at > ?
-                """,
-                (token_hashes[0], now),
-            ).fetchone()
-        else:
-            row = connection.execute(
-                """
-                SELECT
-                    s.id AS session_id,
-                    s.remote_addr,
-                    s.user_agent,
-                    u.id AS user_id,
-                    u.username,
-                    u.email,
-                    u.is_admin,
-                    u.mfa_enabled
-                FROM sessions s
-                JOIN users u ON u.id = s.user_id
-                WHERE s.token_sha256 IN (?, ?)
-                  AND s.revoked_at IS NULL
-                  AND s.expires_at > ?
-                """,
-                (token_hashes[0], token_hashes[1], now),
-            ).fetchone()
+        row = connection.execute(
+            """
+            SELECT
+                s.id AS session_id,
+                s.remote_addr,
+                s.user_agent,
+                u.id AS user_id,
+                u.username,
+                u.email,
+                u.is_admin,
+                u.mfa_enabled
+            FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_sha256 = ?
+              AND s.revoked_at IS NULL
+              AND s.expires_at > ?
+            """,
+            (_session_token_hash(session_token, settings.secret_key), now),
+        ).fetchone()
     if row is None:
         return None
 
     session_remote_addr = str(row["remote_addr"] or "").strip()
     session_user_agent = str(row["user_agent"] or "").strip()
 
-    if settings.session_bind_ip and session_remote_addr and current_ip and session_remote_addr != current_ip:
+    # A session that was created with an address or agent only fits a request that shows the same one.
+    if settings.session_bind_ip and session_remote_addr and session_remote_addr != current_ip:
         _revoke_session_by_token(database_path, session_token, "session-ip-mismatch", settings.secret_key)
         return None
 
     if settings.session_bind_user_agent:
         expected_agent = _normalize_user_agent_for_binding(session_user_agent)
         actual_agent = _normalize_user_agent_for_binding(current_user_agent)
-        if expected_agent and actual_agent and expected_agent != actual_agent:
+        if expected_agent and expected_agent != actual_agent:
             _revoke_session_by_token(database_path, session_token, "session-ua-mismatch", settings.secret_key)
             return None
 
@@ -206,8 +185,8 @@ def _new_csrf_token() -> str:
 
 
 def _validate_csrf_token(request: Request, submitted_token: str) -> None:
-    cookie_token = str(request.cookies.get(CSRF_COOKIE_NAME, "")).strip()
-    normalized_submitted = (submitted_token or "").strip()
-    if not cookie_token or not normalized_submitted or not hmac.compare_digest(normalized_submitted, cookie_token):
+    expected_token = str(getattr(request.state, "csrf_token", "") or "").encode("utf-8")
+    submitted = (submitted_token or "").strip().encode("utf-8")
+    if not expected_token or not hmac.compare_digest(submitted, expected_token):
         raise HTTPException(status_code=403, detail="Invalid CSRF token.")
 

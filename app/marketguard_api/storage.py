@@ -48,6 +48,14 @@ def snapshot_day_from_last_updated(snapshot_last_updated: int) -> date:
         raise MarketGuardStorageError("Lowest BIN snapshot timestamp is out of range.") from exc
 
 
+@dataclass(frozen=True, slots=True)
+class SnapshotState:
+    """How old a stored snapshot is, without its thousands of rows."""
+
+    generated_at: datetime
+    snapshot_last_updated: int
+
+
 def is_storable_key(key: str) -> bool:
     """Whether ``key`` fits the item_key and product_id columns.
 
@@ -200,6 +208,27 @@ class MarketGuardStorage:
                 connection.commit()
         except Exception as exc:
             raise MarketGuardStorageError("Failed to persist Lowest BIN snapshot data.") from exc
+
+    def read_lowestbin_state(self) -> SnapshotState | None:
+        return self._read_state("marketguard_lowestbin_current_snapshot")
+
+    def read_bazaar_state(self) -> SnapshotState | None:
+        return self._read_state("marketguard_bazaar_current_snapshot")
+
+    def _read_state(self, table: str) -> SnapshotState | None:
+        try:
+            with self._connect() as connection:
+                row = connection.execute(
+                    f"SELECT generated_at_epoch_ms, snapshot_last_updated FROM {table} WHERE singleton_id = 1"
+                ).fetchone()
+        except Exception as exc:
+            raise MarketGuardStorageError("Failed to load the state of a MarketGuard snapshot.") from exc
+        if row is None:
+            return None
+        return SnapshotState(
+            generated_at=_epoch_millis_to_datetime(int(row["generated_at_epoch_ms"])),
+            snapshot_last_updated=int(row["snapshot_last_updated"]),
+        )
 
     def read_lowestbin_snapshot(self) -> StoredLowestBinSnapshot | None:
         try:

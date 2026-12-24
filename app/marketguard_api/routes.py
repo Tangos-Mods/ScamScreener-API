@@ -39,7 +39,7 @@ from .models import (
 )
 from .player_service import PlayerService
 from .player_metrics import PlayerQueryMetrics
-from .rate_limit import enforce_rate_limit
+from .rate_limit import InMemoryRateLimiter, client_identity, enforce_rate_limit, too_many_requests
 from .service import BazaarService, LowestBinService
 from .single_flight import SingleFlight
 
@@ -50,6 +50,13 @@ _READINESS_OK_DETAIL = "All MarketGuard datasets are fresh and available."
 _READINESS_DEGRADED_DETAIL = "At least one MarketGuard dataset is stale."
 _READINESS_UNAVAILABLE_DETAIL = "At least one MarketGuard dataset is unavailable."
 _HYPIXEL_KEY_ERROR_DETAIL = "Hypixel API key is missing or invalid."
+# Anybody may ask for the readiness, so any number of callers cost at most one check in this time.
+_READINESS_REUSE_SECONDS = 2.0
+# A request may name ten players, and each of them costs several calls of the one Hypixel quota
+# all users share. The mod asks for one player at a time.
+_PLAYER_LOOKUPS_PER_MINUTE = 10
+
+_Readiness = tuple[dict[str, object], int, dict[str, str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +153,9 @@ def register_marketguard_routes(
     player_query_metrics = PlayerQueryMetrics()
     player_query_flights: SingleFlight[dict[str, object]] = SingleFlight()
     player_finance_flights: SingleFlight[dict[str, object]] = SingleFlight()
+    player_lookup_budget = InMemoryRateLimiter()
+    readiness_flights: SingleFlight[_Readiness] = SingleFlight()
+    latest_readiness: tuple[float, _Readiness] | None = None
 
     app.state.marketguard_settings = marketguard_settings
     app.state.marketguard_service = marketguard_service
@@ -296,6 +306,15 @@ def register_marketguard_routes(
                     _marketguard_payload_with_status(cached_response.payload, is_stale=cached_response.is_stale),
                     is_stale=cached_response.is_stale,
                 )
+            if marketguard_settings.players_rate_limit_per_minute > 0:
+                allowed, retry_after = player_lookup_budget.allow(
+                    client_identity(request, marketguard_settings.trusted_proxies),
+                    _PLAYER_LOOKUPS_PER_MINUTE,
+                    60,
+                    cost=len(query.players),
+                )
+                if not allowed:
+                    raise too_many_requests(retry_after)
             try:
                 payload = await _load_players_query_payload(cache_key, query)
             except HypixelAuthenticationError as exc:
@@ -375,16 +394,25 @@ def register_marketguard_routes(
             is_stale=False,
         )
 
-    async def _readiness_payload() -> tuple[dict[str, object], int, dict[str, str]]:
+    async def _readiness_payload() -> _Readiness:
+        nonlocal latest_readiness
+        if latest_readiness is None or time.monotonic() >= latest_readiness[0]:
+            readiness = await readiness_flights.run("readiness", _check_readiness)
+            latest_readiness = (time.monotonic() + _READINESS_REUSE_SECONDS, readiness)
+        return latest_readiness[1]
+
+    async def _check_readiness() -> _Readiness:
         now_epoch_seconds = datetime.now(timezone.utc).timestamp()
         lowestbin_component, bazaar_component = await asyncio.gather(
-            _readiness_lowestbin_component(
+            _readiness_component(
                 marketguard_service,
+                "read_lowestbin_state",
                 now_epoch_seconds=now_epoch_seconds,
                 settings=marketguard_settings,
             ),
-            _readiness_bazaar_component(
+            _readiness_component(
                 marketguard_bazaar_service,
+                "read_bazaar_state",
                 now_epoch_seconds=now_epoch_seconds,
                 settings=marketguard_settings,
             ),
@@ -515,46 +543,21 @@ def _readiness_response_docs(detail: str) -> dict[str, object]:
     }
 
 
-async def _readiness_lowestbin_component(
-    service: LowestBinService,
+async def _readiness_component(
+    service: LowestBinService | BazaarService,
+    state_reader: str,
     *,
     now_epoch_seconds: float,
     settings: MarketGuardSettings,
 ) -> dict[str, object]:
-    storage = getattr(service, "_storage", None)
-    if storage is None or not hasattr(storage, "read_lowestbin_snapshot"):
+    read_state = getattr(getattr(service, "_storage", None), state_reader, None)
+    if read_state is None:
         return {"status": "down", "lastUpdated": None}
     try:
-        stored_snapshot = await run_in_threadpool(storage.read_lowestbin_snapshot)
+        state = await run_in_threadpool(read_state)
     except Exception:
         return {"status": "down", "lastUpdated": None}
-    if stored_snapshot is None:
-        return {"status": "down", "lastUpdated": None}
-    return _readiness_component_payload(
-        getattr(stored_snapshot, "snapshot", None),
-        now_epoch_seconds=now_epoch_seconds,
-        settings=settings,
-    )
-
-
-async def _readiness_bazaar_component(
-    service: BazaarService,
-    *,
-    now_epoch_seconds: float,
-    settings: MarketGuardSettings,
-) -> dict[str, object]:
-    storage = getattr(service, "_storage", None)
-    if storage is None or not hasattr(storage, "read_bazaar_snapshot"):
-        return {"status": "down", "lastUpdated": None}
-    try:
-        snapshot = await run_in_threadpool(storage.read_bazaar_snapshot)
-    except Exception:
-        return {"status": "down", "lastUpdated": None}
-    return _readiness_component_payload(
-        snapshot,
-        now_epoch_seconds=now_epoch_seconds,
-        settings=settings,
-    )
+    return _readiness_component_payload(state, now_epoch_seconds=now_epoch_seconds, settings=settings)
 
 
 def _readiness_component_payload(

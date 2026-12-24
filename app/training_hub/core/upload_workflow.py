@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 from typing import Any
 
 from fastapi import HTTPException
@@ -21,7 +22,9 @@ from .training_data import (
     _safe_file_name,
     _upload_quota_violation,
 )
-from .stored_files import _payload_file_path, _write_payload
+from .stored_files import _delete_unreferenced_payload_files, _payload_file_path, _write_payload
+
+logger = logging.getLogger(__name__)
 
 
 class _UploadQuotaExceeded(Exception):
@@ -107,7 +110,20 @@ def _accept_training_upload(
         ).fetchone()
         now = _now_utc_iso()
 
-        def _link_quarantined_cases(owning_upload_id: int) -> None:
+        def _check_quota(new_size_bytes: int, new_case_count: int) -> None:
+            quota_error = _upload_quota_violation(
+                connection,
+                settings,
+                int(user_id) if user_id is not None else None,
+                client_identity_id,
+                source_ip,
+                new_size_bytes,
+                new_case_count,
+            )
+            if quota_error:
+                raise _UploadQuotaExceeded(quota_error)
+
+        def _link_quarantined_cases(owning_upload_id: int, *, check_quota: bool = False) -> None:
             # An upload whose cases were all quarantined already points to the quarantine file itself.
             if not accepted_cases or not quarantine_payload:
                 return
@@ -116,6 +132,8 @@ def _accept_training_upload(
                 (owning_upload_id, quarantine_payload_sha),
             ).fetchone()
             if linked is None:
+                if check_quota:
+                    _check_quota(len(quarantine_payload), quarantined_case_count)
                 _write_payload(quarantine_path, quarantine_payload)
                 _count_content_scrub_rule_matches(connection, scrub_summary["rule_matches"])
                 connection.execute(
@@ -135,7 +153,7 @@ def _accept_training_upload(
                 )
 
         if own_existing is not None:
-            _link_quarantined_cases(int(own_existing["id"]))
+            _link_quarantined_cases(int(own_existing["id"]), check_quota=True)
             uploader = {
                 "user_id": int(user_id) if user_id is not None else None,
                 "client_identity_id": client_identity_id,
@@ -155,17 +173,7 @@ def _accept_training_upload(
                 "payload_sha256": upload_payload_sha,
             }
 
-        quota_error = _upload_quota_violation(
-            connection,
-            settings,
-            int(user_id) if user_id is not None else None,
-            client_identity_id,
-            source_ip,
-            len(payload),
-            submitted_case_count,
-        )
-        if quota_error:
-            raise _UploadQuotaExceeded(quota_error)
+        _check_quota(len(stored_payload) + len(quarantine_payload), submitted_case_count)
 
         # Written before the commit so that a committed upload never points to a missing file. Names are
         # content hashes, which makes this safe to repeat when the transaction is retried.
@@ -202,7 +210,7 @@ def _accept_training_upload(
                 len(upload_payload),
                 upload_status,
                 int(duplicate_row["id"]) if duplicate_row is not None else None,
-                source_ip,
+                (source_ip or "").strip()[:80],
                 (user_agent or "").strip()[:300],
             ),
         ).lastrowid
@@ -265,7 +273,14 @@ def _accept_training_upload(
         # loser of that race sees the winner's rows on the second attempt. So does an upload whose first
         # copy was just being deleted.
         result = sqlite3.run_in_transaction(settings.database_path, _store_upload, retry_lost_races=True)
-    except _UploadQuotaExceeded as exception:
+    except Exception as exception:
+        # The files are written before the commit. Without an upload they would count towards no quota.
+        try:
+            _delete_unreferenced_payload_files(settings, (stored_payload_sha, quarantine_payload_sha))
+        except Exception:
+            logger.exception("Could not clean up the files of an upload that was not stored.")
+        if not isinstance(exception, _UploadQuotaExceeded):
+            raise
         return {
             "status": "quota-exceeded",
             "error": str(exception),

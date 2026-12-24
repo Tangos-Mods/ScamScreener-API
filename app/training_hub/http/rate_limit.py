@@ -9,6 +9,7 @@ from fastapi import Request
 
 from ..infra import db as sqlite3
 from ..config.settings import TrainingHubSettings
+from ..core.common import _address_group
 from .security import _client_ip
 
 
@@ -142,5 +143,5 @@ def _rate_limit_identity(request: Request, settings: TrainingHubSettings) -> str
             return f"user:{int(user['id'])}"
         except (TypeError, ValueError):
             pass
-    return f"ip:{_client_ip(request, settings)}"
+    return f"ip:{_address_group(_client_ip(request, settings))}"
 

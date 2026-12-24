@@ -54,7 +54,7 @@ def register_public_api_client_routes(app: FastAPI, settings: TrainingHubSetting
         source_ip, user_agent = _request_meta(request, settings)
         original_name = str(request.headers.get("x-scamscreener-filename", "")).strip() or "training-cases-v2.jsonl"
 
-        upload_result = await run_in_threadpool(
+        upload_result = await app.state.upload_queue.run(
             _accept_training_upload,
             settings,
             user_id=int(user["id"]),
@@ -116,7 +116,7 @@ def register_public_api_client_routes(app: FastAPI, settings: TrainingHubSetting
             handshake_sha_header=str(request.headers.get("x-scamscreener-handshake-sha256", "")),
         )
 
-        upload_result = await run_in_threadpool(
+        upload_result = await app.state.upload_queue.run(
             _accept_training_upload,
             settings,
             client_id=normalized_client_id,

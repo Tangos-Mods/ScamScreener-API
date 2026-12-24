@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from collections.abc import Callable, Mapping
@@ -21,6 +22,7 @@ from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ..asset_version import asset_version
+from .http.body_limit import DEFAULT_BODY_LIMIT_BYTES, FORM_OVERHEAD_BYTES, RequestBodyLimitMiddleware, announced_body_size
 from .http.live_api_metrics import LiveApiRequestMetrics
 from .http.persistent_api_metrics import PersistentApiMetricsRecorder
 from .http.rate_limit import _DatabaseRateLimiter, _rate_limit_identity, _rate_limit_rule
@@ -35,8 +37,11 @@ from .core.hub_core import (
 )
 from .core.common import _format_day_time, _format_device_name, _format_file_size, _format_integer_grouped
 from .core.data_exports import _fail_interrupted_data_export_requests
+from .core.external_auth import _end_sessions_without_allowed_identity, _log_access_warnings
 from .core.mfa import _user_requires_admin_mfa_setup
-from .core.storage_fs import _clear_temp_dir
+from .core.rendering import _render_admin, _render_dashboard
+from .core.storage_fs import _clear_temp_dir, _temp_dir
+from .core.upload_queue import UploadQueue
 from .routes import register_admin_routes, register_public_routes
 from .config.settings import CSRF_COOKIE_NAME, TrainingHubSettings
 
@@ -70,6 +75,21 @@ def _install_api_only_openapi(app: FastAPI) -> None:
         app,
         route_filter=lambda route: str(route.path).startswith("/api"),
     )
+
+
+_UPLOAD_PATH = "/dashboard/upload"
+_RESTORE_PATH = "/admin/backups/restore"
+
+
+def _body_limit(path: str, settings: TrainingHubSettings) -> int | None:
+    if path.startswith("/api/v1/client/"):
+        # These routes count the bytes themselves, and the mod knows their answer.
+        return None
+    if path == _UPLOAD_PATH:
+        return settings.max_upload_bytes + FORM_OVERHEAD_BYTES
+    if path == _RESTORE_PATH:
+        return settings.backup_restore_max_bytes + FORM_OVERHEAD_BYTES
+    return DEFAULT_BODY_LIMIT_BYTES
 
 
 def create_training_hub_app(settings: TrainingHubSettings | None = None) -> FastAPI:
@@ -109,8 +129,18 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
     @contextlib.asynccontextmanager
     async def app_lifespan(app: FastAPI):
         await run_in_threadpool(_clear_temp_dir, settings)
-        async with _background_workers(app):
-            yield
+        await run_in_threadpool(_log_access_warnings, settings)
+        ended = await run_in_threadpool(_end_sessions_without_allowed_identity, settings)
+        if ended:
+            logger.warning("Ended the sessions of %s accounts that the login allowlists no longer cover.", ended)
+        # The server keeps uploaded files here while they arrive. The container only has a small in-memory /tmp.
+        previous_temp_dir = tempfile.tempdir
+        tempfile.tempdir = str(_temp_dir(settings))
+        try:
+            async with _background_workers(app):
+                yield
+        finally:
+            tempfile.tempdir = previous_temp_dir
 
     @contextlib.asynccontextmanager
     async def _background_workers(app: FastAPI):
@@ -202,6 +232,7 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
     app.state.templates.env.filters["int_grouped"] = _format_integer_grouped
     app.state.templates.env.globals["asset_version"] = asset_version(base_dir)
     app.state.rate_limiter = _DatabaseRateLimiter(settings.database_path)
+    app.state.upload_queue = UploadQueue()
     app.state.live_api_metrics = LiveApiRequestMetrics()
     app.state.persistent_api_metrics = PersistentApiMetricsRecorder(settings.database_path)
     app.mount("/css", StaticFiles(directory=str(base_dir / "css")), name="css")
@@ -236,6 +267,25 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
         response = _error_response(request, 500, "Internal Server Error")
         _apply_no_store_headers(response, request)
         return _apply_security_headers(response, settings.enforce_https, request.url.path)
+
+    def _refuse_before_reading_the_body(request: Request) -> Response | None:
+        """Give the answer of the routes early. A route only runs after its form was read completely."""
+        path = request.url.path
+        if not path.startswith(("/admin", "/account", "/dashboard")):
+            return None
+        user = request.state.user
+        if user is None:
+            return RedirectResponse(url="/login", status_code=303)
+        if path.startswith("/admin") and int(user["is_admin"]) != 1:
+            return _error_response(request, 403, "Admin access required.")
+        limit = _body_limit(path, settings)
+        if path not in (_UPLOAD_PATH, _RESTORE_PATH) or announced_body_size(request.scope) <= limit:
+            return None
+        common = {"request": request, "templates": app.state.templates, "settings": settings, "user": user, "status_code": 413}
+        message = f"The file is bigger than the limit of {_format_file_size(limit - FORM_OVERHEAD_BYTES)}."
+        if path == _UPLOAD_PATH:
+            return _render_dashboard(**common, page="uploads", upload_result={"error": message})
+        return _render_admin(**common, page="system", error=message)
 
     async def _persistent_api_metrics_worker() -> None:
         while True:
@@ -289,12 +339,22 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
                 _apply_no_store_headers(redirect, request)
                 return _apply_security_headers(redirect, settings.enforce_https, request.url.path)
 
+        refused = None
+        if request.method == "POST":
+            refused = await run_in_threadpool(_refuse_before_reading_the_body, request)
+        if refused is not None:
+            _apply_no_store_headers(refused, request)
+            return _apply_security_headers(refused, settings.enforce_https, request.url.path)
+
         should_manage_csrf_cookie = not is_static_file and not request.url.path.startswith("/api/")
-        csrf_token = str(request.cookies.get(CSRF_COOKIE_NAME, "")).strip() if should_manage_csrf_cookie else ""
+        # Signed-in requests already have the token of their session.
+        csrf_token = str(getattr(request.state, "csrf_token", "") or "")
         set_csrf_cookie = False
-        if should_manage_csrf_cookie and len(csrf_token) < 24:
-            csrf_token = _new_csrf_token()
-            set_csrf_cookie = True
+        if should_manage_csrf_cookie:
+            csrf_cookie = str(request.cookies.get(CSRF_COOKIE_NAME, "")).strip()
+            if not csrf_token:
+                csrf_token = csrf_cookie if len(csrf_cookie) >= 24 else _new_csrf_token()
+            set_csrf_cookie = csrf_cookie != csrf_token
         request.state.csrf_token = csrf_token
         live_metrics_token = app.state.live_api_metrics.start_request(
             request.url.path,
@@ -352,6 +412,12 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
         finally:
             app.state.live_api_metrics.finish_request(live_metrics_token)
 
+    # Has to be added last, so that it runs first.
+    app.add_middleware(
+        RequestBodyLimitMiddleware,
+        limit_for=lambda path: _body_limit(path, settings),
+        answered_by_app=(_UPLOAD_PATH, _RESTORE_PATH),
+    )
     register_public_routes(app, settings)
     register_admin_routes(app, settings)
     _install_api_only_openapi(app)

@@ -466,6 +466,8 @@ docker compose restart marketguard-hub
 docker compose restart caddy
 ```
 
+A restart keeps the old settings. After a change in `.env.production`, run `python3 scripts/update.py` instead.
+
 The app containers finish running requests for up to 10 seconds before they stop. An open "Live metrics" page always uses up that time and leaves a harmless `CancelledError` in the log.
 
 ## 16) Stop Without Deleting Data
@@ -554,6 +556,18 @@ Certificates and the ports `80` and `443` belong to the edge proxy, not to this 
 ### Visitors get `429` although they send few requests
 
 They probably share one address. Check that the edge proxy sets `X-Forwarded-For`, that it trusts Cloudflare if Cloudflare is in front of it, and that every other public proxy in front of it is covered by `CADDY_EXTRA_TRUSTED_PROXIES`, see section 7.
+
+### Uploads are refused with `Global upload storage capacity reached.`
+
+This hits all uploads until there is space again. The log says whether the upload storage or the disk is full:
+
+```bash
+docker compose logs scamscreener-hub | grep "An upload was refused"
+```
+
+- Disk almost full: free some space, for example with `docker image prune` and by moving old backups away. `/admin/system` shows how much is free.
+- Upload storage full: raise `TRAINING_HUB_GLOBAL_UPLOAD_STORAGE_CAP_BYTES` in `.env.production` and run `python3 scripts/update.py`. Uploads take about five times their size on the disk, so keep the value below a fifth of the free space.
+- Or delete old uploads: lower `TRAINING_HUB_RETENTION_UPLOADS_DAYS` in the same way, then use "Run retention" on `/admin/system`. With `TRAINING_HUB_RETENTION_AUTO_ENABLED=true`, the hub already does so when it starts. The cases of deleted uploads stay in the case list, but new training bundles leave them out unless a newer upload has them too. Cases that the content filter held back are deleted with their upload.
 
 ### The app keeps redirecting to HTTPS
 

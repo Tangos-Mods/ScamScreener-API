@@ -40,7 +40,7 @@ def register_public_dashboard_upload_routes(app: FastAPI, settings: TrainingHubS
         source_ip, user_agent = _request_meta(request, settings)
         try:
             payload = await _read_upload_bytes(training_file, settings.max_upload_bytes)
-            upload_result = await run_in_threadpool(
+            upload_result = await app.state.upload_queue.run(
                 _accept_training_upload,
                 settings,
                 user_id=int(user["id"]),

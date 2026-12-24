@@ -38,7 +38,12 @@ from app.marketguard_api.player_service import PlayerService
 from app.marketguard_api.refresher import MarketSnapshotRefresher, build_refresh_supervisor
 from app.marketguard_api import service as service_module
 from app.marketguard_api.service import BazaarService, LowestBinService
-from app.marketguard_api.storage import LowestBinAverageWindow, StoredLowestBinSnapshot, snapshot_day_from_last_updated
+from app.marketguard_api.storage import (
+    LowestBinAverageWindow,
+    SnapshotState,
+    StoredLowestBinSnapshot,
+    snapshot_day_from_last_updated,
+)
 from app.training_hub.config.settings import TrainingHubSettings
 
 
@@ -2714,6 +2719,10 @@ def _prices(snapshot: LowestBinV2Snapshot) -> dict[str, float]:
     return {item_key: entry.price for item_key, entry in snapshot.items.items()}
 
 
+def _state_of(snapshot: LowestBinSnapshot | BazaarSnapshot) -> SnapshotState:
+    return SnapshotState(snapshot.generated_at, snapshot.snapshot_last_updated)
+
+
 class _MemoryMarketGuardStorage:
     def __init__(self, *, retention_days: int) -> None:
         self._retention_days = max(31, int(retention_days))
@@ -2776,6 +2785,12 @@ class _MemoryMarketGuardStorage:
                 avg_30d=None if count_30d == 0 else sum_30d / count_30d,
             )
         return averages
+
+    def read_lowestbin_state(self) -> SnapshotState | None:
+        return None if self._lowestbin_snapshot is None else _state_of(self._lowestbin_snapshot.snapshot)
+
+    def read_bazaar_state(self) -> SnapshotState | None:
+        return None if self._bazaar_snapshot is None else _state_of(self._bazaar_snapshot)
 
     def write_bazaar_snapshot(self, snapshot: BazaarSnapshot) -> None:
         self._bazaar_snapshot = replace(snapshot, products=dict(snapshot.products), is_stale=False)

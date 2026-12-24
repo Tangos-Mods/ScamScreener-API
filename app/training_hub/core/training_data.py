@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
+import shutil
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,10 +16,13 @@ from ..infra import db as sqlite3
 from ..config.settings import TRAINING_FORMAT, TRAINING_SCHEMA_VERSION, TrainingHubSettings
 
 from .admin_ops import CORRECTED_CASE_LABELS, _normalize_case_messages
-from .common import _now_utc_iso
+from .common import _address_group, _now_utc_iso
+
+logger = logging.getLogger(__name__)
 
 CLIENT_ID_MAX_LENGTH = 128
 CASE_ID_MAX_LENGTH = 128
+FILE_NAME_MAX_LENGTH = 255
 _CASE_LABEL_MAX_LENGTH = 128
 _CASE_OUTCOME_MAX_LENGTH = 64
 # Real cases have a few thousand characters. Escaped as JSON and SQL, a character takes up to 14 bytes, and
@@ -30,6 +35,10 @@ _CASE_MAX_NESTING = 100
 _CASE_BATCH_SIZE = 200
 # One case can have a megabyte, so load the content of only a few at once.
 _CASE_CONTENT_BATCH_SIZE = 50
+_STORAGE_WARNING_SHARE = 0.8
+# The database is on the same disk by default. It takes several times the counted size of the uploads, and
+# neither starts nor stores prices without free space.
+_DISK_RESERVE_BYTES = 1024**3
 # JSON strings may contain U+0085, U+2028 and similar characters unescaped, so str.splitlines() would cut
 # through the middle of a case. Only real line breaks separate cases.
 _CASE_LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
@@ -44,6 +53,7 @@ def _upload_quota_violation(
     new_size_bytes: int,
     new_case_count: int,
 ) -> str:
+    """Return why an upload is refused. `new_size_bytes` is what the hub would store, quarantine included."""
     # Stored timestamps carry microseconds only when they are not zero, so a full ISO timestamp as the
     # boundary would misplace the first second of the day. A bare date sorts before every time of that day.
     today = datetime.now(timezone.utc).date()
@@ -58,7 +68,7 @@ def _upload_quota_violation(
         owner_column, owner_id, owner_label = "", 0, ""
 
     if owner_column:
-        owner_row = connection.execute(
+        stored = connection.execute(
             f"""
             SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(case_count), 0)
             FROM uploads
@@ -66,31 +76,73 @@ def _upload_quota_violation(
             """,
             (owner_id, day_start, day_end),
         ).fetchone()
-        if int(owner_row[0]) + 1 > settings.max_uploads_per_day_per_user:
+        # Quarantined cases of a mixed upload have their own file. When the rest of the file is a duplicate,
+        # they belong to the earlier upload and are the only trace of this one.
+        quarantined = connection.execute(
+            f"""
+            SELECT
+                COALESCE(SUM(CASE WHEN qf.created_at <> up.created_at THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(qf.size_bytes), 0),
+                COALESCE(SUM(qf.case_count), 0)
+            FROM upload_quarantine_files qf
+            JOIN uploads up ON up.id = qf.upload_id
+            WHERE up.{owner_column} = ? AND qf.created_at >= ? AND qf.created_at < ?
+            """,
+            (owner_id, day_start, day_end),
+        ).fetchone()
+        if int(stored[0]) + int(quarantined[0]) + 1 > settings.max_uploads_per_day_per_user:
             return f"Daily upload count limit reached for {owner_label}."
-        if int(owner_row[1]) + int(new_size_bytes) > settings.max_upload_bytes_per_day_per_user:
+        if int(stored[1]) + int(quarantined[1]) + int(new_size_bytes) > settings.max_upload_bytes_per_day_per_user:
             return f"Daily upload size limit reached for {owner_label}."
-        if int(owner_row[2]) + int(new_case_count) > settings.max_upload_cases_per_day_per_user:
+        if int(stored[2]) + int(quarantined[2]) + int(new_case_count) > settings.max_upload_cases_per_day_per_user:
             return f"Daily case-count limit reached for {owner_label}."
 
-    normalized_ip = (source_ip or "").strip()
-    if normalized_ip:
-        ip_row = connection.execute(
+    address_group = _address_group((source_ip or "").strip())
+    if address_group:
+        rows = connection.execute(
             """
-            SELECT COUNT(*)
+            SELECT source_ip, COUNT(*), COALESCE(SUM(size_bytes), 0)
             FROM uploads
-            WHERE status IN ('accepted', 'quarantined') AND source_ip = ? AND created_at >= ? AND created_at < ?
+            WHERE status IN ('accepted', 'quarantined') AND created_at >= ? AND created_at < ?
+            GROUP BY source_ip
+            UNION ALL
+            SELECT
+                qf.source_ip,
+                COALESCE(SUM(CASE WHEN qf.created_at <> up.created_at THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(qf.size_bytes), 0)
+            FROM upload_quarantine_files qf
+            JOIN uploads up ON up.id = qf.upload_id
+            WHERE qf.created_at >= ? AND qf.created_at < ?
+            GROUP BY qf.source_ip
             """,
-            (normalized_ip, day_start, day_end),
-        ).fetchone()
-        if int(ip_row[0]) + 1 > settings.max_uploads_per_day_per_ip:
+            (day_start, day_end, day_start, day_end),
+        ).fetchall()
+        own_rows = [row for row in rows if _address_group(str(row[0])) == address_group]
+        if sum(int(row[1]) for row in own_rows) + 1 > settings.max_uploads_per_day_per_ip:
             return "Daily upload count limit reached for your IP."
+        if sum(int(row[2]) for row in own_rows) + int(new_size_bytes) > settings.max_upload_bytes_per_day_per_ip:
+            return "Daily upload size limit reached for your IP."
 
-    global_row = connection.execute(
-        "SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE status IN ('accepted', 'quarantined')"
-    ).fetchone()
-    if int(global_row[0]) + int(new_size_bytes) > settings.global_upload_storage_cap_bytes:
+    if shutil.disk_usage(settings.storage_dir).free < _DISK_RESERVE_BYTES:
+        logger.error("An upload was refused, because the disk is almost full. All uploads are affected.")
         return "Global upload storage capacity reached."
+    stored_bytes = sum(
+        int(connection.execute(sql).fetchone()[0])
+        for sql in (
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE status IN ('accepted', 'quarantined')",
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM upload_quarantine_files",
+        )
+    )
+    storage_cap = settings.global_upload_storage_cap_bytes
+    if stored_bytes + int(new_size_bytes) > storage_cap:
+        logger.error("An upload was refused, because the upload storage is full. All uploads are affected.")
+        return "Global upload storage capacity reached."
+    if stored_bytes < storage_cap * _STORAGE_WARNING_SHARE <= stored_bytes + int(new_size_bytes):
+        logger.warning(
+            "The upload storage is %d %% full. Uploads stop at %s bytes, see TRAINING_HUB_GLOBAL_UPLOAD_STORAGE_CAP_BYTES.",
+            _STORAGE_WARNING_SHARE * 100,
+            storage_cap,
+        )
 
     return ""
 
@@ -626,4 +678,9 @@ def _replace_surrogates(value: str) -> str:
 
 def _safe_file_name(file_name: str | None) -> str:
     name = Path(_replace_surrogates(file_name or "").replace("\x00", "").strip()).name
-    return name or "training-cases-v2.jsonl"
+    if not name:
+        return "training-cases-v2.jsonl"
+    if len(name) <= FILE_NAME_MAX_LENGTH:
+        return name
+    suffix = Path(name).suffix[:16]
+    return name[: FILE_NAME_MAX_LENGTH - len(suffix)] + suffix

@@ -217,6 +217,9 @@ case "${APP_MODE}" in
         ;;
 esac
 
+# Every slow client keeps a connection open, and Docker starts a container with room for only 1024.
+ulimit -Sn "$(ulimit -Hn)" || echo "Keeping the limit of $(ulimit -Sn) open files." >&2
+
 # An open live metrics page is a response that never ends. Without a limit uvicorn waits for it until
 # Docker kills the process, before the app could store its metrics and stop its workers.
 # Has to stay well below stop_grace_period in docker-compose.yml.

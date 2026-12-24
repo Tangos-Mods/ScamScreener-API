@@ -99,8 +99,7 @@ class Hub:
 
 
 def csrf_token(client: TestClient) -> str:
-    if not client.cookies.get(CSRF_COOKIE_NAME):
-        client.get("/login")
+    client.get("/login")
     return str(client.cookies.get(CSRF_COOKIE_NAME))
 
 

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from urllib.parse import quote_plus
-
 from fastapi import FastAPI, Form, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -9,7 +7,6 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from ..config.settings import SESSION_COOKIE_NAME, TrainingHubSettings
 from ..core.account_ops import _find_client_identity_to_link, _user_linked_client_identities
 from ..core.external_auth import (
-    create_external_auth_redirect,
     external_auth_provider_display_name,
     external_auth_provider_enabled,
     external_identities_for_user,
@@ -33,16 +30,18 @@ from ..core.mfa import (
     _create_auth_flow,
     _load_auth_flow,
 )
+from .public_auth_external import remember_browser, start_external_auth
 from .public_utils import (
+    ACCOUNT_CONFIRM_COOKIE_NAME,
+    ACCOUNT_CONFIRM_TTL_MINUTES,
     CONFIRMATION_OVER,
     RowId,
+    logger,
     redirect_with_message,
     request_meta as _request_meta,
     same_site_redirect,
+    set_account_confirm_cookie as _set_account_confirm_cookie,
 )
-
-ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
-ACCOUNT_CONFIRM_TTL_MINUTES = 10
 
 
 def _clear_account_confirm_cookie(response: RedirectResponse, settings: TrainingHubSettings) -> None:
@@ -51,23 +50,6 @@ def _clear_account_confirm_cookie(response: RedirectResponse, settings: Training
         httponly=True,
         samesite="strict",
         secure=settings.enforce_https,
-        path="/",
-    )
-
-
-def _set_account_confirm_cookie(
-    response: RedirectResponse,
-    settings: TrainingHubSettings,
-    token: str,
-    ttl_minutes: int = ACCOUNT_CONFIRM_TTL_MINUTES,
-) -> None:
-    response.set_cookie(
-        ACCOUNT_CONFIRM_COOKIE_NAME,
-        str(token),
-        httponly=True,
-        samesite="strict",
-        secure=settings.enforce_https,
-        max_age=max(1, int(ttl_minutes)) * 60,
         path="/",
     )
 
@@ -237,21 +219,6 @@ async def _render_account_action(
         action_values=action_values,
         action_error=action_error,
     )
-
-
-async def _render_account_confirm(
-    *,
-    app: FastAPI,
-    request: Request,
-    settings: TrainingHubSettings,
-    user: dict,
-    flow: dict,
-    notice: str = "",
-    error: str = "",
-    status_code: int = 200,
-):
-    context = _account_confirm_context(request, settings=settings, user=user, flow=flow, notice=notice, error=error)
-    return app.state.templates.TemplateResponse(request, "account_confirm.html", context, status_code=status_code)
 
 
 async def _execute_confirmed_account_action(
@@ -579,7 +546,9 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             _clear_account_confirm_cookie(response, settings)
             return response
         action_page = f"/account/{_account_action_page(dict(flow.get('payload', {})))}"
-        context = _account_confirm_context(request, settings=settings, user=user, flow=flow, notice=notice, error=error)
+        context = await run_in_threadpool(
+            _account_confirm_context, request, settings=settings, user=user, flow=flow, notice=notice, error=error
+        )
         provider_options = list(context.get("confirm_provider_options", []))
         if not provider_options:
             response = redirect_with_message(
@@ -588,15 +557,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             _clear_account_confirm_cookie(response, settings)
             return response
         # The page also comes with a single provider: it says what is about to happen.
-        return await _render_account_confirm(
-            app=app,
-            request=request,
-            settings=settings,
-            user=user,
-            flow=flow,
-            notice=notice,
-            error=error,
-        )
+        return app.state.templates.TemplateResponse(request, "account_confirm.html", context)
 
     @app.get("/account/confirm/external/{provider}")
     async def account_confirm_external_start(request: Request, provider: str, flow_id: int = 0):
@@ -618,33 +579,27 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             return response
         action_page = f"/account/{_account_action_page(dict(flow.get('payload', {})))}"
         normalized_provider = str(provider or "").strip().lower()
+        identities = await run_in_threadpool(external_identities_for_user, settings, int(user["id"]))
         linked_providers = {
             str(row.get("provider", "")).strip().lower()
-            for row in external_identities_for_user(settings, int(user["id"]))
+            for row in identities
             if external_auth_provider_enabled(settings, str(row.get("provider", "")).strip().lower())
         }
         if normalized_provider not in linked_providers:
             return redirect_with_message(action_page, error="This provider is not linked to your account.")
 
-        confirm_token = str(request.cookies.get(ACCOUNT_CONFIRM_COOKIE_NAME, "")).strip()
-        if not confirm_token:
-            response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
-            _clear_account_confirm_cookie(response, settings)
-            return response
         try:
-            redirect_result = await run_in_threadpool(
-                create_external_auth_redirect,
-                settings,
-                provider=normalized_provider,
-                next_path=f"/account/confirm/complete?confirm_token={quote_plus(confirm_token)}",
-                source_ip=source_ip,
-                user_agent=user_agent,
+            result = await start_external_auth(
+                app, request, settings, provider=normalized_provider, confirm_flow_id=int(flow["id"])
             )
         except Exception:
+            logger.exception("External confirmation could not be started for provider=%s.", normalized_provider)
+            result = {"ok": False}
+        if not bool(result.get("ok")):
             return redirect_with_message(action_page, error="The confirmation could not be started. Please try again.")
-        if not bool(redirect_result.get("ok")):
-            return redirect_with_message(action_page, error=str(redirect_result["error"]))
-        return same_site_redirect(str(redirect_result["redirect_url"]))
+        response = same_site_redirect(str(result["redirect_url"]))
+        remember_browser(response, settings, str(result["browser_key"]))
+        return response
 
     @app.get("/account/confirm/complete", response_class=HTMLResponse)
     async def account_confirm_complete(request: Request):
@@ -669,7 +624,10 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             response = RedirectResponse(url="/account/security?error=Confirmation+state+is+invalid", status_code=303)
             _clear_account_confirm_cookie(response, settings)
             return response
-        await run_in_threadpool(_consume_auth_flow_by_id, settings, int(flow["id"]))
+        if not await run_in_threadpool(_consume_auth_flow_by_id, settings, int(flow["id"])):
+            response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
+            _clear_account_confirm_cookie(response, settings)
+            return response
         response = await _execute_confirmed_account_action(
             app=app,
             request=request,
@@ -807,7 +765,8 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 action_values=_action_values(client_id=client_id),
             )
         source_ip, user_agent = _request_meta(request, settings)
-        return _start_account_confirm_response(
+        return await run_in_threadpool(
+            _start_account_confirm_response,
             settings,
             user_id=int(user["id"]),
             page="clients",
@@ -830,7 +789,8 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         source_ip, user_agent = _request_meta(request, settings)
         clients = await run_in_threadpool(_user_linked_client_identities, settings.database_path, int(user["id"]))
         client_id = next((row["normalized_client_id"] for row in clients if row["id"] == client_identity_id), "")
-        return _start_account_confirm_response(
+        return await run_in_threadpool(
+            _start_account_confirm_response,
             settings,
             user_id=int(user["id"]),
             page="clients",
@@ -850,7 +810,8 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             return RedirectResponse(url="/login", status_code=303)
         _validate_csrf_token(request, csrf_token)
         source_ip, user_agent = _request_meta(request, settings)
-        return _start_account_confirm_response(
+        return await run_in_threadpool(
+            _start_account_confirm_response,
             settings,
             user_id=int(user["id"]),
             page="privacy",
@@ -883,7 +844,8 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 action_values=_action_values(confirmation=confirmation),
             )
         source_ip, user_agent = _request_meta(request, settings)
-        return _start_account_confirm_response(
+        return await run_in_threadpool(
+            _start_account_confirm_response,
             settings,
             user_id=int(user["id"]),
             page="privacy",
@@ -916,7 +878,8 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 action_values=_action_values(confirmation=confirmation),
             )
         source_ip, user_agent = _request_meta(request, settings)
-        return _start_account_confirm_response(
+        return await run_in_threadpool(
+            _start_account_confirm_response,
             settings,
             user_id=int(user["id"]),
             page="privacy",

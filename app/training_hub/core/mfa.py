@@ -50,14 +50,6 @@ def _mfa_hash(value: str, secret_key: str = "") -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _candidate_hashes(value: str, secret_key: str) -> list[str]:
-    preferred = _mfa_hash(value, secret_key)
-    legacy = _mfa_hash(value)
-    if preferred == legacy:
-        return [preferred]
-    return [preferred, legacy]
-
-
 def _urlsafe_b64encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
 
@@ -182,65 +174,34 @@ def _load_auth_flow(
     if not normalized_token:
         return {"ok": False, "error": "Missing authentication flow.", "status_code": 400}
 
-    token_hashes = _candidate_hashes(normalized_token, settings.secret_key)
     with sqlite3.connect(settings.database_path) as connection:
         connection.row_factory = sqlite3.Row
-        if len(token_hashes) == 1:
-            row = connection.execute(
-                """
-                SELECT id, user_id, flow_type, payload_json, expires_at, consumed_at, failed_attempts, source_ip, user_agent
-                FROM auth_flow_tokens
-                WHERE token_sha256 = ?
-                """,
-                (token_hashes[0],),
-            ).fetchone()
-        else:
-            row = connection.execute(
-                """
-                SELECT id, user_id, flow_type, payload_json, expires_at, consumed_at, failed_attempts, source_ip, user_agent
-                FROM auth_flow_tokens
-                WHERE token_sha256 IN (?, ?)
-                """,
-                (token_hashes[0], token_hashes[1]),
-            ).fetchone()
-        if row is None or row["consumed_at"] is not None:
-            return {"ok": False, "error": "Authentication flow is invalid or expired.", "status_code": 400}
-        if flow_type and str(row["flow_type"] or "").strip() != str(flow_type):
-            return {"ok": False, "error": "Authentication flow is invalid or expired.", "status_code": 400}
-        now_iso = _now_utc_iso()
-        if str(row["expires_at"] or "") <= now_iso:
-            connection.execute(
-                "UPDATE auth_flow_tokens SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
-                (now_iso, int(row["id"])),
-            )
-            connection.commit()
-            return {"ok": False, "error": "Authentication flow has expired.", "status_code": 400}
-        if max_attempts is not None and int(row["failed_attempts"] or 0) >= int(max_attempts):
-            connection.execute(
-                "UPDATE auth_flow_tokens SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
-                (now_iso, int(row["id"])),
-            )
-            connection.commit()
-            return {"ok": False, "error": "Authentication flow has expired.", "status_code": 400}
+        row = connection.execute(
+            """
+            SELECT id, user_id, flow_type, payload_json, expires_at, consumed_at, failed_attempts, source_ip, user_agent
+            FROM auth_flow_tokens
+            WHERE token_sha256 = ?
+            """,
+            (_mfa_hash(normalized_token, settings.secret_key),),
+        ).fetchone()
+    if row is None or row["consumed_at"] is not None:
+        return {"ok": False, "error": "Authentication flow is invalid or expired.", "status_code": 400}
+    if flow_type and str(row["flow_type"] or "").strip() != str(flow_type):
+        return {"ok": False, "error": "Authentication flow is invalid or expired.", "status_code": 400}
 
-        expected_ip = str(row["source_ip"] or "").strip()
-        if expected_ip and source_ip and expected_ip != source_ip:
-            connection.execute(
-                "UPDATE auth_flow_tokens SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
-                (now_iso, int(row["id"])),
-            )
-            connection.commit()
-            return {"ok": False, "error": "Authentication flow is invalid for this client.", "status_code": 400}
+    expired = str(row["expires_at"] or "") <= _now_utc_iso()
+    used_up = max_attempts is not None and int(row["failed_attempts"] or 0) >= int(max_attempts)
+    if expired or used_up:
+        _consume_auth_flow_by_id(settings, int(row["id"]))
+        return {"ok": False, "error": "Authentication flow has expired.", "status_code": 400}
 
-        expected_ua = _normalize_user_agent_for_binding(str(row["user_agent"] or ""))
-        actual_ua = _normalize_user_agent_for_binding(user_agent)
-        if expected_ua and actual_ua and expected_ua != actual_ua:
-            connection.execute(
-                "UPDATE auth_flow_tokens SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
-                (now_iso, int(row["id"])),
-            )
-            connection.commit()
-            return {"ok": False, "error": "Authentication flow is invalid for this client.", "status_code": 400}
+    expected_ip = str(row["source_ip"] or "").strip()
+    other_ip = bool(settings.session_bind_ip and expected_ip and expected_ip != source_ip)
+    expected_agent = _normalize_user_agent_for_binding(str(row["user_agent"] or ""))
+    other_agent = bool(expected_agent and expected_agent != _normalize_user_agent_for_binding(user_agent))
+    if other_ip or other_agent:
+        _consume_auth_flow_by_id(settings, int(row["id"]))
+        return {"ok": False, "error": "Authentication flow is invalid for this client.", "status_code": 400}
 
     return {
         "ok": True,
@@ -253,13 +214,15 @@ def _load_auth_flow(
     }
 
 
-def _consume_auth_flow_by_id(settings: TrainingHubSettings, flow_id: int) -> None:
+def _consume_auth_flow_by_id(settings: TrainingHubSettings, flow_id: int) -> bool:
+    """Use up a flow. Returns ``False`` if somebody else, for example a parallel request, already did."""
     with sqlite3.connect(settings.database_path) as connection:
-        connection.execute(
+        cursor = connection.execute(
             "UPDATE auth_flow_tokens SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
             (_now_utc_iso(), int(flow_id)),
         )
         connection.commit()
+        return int(cursor.rowcount or 0) == 1
 
 
 def _load_auth_flow_by_id(settings: TrainingHubSettings, flow_id: int) -> dict[str, Any] | None:
@@ -273,7 +236,7 @@ def _load_auth_flow_by_id(settings: TrainingHubSettings, flow_id: int) -> dict[s
             """,
             (int(flow_id),),
         ).fetchone()
-    if row is None or row["consumed_at"] is not None:
+    if row is None or row["consumed_at"] is not None or str(row["expires_at"] or "") <= _now_utc_iso():
         return None
     return {
         "id": int(row["id"]),
