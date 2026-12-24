@@ -63,7 +63,7 @@ def _fill(hub: Hub) -> int:
 
 def _snapshot(hub: Hub) -> dict:
     """Everything a restore brings back, so all rows without the IP addresses."""
-    hub.execute("UPDATE uploads SET source_ip = '', user_agent = ''")
+    hub.execute("UPDATE uploads SET source_ip = ''")
     hub.execute("UPDATE upload_quarantine_files SET source_ip = ''")
     hub.execute("UPDATE audit_logs SET source_ip = '', user_agent = ''")
     tables = {
@@ -156,18 +156,22 @@ def test_backup_contains_no_login_secrets(hub: Hub) -> None:
 
 def test_backup_contains_no_addresses(hub: Hub) -> None:
     _fill(hub)
-    hub.execute("INSERT INTO audit_logs (created_at, action, details, source_ip) VALUES ('2026', 'a', '', '203.0.113.7')")
-    assert hub.scalar("SELECT COUNT(*) FROM uploads WHERE source_ip = '203.0.113.7'")
+    hub.execute(
+        "INSERT INTO audit_logs (created_at, action, details, source_ip, user_agent) VALUES ('2026', 'a', '', '203.0.113.7', 'Firefox')"
+    )
+    hub.execute("UPDATE uploads SET user_agent = 'Firefox' WHERE client_identity_id IS NULL")
+    assert hub.scalar("SELECT COUNT(*) FROM uploads WHERE source_ip = '203.0.113.7' AND user_agent = 'Firefox'")
 
     with tarfile.open(_create_backup_archive(hub.settings)["backup_path"]) as archive:
         contents = b"".join(archive.extractfile(member).read() for member in archive if member.isfile())  # type: ignore[union-attr]
 
     assert b"203.0.113.7" not in contents
-    assert b"ScamScreener/2.3.0" not in contents
+    assert b"Firefox" not in contents
 
 
 def test_restore_of_an_older_backup_leaves_out_what_is_no_longer_stored(hub: Hub, tmp_path: Path) -> None:
     owner = _fill(hub)
+    hub.execute("UPDATE uploads SET user_agent = '' WHERE client_identity_id IS NULL")
     hub.execute(
         "INSERT INTO audit_logs (created_at, action, details) VALUES ('2026', 'security.alert.raised', 'signal=x;count=10')"
     )
@@ -178,7 +182,7 @@ def test_restore_of_an_older_backup_leaves_out_what_is_no_longer_stored(hub: Hub
             user.update(email=f"{user['username']}@example.com", password_hash="secret", last_login_at="2026-01-01")
         for table in ("uploads", "audit_logs"):
             for row in export["tables"][table]:
-                row.update(source_ip="192.0.2.99", user_agent="Secret Browser")
+                row.update(source_ip="192.0.2.99", user_agent=row["user_agent"] or "Secret Browser")
         for row in export["tables"]["audit_logs"]:
             row["details"] = row["details"].replace("signal=x;", "signal=x;ip=192.0.2.99;")
         files["database_export.json"] = json.dumps(export, separators=(",", ":")).encode()

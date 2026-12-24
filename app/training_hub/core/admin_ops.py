@@ -9,13 +9,12 @@ from typing import Any
 from ..infra import db as sqlite3
 from ..config.settings import TRAINING_FORMAT, TRAINING_SCHEMA_VERSION
 
-from .common import _now_utc_iso
+from .common import MOD_USER_AGENT_RE, _now_utc_iso
 
 
 _ADMIN_CASE_DISPLAY_RE = re.compile(
     r"^(?:case[._-])?(?P<prefix>[0-9a-fA-F]{8})[0-9a-fA-F-]*?(?:[._-]review-(?P<review>\d+))$"
 )
-_SCAMSCREENER_USER_AGENT_RE = re.compile(r"^ScamScreener/(?P<mod>[^+\s]+)\+(?P<mc>[^\s]+)$", re.IGNORECASE)
 _ADMIN_CASE_FILTER_TOKEN_RE = re.compile(r"(?i)\b(?P<key>status|label):(?P<value>[^\s]+)")
 # The labels an admin can give a case.
 CORRECTED_CASE_LABELS = frozenset({"safe", "risk"})
@@ -54,7 +53,7 @@ def _short_admin_case_id(case_id: str) -> str:
 
 def _admin_case_mod_version(user_agent: str) -> str:
     normalized = str(user_agent or "").strip()
-    match = _SCAMSCREENER_USER_AGENT_RE.match(normalized)
+    match = MOD_USER_AGENT_RE.fullmatch(normalized)
     if match is None:
         return "-"
     return f"{match.group('mod')} {match.group('mc')}"
