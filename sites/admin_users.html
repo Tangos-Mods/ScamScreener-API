@@ -81,7 +81,7 @@
                         {% set delete_label %}{{ ui.icon("trash") }}<span class="visually-hidden">Delete {{ row.username }}</span>{% endset %}
                         {% call ui.ask_first(delete_label, "/admin/users/" ~ row.id ~ "/delete", csrf_token, button="Delete account") %}
                             <p><strong>Delete the account of {{ row.username }}?</strong> It has {{ shared(row) }}.</p>
-                            <p>This cannot be undone. The uploads and cases go with it, and so do training bundles this person built and their entries in the audit log. Cases that somebody else uploaded too stay and wait for a review again. Cases held back by the content filter stay as well.</p>
+                            <p>This cannot be undone. The uploads and cases go with it, including those the content filter held back, and so do training bundles this person built and their entries in the audit log. Cases that somebody else uploaded too stay.</p>
                             <label class="check"><input type="checkbox" name="confirm_delete" value="yes" required>Yes, delete this account</label>
                         {% endcall %}
                     {% endif %}

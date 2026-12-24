@@ -9,12 +9,9 @@ import json
 import re
 import subprocess
 import sys
-from functools import lru_cache
 
 # Uploads wait for this, and the mod gives up after 15 seconds.
 REGEX_TIME_LIMIT_SECONDS = 5.0
-# Comments, and with (?x) also spaces, may stand before a flag.
-_LEADING_REGEX_FLAGS_RE = re.compile(r"(?:(?:\s|#.*\n|\(\?#[^)]*\))*\(\?[aiLmsux]+\))+")
 
 
 def count_plain_text_matches(value: str, pattern_text: str, match_mode: str) -> int:
@@ -34,20 +31,18 @@ def count_regex_matches(value: str, regex: re.Pattern[str], match_mode: str) -> 
         match = regex.match(value)
         return int(match is not None and match.end() > 0)
     if match_mode == "ends_with":
-        match = _anchored_at_end(regex).search(value)
-        return int(match is not None and match.end() > match.start())
+        return int(_matches_at_end(regex, value))
     return sum(1 for _ in regex.finditer(value))
 
 
-@lru_cache(maxsize=256)
-def _anchored_at_end(regex: re.Pattern[str]) -> re.Pattern[str]:
-    """Require the match to end with the text. Looking at the last of all matches would miss overlapping ones."""
-    # Global flags such as (?i) must stay at the very start of an expression.
-    flags_match = _LEADING_REGEX_FLAGS_RE.match(regex.pattern)
-    leading_flags = flags_match.group(0) if flags_match is not None else ""
-    # The line break ends a trailing comment in a pattern with the (?x) flag.
-    line_break = "\n" if regex.flags & re.VERBOSE else ""
-    return re.compile(f"{leading_flags}(?:{regex.pattern[len(leading_flags):]}{line_break})\\Z")
+def _matches_at_end(regex: re.Pattern[str], value: str) -> bool:
+    """Try every place where a match starts. Looking at the last of all matches would miss overlapping ones."""
+    match = regex.search(value)
+    while match is not None and match.start() < len(value):
+        if regex.fullmatch(value, match.start()) is not None:
+            return True
+        match = regex.search(value, match.start() + 1)
+    return False
 
 
 def find_regex_matches(rules: list[tuple[str, str]], cases: list[list[str]]) -> list[list[list[int]] | None]:

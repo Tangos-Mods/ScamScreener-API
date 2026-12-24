@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,10 @@ _INTERNAL_IPV4_NETWORKS = (
     ipaddress.ip_network("192.168.0.0/16"),
 )
 _INTERNAL_IPV6_NETWORK = ipaddress.ip_network("fc00::/7")
+# The mod sends its version instead of a browser, for example "ScamScreener/27.1+26.4.1". The case list shows it.
+MOD_USER_AGENT_RE = re.compile(
+    r"ScamScreener/(?P<mod>\d[\w.-]{0,30})\+(?P<mc>\d[\w.-]{0,30})", re.ASCII | re.IGNORECASE
+)
 
 
 def _is_request_from_trusted_proxy(request: Request, trusted_proxies: set[str]) -> bool:
