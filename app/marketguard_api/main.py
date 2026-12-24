@@ -9,6 +9,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from .agent_names import AgentNames
+from .body_limit import BodyLimitMiddleware
 from .cache import ResponseCacheChain, build_response_cache
 from .config import MarketGuardSettings
 from .exceptions import invalid_request_response
@@ -102,6 +104,9 @@ def create_marketguard_app(
     app.state.live_api_metrics = LiveApiRequestMetrics()
     app.state.persistent_api_metrics = persistent_api_metrics
     app.state.marketguard_refresh_supervisor = refresh_supervisor
+    agent_names = AgentNames()
+    # Added first, so it runs inside the middleware below and its answers are counted like all others.
+    app.add_middleware(BodyLimitMiddleware)
 
     def _require_internal_observability_access(request: Request) -> None:
         if _request_originates_from_internal_network(request, runtime_settings.trusted_proxies):
@@ -111,8 +116,8 @@ def create_marketguard_app(
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
         live_metrics_token = app.state.live_api_metrics.start_request(
-            request.url.path,
-            str(request.headers.get("user-agent", "")),
+            _metered_path(request),
+            agent_names.bounded(str(request.headers.get("user-agent", ""))),
         )
         if live_metrics_token is not None:
             app.state.persistent_api_metrics.record_request(
@@ -154,6 +159,14 @@ def create_marketguard_app(
         player_service=runtime_player_service,
     )
     return app
+
+
+def _metered_path(request: Request) -> str:
+    """The requested path, or one common name for all paths that do not exist."""
+    path = request.url.path
+    if not path.startswith("/api/") or any(getattr(route, "path", None) == path for route in request.app.routes):
+        return path
+    return "/api/unknown"
 
 
 def create_app(

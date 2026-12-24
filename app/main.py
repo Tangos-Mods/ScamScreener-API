@@ -5,6 +5,7 @@ import logging
 
 from fastapi import FastAPI
 
+from .marketguard_api.body_limit import BodyLimitMiddleware
 from .marketguard_api.config import MarketGuardSettings
 from .marketguard_api.player_service import PlayerService
 from .marketguard_api.refresher import build_refresh_supervisor
@@ -57,6 +58,10 @@ def _install_marketguard_lifespan(app: FastAPI) -> None:
     app.router.lifespan_context = combined_lifespan
 
 
+def _is_marketguard_route(route: object) -> bool:
+    return getattr(getattr(route, "endpoint", None), "__module__", "") == "app.marketguard_api.routes"
+
+
 def create_app(
     training_hub_settings: TrainingHubSettings | None = None,
     marketguard_settings: MarketGuardSettings | None = None,
@@ -72,10 +77,14 @@ def create_app(
         bazaar_service=marketguard_bazaar_service,
         player_service=marketguard_player_service,
     )
+    # The Training Hub routes have limits of their own, which allow uploads and backups.
+    app.add_middleware(
+        BodyLimitMiddleware, paths={route.path for route in app.routes if _is_marketguard_route(route)}
+    )
     _install_marketguard_lifespan(app)
     install_filtered_openapi(
         app,
-        route_filter=lambda route: str(route.endpoint.__module__) == "app.marketguard_api.routes",
+        route_filter=_is_marketguard_route,
     )
     app.title = "ScamScreener Platform"
     app.version = "3.0.0"

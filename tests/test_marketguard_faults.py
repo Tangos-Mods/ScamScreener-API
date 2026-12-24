@@ -356,7 +356,8 @@ def test_query_accepts_every_key_the_api_hands_out() -> None:
     assert too_long.status_code == 422
 
 
-@pytest.mark.parametrize("value", [b"NaN", b"[Infinity]", b'[{"a": "\\ud800"}]', b"[" * 3000 + b"]" * 3000])
+# Python 3.12 and 3.13 on Windows cannot read 3000 nested lists.
+@pytest.mark.parametrize("value", [b"NaN", b"[Infinity]", b'[{"a": "\\ud800"}]', b"[" * 2000 + b"]" * 2000])
 def test_a_request_that_no_answer_can_repeat_is_refused_like_any_other(value: bytes) -> None:
     from app.marketguard_api.main import create_marketguard_app
     from app.marketguard_hub.config import MarketGuardHubSettings

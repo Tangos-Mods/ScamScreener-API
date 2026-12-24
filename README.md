@@ -183,6 +183,7 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_AUTHELIA_OIDC_ISSUER_URL` / `TRAINING_HUB_AUTHELIA_OIDC_CLIENT_ID` / `TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET` enable Authelia OIDC
 - `TRAINING_HUB_AUTHELIA_OIDC_SCOPES` default `openid,profile,email`
 - `TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_EMAILS` / `TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_USERNAMES` / `TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_SUBJECTS` restrict Authelia access
+- `TRAINING_HUB_REGISTRATION_MODE` default `open`; `closed` stops new accounts, except for the people in the two admin settings below. Existing accounts keep working
 - `TRAINING_HUB_SMTP_HOST` SMTP server host
 - `TRAINING_HUB_SMTP_PORT` SMTP server port (default `587`)
 - `TRAINING_HUB_SMTP_USERNAME` optional SMTP username
@@ -209,7 +210,8 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_MAX_UPLOAD_BYTES_PER_DAY_PER_USER` default `209715200`
 - `TRAINING_HUB_MAX_UPLOAD_CASES_PER_DAY_PER_USER` default `20000`
 - `TRAINING_HUB_MAX_UPLOADS_PER_DAY_PER_IP` default `120`
-- `TRAINING_HUB_GLOBAL_UPLOAD_STORAGE_CAP_BYTES` default `5368709120`
+- `TRAINING_HUB_MAX_UPLOAD_BYTES_PER_DAY_PER_IP` default `104857600`
+- `TRAINING_HUB_GLOBAL_UPLOAD_STORAGE_CAP_BYTES` default `5368709120`; uploads also stop while less than 1 GiB of the disk is free
 - `TRAINING_HUB_RETENTION_SESSIONS_DAYS` default `30`
 - `TRAINING_HUB_RETENTION_PASSWORD_RESET_DAYS` default `7`
 - `TRAINING_HUB_RETENTION_AUDIT_LOGS_DAYS` default `180`
@@ -227,7 +229,7 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_SECURITY_ALERT_PASSWORD_RESET_THRESHOLD` default `10`
 - `TRAINING_HUB_STORAGE_DIR` default `./data`
 - `TRAINING_HUB_ADMIN_EMAILS` optional in development, but required in production unless `TRAINING_HUB_ADMIN_USERNAMES` is set
-- `TRAINING_HUB_ADMIN_USERNAMES` optional in development, but required in production unless `TRAINING_HUB_ADMIN_EMAILS` is set
+- `TRAINING_HUB_ADMIN_USERNAMES` optional in development, but required in production unless `TRAINING_HUB_ADMIN_EMAILS` is set. Everybody in these two settings gets the admin role whenever an account is created for them, so take a former admin out here as well
 - `TRAINING_HUB_TRUSTED_PROXIES` optional, comma-separated exact IPs or CIDR ranges (`docker-compose.yml` keeps `127.0.0.1` for the internal healthcheck and appends the internal Caddy IP automatically)
 - `TRAINING_HUB_PROJECT_ROOT` optional
 - `SCAMSCREENER_INTERNAL_API_METRICS_URL` optional absolute internal URL for aggregating live API metrics from a separate API process or container
@@ -248,7 +250,7 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `MARKETGUARD_HISTORY_RETENTION_DAYS` default `45`
 - `MARKETGUARD_LOWESTBIN_RATE_LIMIT_PER_MINUTE` default `30`
 - `MARKETGUARD_HYPIXEL_API_KEY` required for `/api/v1/players`; keep it only in the deployment secret environment
-- `MARKETGUARD_PLAYERS_RATE_LIMIT_PER_MINUTE` default `3` per source IP; set `0` only for controlled internal testing
+- `MARKETGUARD_PLAYERS_RATE_LIMIT_PER_MINUTE` default `3` requests per source IP, which may look up at most ten players per minute in total; set `0` only for controlled internal testing
 - `MARKETGUARD_PLAYERS_MAX_UPSTREAM_CONCURRENCY` default `4` per API worker; raise it only after checking the Player QUERY efficiency metrics and Hypixel quota
 - `MARKETGUARD_LOCAL_CACHE_ENABLED` toggles the small per-process response cache for player and player-finance requests; Lowest BIN and Bazaar are always served from memory
 - `MARKETGUARD_LOCAL_CACHE_TTL_SECONDS` and `MARKETGUARD_LOCAL_CACHE_MAX_ENTRIES` bound local API RAM usage
@@ -310,7 +312,7 @@ Supply-chain checks:
 
 `/api/v1/health` is an internal-only observability endpoint that returns status, UTC time, user/upload counts, and storage metadata.
 `/api/v2/lowestbin` returns an object with top-level `lastUpdated` plus a `products` object whose keys are item identifiers and whose values contain the current Lowest BIN `price`, seller `auctioneerUuid`, Hypixel auction `item_name`, and snapshot-based `avg7d` / `avg30d` averages over deduplicated Hypixel snapshots. An average is left out, never `null`, while the item has no history in its window.
-`QUERY /api/v2/lowestbin` accepts a JSON body with a non-empty `products` array and returns the same response shape containing only the requested identifiers. Unknown identifiers are omitted. The QUERY method is additive and does not replace the GET endpoint; because the HTTP QUERY method is currently an IETF Internet-Draft, clients should retain GET as a compatibility fallback.
+`QUERY /api/v2/lowestbin` accepts a JSON body with a non-empty `products` array and returns the same response shape containing only the requested identifiers. Unknown identifiers are omitted. All MarketGuard routes answer `413` to request bodies above 64 KB. The QUERY method is additive and does not replace the GET endpoint; because the HTTP QUERY method is currently an IETF Internet-Draft, clients should retain GET as a compatibility fallback.
 
 `QUERY /api/v1/players` accepts up to ten Minecraft usernames or UUIDs. Each entry may include a SkyBlock profile UUID; if `profileId` is omitted, the API automatically uses the player's selected SkyBlock profile. It returns each player in request order with the canonical UUID, first join timestamp, resolved profile, bank/purse coins, decoded armor and equipment item lists, and SkyBlock skill level plus XP. The endpoint is public but rate-limited and uses `MARKETGUARD_HYPIXEL_API_KEY` only on the server. Profile privacy settings or upstream failures can make individual fields unavailable; the response reports that through `status` and `unavailableFields` without exposing raw upstream data. If that key is missing or rejected by Hypixel, the route returns HTTP 419 with a generic error detail. The top-level response status is `ok` or `stale` when served from the shared cache; clients can also inspect `X-Data-Stale`. Cache misses for the same normalized request share one in-flight upstream lookup, the upstream work is bounded per worker, and skill definitions are cached for one hour.
 

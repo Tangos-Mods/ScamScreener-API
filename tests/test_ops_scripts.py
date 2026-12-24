@@ -390,6 +390,13 @@ def test_caddyfile_names_the_client_itself() -> None:
     assert "header_up X-Forwarded-For {http.request.header.X-Forwarded-For}" in caddyfile
 
 
+def test_caddyfile_gives_up_on_requests_that_never_finish() -> None:
+    """Clients that sent a byte now and then could keep any number of connections open, at Caddy and at the apps."""
+    lines = [line.strip() for line in (_ROOT / "Caddyfile").read_text(encoding="utf-8").splitlines()]
+
+    assert "read_body 10m" in lines[lines.index("timeouts {") : lines.index(":80 {")]
+
+
 def test_caddyfile_blocks_internal_routes_before_it_routes_anything() -> None:
     caddyfile = (_ROOT / "Caddyfile").read_text(encoding="utf-8")
     blocked = next(line.split() for line in caddyfile.splitlines() if line.strip().startswith("@internal path"))

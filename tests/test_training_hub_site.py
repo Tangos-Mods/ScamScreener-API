@@ -41,6 +41,16 @@ def test_every_layout_says_that_claude_code_was_used(hub: Hub) -> None:
         assert client.get(path).text.count("Made with ❤️ using Claude Code.") == 1, path
 
 
+def test_privacy_page_names_every_cookie(hub: Hub) -> None:
+    sources = (SITES.parent / "app" / "training_hub").rglob("*.py")
+    cookies = {name for path in sources for name in re.findall(r'COOKIE_NAME = "(\w+)"', path.read_text(encoding="utf-8"))}
+    assert "training_hub_sign_in" in cookies
+
+    page = TestClient(hub.create_app()).get("/privacy").text
+
+    assert [name for name in sorted(cookies) if f"<code>{name}</code>" not in page] == []
+
+
 def test_templates_have_no_inline_handlers_that_the_policy_blocks() -> None:
     for template in SITES.glob("*.html"):
         assert not re.search(r"\son[a-z]+\s*=\s*[\"']", template.read_text(encoding="utf-8")), template.name

@@ -95,13 +95,16 @@ def test_oversized_index_values_do_not_block_an_upload(hub: Hub) -> None:
     case["caseData"]["messages"][0]["text"] = "lone \ud800 surrogate"
     payload = encode_cases(case)
 
-    response = anonymous_upload(_client(hub), "client-1", payload)
+    response = anonymous_upload(_client(hub), "client-1", payload, **{"X-ScamScreener-Filename": "f" * 400 + ".jsonl"})
 
     assert response.status_code == 201
     row = hub.rows("SELECT label, outcome, payload_json FROM training_cases")[0]
     assert row["label"] == "l" * 128
     assert row["outcome"] == "o" * 64
     assert json.loads(row["payload_json"]) == case
+    file_name = str(hub.scalar("SELECT original_file_name FROM uploads"))
+    assert len(file_name) == 255
+    assert file_name.endswith(".jsonl")
 
 
 def test_surrogates_in_label_and_outcome_do_not_block_an_upload(hub: Hub) -> None:
@@ -146,6 +149,8 @@ def test_failed_ingest_leaves_no_upload_behind(hub: Hub, monkeypatch: pytest.Mon
         patched.setattr(upload_workflow, "_ingest_cases_from_upload", _fail)
         assert anonymous_upload(client, "client-1", payload).status_code == 500
     assert hub.scalar("SELECT COUNT(*) FROM uploads") == 0
+    # Files without an upload would count towards no quota.
+    assert list(hub.settings.uploads_dir.iterdir()) == []
 
     retry = anonymous_upload(client, "client-1", payload)
 

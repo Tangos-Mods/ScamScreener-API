@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import logging
 import re
+from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from ..infra import db as sqlite3
 from .common import _now_utc_iso
+from .scrub_matching import count_plain_text_matches, find_regex_matches
+
+logger = logging.getLogger(__name__)
 
 CONTENT_SCRUB_MATCH_MODES = ("exact", "starts_with", "contains", "ends_with")
 CONTENT_SCRUB_MATCH_MODE_LABELS = {
@@ -18,28 +23,15 @@ CONTENT_SCRUB_MATCH_MODE_LABELS = {
 }
 CONTENT_SCRUB_PATTERN_MAX_LENGTH = 256
 CONTENT_SCRUB_MAX_RULES = 200
-_LEADING_REGEX_FLAGS_RE = re.compile(r"(?:\(\?[aiLmsux]+\))+")
 _CONTENT_SCRUB_PROTECTED_TOP_LEVEL_FIELDS = {"format", "schemaVersion", "caseId"}
 
 
 @dataclass(frozen=True)
-class _CompiledContentScrubRule:
+class _ContentScrubRule:
     id: int
     match_mode: str
     pattern_text: str
     use_regex: bool
-    regex: re.Pattern[str] | None = None
-
-    def scrub(self, value: str) -> tuple[str, int]:
-        if not value:
-            return value, 0
-
-        if not self.use_regex:
-            return _scrub_plain_text_value(value, self.pattern_text, self.match_mode)
-
-        if self.regex is None:
-            raise ValueError("Regex rule was not compiled.")
-        return _scrub_regex_value(value, self.regex, self.match_mode)
 
 
 def _normalize_content_scrub_rule_input(
@@ -70,56 +62,6 @@ def _normalize_content_scrub_rule_input(
             raise ValueError("This expression would match every text, even an empty one.")
 
     return normalized_pattern, normalized_match_mode, normalized_use_regex
-
-
-def _scrub_plain_text_value(value: str, pattern_text: str, match_mode: str) -> tuple[str, int]:
-    if match_mode == "exact":
-        return ("", 1) if value == pattern_text else (value, 0)
-
-    if match_mode == "starts_with":
-        return (value[len(pattern_text) :], 1) if value.startswith(pattern_text) else (value, 0)
-
-    if match_mode == "ends_with":
-        return (value[: -len(pattern_text)], 1) if value.endswith(pattern_text) else (value, 0)
-
-    occurrences = value.count(pattern_text)
-    if occurrences == 0:
-        return value, 0
-    return value.replace(pattern_text, ""), occurrences
-
-
-def _scrub_regex_value(value: str, regex: re.Pattern[str], match_mode: str) -> tuple[str, int]:
-    if match_mode == "exact":
-        return ("", 1) if regex.fullmatch(value) is not None else (value, 0)
-
-    if match_mode == "starts_with":
-        match = regex.match(value)
-        if match is None:
-            return value, 0
-        start, end = match.span()
-        if start != 0 or end <= start:
-            return value, 0
-        return value[end:], 1
-
-    if match_mode == "ends_with":
-        match = _anchored_at_end(regex).search(value)
-        if match is None or match.end() <= match.start():
-            return value, 0
-        return value[: match.start()], 1
-
-    scrubbed_value, replacements = regex.subn("", value)
-    return scrubbed_value, replacements
-
-
-@lru_cache(maxsize=CONTENT_SCRUB_MAX_RULES)
-def _anchored_at_end(regex: re.Pattern[str]) -> re.Pattern[str]:
-    """Require the match to end with the text. Looking at the last of all matches would miss overlapping ones."""
-    # Global flags such as (?i) must stay at the very start of an expression.
-    flags_match = _LEADING_REGEX_FLAGS_RE.match(regex.pattern)
-    leading_flags = flags_match.group(0) if flags_match is not None else ""
-    # The line break ends a trailing comment in a pattern with the (?x) flag.
-    line_break = "\n" if regex.flags & re.VERBOSE else ""
-    return re.compile(f"{leading_flags}(?:{regex.pattern[len(leading_flags):]}{line_break})\\Z")
 
 
 def _admin_content_scrub_rules(database_path: Path | str) -> list[dict[str, Any]]:
@@ -257,7 +199,7 @@ def _delete_content_scrub_rule(database_path: Path | str, rule_id: int) -> dict[
     }
 
 
-def _load_active_content_scrub_rules(database_path: Path | str) -> list[_CompiledContentScrubRule]:
+def _load_active_content_scrub_rules(database_path: Path | str) -> list[_ContentScrubRule]:
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
@@ -271,21 +213,19 @@ def _load_active_content_scrub_rules(database_path: Path | str) -> list[_Compile
             (CONTENT_SCRUB_MAX_RULES,),
         ).fetchall()
 
-    rules: list[_CompiledContentScrubRule] = []
+    rules: list[_ContentScrubRule] = []
     for row in rows:
         pattern_text, match_mode, use_regex = _normalize_content_scrub_rule_input(
             pattern_text=str(row["pattern_text"] or ""),
             match_mode=str(row["match_mode"] or ""),
             use_regex=int(row["use_regex"] or 0) == 1,
         )
-        compiled_regex = re.compile(pattern_text) if use_regex else None
         rules.append(
-            _CompiledContentScrubRule(
+            _ContentScrubRule(
                 id=int(row["id"]),
                 match_mode=match_mode,
                 pattern_text=pattern_text,
                 use_regex=use_regex,
-                regex=compiled_regex,
             )
         )
     return rules
@@ -295,49 +235,73 @@ def _apply_content_scrub_rules_to_cases(
     database_path: Path | str,
     parsed_cases: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Split the cases into those without a match and those for the quarantine, and sum up the matches."""
     rules = _load_active_content_scrub_rules(database_path)
-    if not rules:
-        return parsed_cases, [], {
-            "rule_count": 0,
-            "fields_scrubbed": 0,
-            "replacements_removed": 0,
-            "cases_scrubbed": 0,
-            "accepted_cases": len(parsed_cases),
-            "quarantined_cases": 0,
-            "rule_matches": {},
-        }
+    plain_rules = [rule for rule in rules if not rule.use_regex]
+    regex_rules = [rule for rule in rules if rule.use_regex]
+    texts_by_case = [list(_scrubbable_texts(payload)) for payload in parsed_cases] if rules else []
+    regex_matches: list[list[list[int]] | None] = [[] for _ in parsed_cases]
+    if regex_rules:
+        regex_matches = find_regex_matches(
+            [(rule.match_mode, rule.pattern_text) for rule in regex_rules], texts_by_case
+        )
+        unchecked_cases = regex_matches.count(None)
+        if unchecked_cases:
+            logger.warning(
+                "The regex scrub rules took too long for %s of %s cases of an upload. These cases go to quarantine.",
+                unchecked_cases,
+                len(parsed_cases),
+            )
 
     accepted_cases: list[dict[str, Any]] = []
     quarantined_cases: list[dict[str, Any]] = []
     fields_scrubbed = 0
-    replacements_removed = 0
-    cases_scrubbed = 0
-    per_rule_matches: dict[int, int] = {}
+    per_rule_matches: Counter[int] = Counter()
 
-    for payload in parsed_cases:
-        payload_fields_scrubbed, payload_replacements_removed = _count_content_scrub_matches(
-            payload,
-            rules,
-            (),
-            per_rule_matches,
-        )
-        fields_scrubbed += payload_fields_scrubbed
-        replacements_removed += payload_replacements_removed
-        if payload_fields_scrubbed > 0:
-            cases_scrubbed += 1
+    for case_index, payload in enumerate(parsed_cases):
+        case_regex_matches = regex_matches[case_index]
+        regex_texts, regex_counts = case_regex_matches or ([], [])
+        matched_texts = set(regex_texts)
+        for rule, match_count in zip(regex_rules, regex_counts):
+            if match_count:
+                per_rule_matches[rule.id] += match_count
+        if plain_rules:
+            for text_index, text in enumerate(texts_by_case[case_index]):
+                for rule in plain_rules:
+                    match_count = count_plain_text_matches(text, rule.pattern_text, rule.match_mode)
+                    if match_count:
+                        matched_texts.add(text_index)
+                        per_rule_matches[rule.id] += match_count
+        fields_scrubbed += len(matched_texts)
+        if matched_texts or case_regex_matches is None:
             quarantined_cases.append(payload)
-            continue
-        accepted_cases.append(payload)
+        else:
+            accepted_cases.append(payload)
 
     return accepted_cases, quarantined_cases, {
         "rule_count": len(rules),
         "fields_scrubbed": fields_scrubbed,
-        "replacements_removed": replacements_removed,
-        "cases_scrubbed": cases_scrubbed,
-        "accepted_cases": len(accepted_cases),
-        "quarantined_cases": len(quarantined_cases),
+        "replacements_removed": per_rule_matches.total(),
         "rule_matches": per_rule_matches,
     }
+
+
+def _scrubbable_texts(payload: dict[str, Any]) -> Iterator[str]:
+    """All texts of a case, apart from the fields that identify it."""
+    pending: list[Any] = [
+        value
+        for key, value in payload.items()
+        if not (key in _CONTENT_SCRUB_PROTECTED_TOP_LEVEL_FIELDS and isinstance(value, str))
+    ]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            if value:
+                yield value
+        elif isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
 
 
 def _count_content_scrub_rule_matches(connection, rule_matches: dict[int, int]) -> None:
@@ -347,57 +311,6 @@ def _count_content_scrub_rule_matches(connection, rule_matches: dict[int, int]) 
             "UPDATE content_scrub_rules SET match_count = match_count + ? WHERE id = ?",
             (int(match_count), int(rule_id)),
         )
-
-
-def _count_content_scrub_matches(
-    value: Any,
-    rules: list[_CompiledContentScrubRule],
-    path: tuple[str, ...],
-    per_rule_matches: dict[int, int],
-) -> tuple[int, int]:
-    if isinstance(value, str):
-        if len(path) == 1 and path[0] in _CONTENT_SCRUB_PROTECTED_TOP_LEVEL_FIELDS:
-            return 0, 0
-
-        replacements_removed = 0
-        for rule in rules:
-            _, removed_for_rule = rule.scrub(value)
-            replacements_removed += removed_for_rule
-            if removed_for_rule > 0:
-                per_rule_matches[rule.id] = int(per_rule_matches.get(rule.id, 0)) + int(removed_for_rule)
-        fields_scrubbed = 1 if replacements_removed > 0 else 0
-        return fields_scrubbed, replacements_removed
-
-    if isinstance(value, list):
-        fields_scrubbed = 0
-        replacements_removed = 0
-        for item in value:
-            item_fields_scrubbed, item_replacements_removed = _count_content_scrub_matches(
-                item,
-                rules,
-                path,
-                per_rule_matches,
-            )
-            fields_scrubbed += item_fields_scrubbed
-            replacements_removed += item_replacements_removed
-        return fields_scrubbed, replacements_removed
-
-    if isinstance(value, dict):
-        fields_scrubbed = 0
-        replacements_removed = 0
-        for key, item in value.items():
-            normalized_key = str(key)
-            item_fields_scrubbed, item_replacements_removed = _count_content_scrub_matches(
-                item,
-                rules,
-                path + (normalized_key,),
-                per_rule_matches,
-            )
-            fields_scrubbed += item_fields_scrubbed
-            replacements_removed += item_replacements_removed
-        return fields_scrubbed, replacements_removed
-
-    return 0, 0
 
 
 def _quarantine_storage_summary(quarantine_dir: Path | str) -> dict[str, int]:

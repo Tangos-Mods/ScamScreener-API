@@ -8,7 +8,7 @@ from fastapi import Request
 from fastapi.templating import Jinja2Templates
 
 from ..config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TrainingHubSettings
-from .access_policies import _access_policies
+from .access_policies import _access_policies, _effective_registration_mode
 from .admin_ops import (
     _admin_audit_logs,
     _admin_cases,
@@ -227,6 +227,7 @@ def _admin_context(
     elif page == "users":
         context["users"] = [dict(row) for row in _admin_users(settings.database_path)]
         context["access_policies"] = _access_policies(settings.database_path)
+        context["signup_closed_by_server"] = _effective_registration_mode(settings.registration_mode, {}) != "open"
         context["outbound_email_enabled"] = settings.outbound_email_enabled
     elif page == "cases":
         context.update(_admin_cases_context(request, settings))

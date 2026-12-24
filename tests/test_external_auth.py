@@ -128,7 +128,7 @@ def _set_confirm_flow_cookie(
     page: str,
     action: str,
     values: dict[str, str] | None = None,
-) -> str:
+) -> int:
     flow = _create_auth_flow(
         settings,
         user_id=user_id,
@@ -139,7 +139,7 @@ def _set_confirm_flow_cookie(
         user_agent="testclient",
     )
     client.cookies.set("training_hub_account_confirm", str(flow["token"]))
-    return str(flow["token"])
+    return int(flow["id"])
 
 
 def _next_page(response) -> str:
@@ -155,9 +155,6 @@ def _confirm_link(response) -> str:
 
 
 def _csrf_token(client: TestClient) -> str:
-    token = client.cookies.get(CSRF_COOKIE_NAME)
-    if token:
-        return str(token)
     client.get("/login")
     token = client.cookies.get(CSRF_COOKIE_NAME)
     assert token is not None
@@ -178,9 +175,10 @@ def test_login_page_lists_external_providers(tmp_path: Path) -> None:
 def test_external_auth_start_redirects_to_provider(tmp_path: Path, monkeypatch) -> None:
     client = TestClient(create_training_hub_app(_settings(tmp_path)))
 
-    def _fake_start(_settings, *, provider: str, next_path: str, source_ip: str = "", user_agent: str = ""):
+    def _fake_start(_settings, *, provider: str, next_path: str, browser_key: str, source_ip: str, user_agent: str):
         assert provider == "github"
         assert next_path == "/dashboard"
+        assert len(browser_key) >= 32
         return {"ok": True, "redirect_url": "https://github.com/login/oauth/authorize?client_id=test"}
 
     monkeypatch.setattr("app.training_hub.routes.public_auth_external.create_external_auth_redirect", _fake_start)
@@ -205,11 +203,11 @@ def test_external_auth_callback_sets_session_cookie_and_redirects(tmp_path: Path
         display_name="Owner",
     )
 
-    def _fake_exchange(_settings, *, provider: str, state: str, code: str, source_ip: str = "", user_agent: str = ""):
+    def _fake_exchange(_settings, *, provider: str, state: str, code: str, browser_key: str, user_agent: str):
         assert provider == "github"
         assert state == "state-123"
         assert code == "code-123"
-        return {"ok": True, "redirect_path": "/dashboard", "profile": profile}
+        return {"ok": True, "redirect_path": "/dashboard", "confirm_flow_id": None, "profile": profile}
 
     monkeypatch.setattr("app.training_hub.routes.public_auth_external.complete_external_auth_exchange", _fake_exchange)
 
@@ -303,14 +301,14 @@ def test_account_confirm_single_provider_starts_external_reauth(tmp_path: Path, 
     )
     client = TestClient(create_training_hub_app(settings))
     _login_client(client, settings, user_id=user_id)
-    confirm_token = _set_confirm_flow_cookie(client, settings, user_id=user_id, page="privacy", action="data-purge")
+    flow_id = _set_confirm_flow_cookie(client, settings, user_id=user_id, page="privacy", action="data-purge")
 
-    def _fake_start(_settings, *, provider: str, next_path: str, source_ip: str = "", user_agent: str = ""):
+    def _fake_start(_settings, *, provider: str, confirm_flow_id: int, browser_key: str, source_ip: str, user_agent: str):
         assert provider == "github"
-        assert confirm_token in next_path
+        assert confirm_flow_id == flow_id
         return {"ok": True, "redirect_url": "https://github.com/login/oauth/authorize?stepup=1&state=x"}
 
-    monkeypatch.setattr("app.training_hub.routes.public_dashboard_account.create_external_auth_redirect", _fake_start)
+    monkeypatch.setattr("app.training_hub.routes.public_auth_external.create_external_auth_redirect", _fake_start)
 
     response = client.get("/account/confirm", follow_redirects=False)
 
@@ -336,8 +334,8 @@ def test_account_confirm_with_authelia_starts_like_a_sign_in(tmp_path: Path, mon
     _login_client(client, settings, user_id=user_id)
     _set_confirm_flow_cookie(client, settings, user_id=user_id, page="privacy", action="data-purge")
     monkeypatch.setattr(
-        "app.training_hub.core.external_auth._oidc_discovery_document",
-        lambda _issuer: {"authorization_endpoint": "https://auth.example.com/authorize"},
+        "app.training_hub.core.external_auth._OIDC_DISCOVERY",
+        {settings.authelia_oidc_issuer_url: {"authorization_endpoint": "https://auth.example.com/authorize"}},
     )
 
     launch = client.get(_confirm_link(client.get("/account/confirm")), follow_redirects=False)
@@ -363,7 +361,7 @@ def test_external_step_up_callback_executes_confirmed_action_for_same_user(tmp_p
     )
     client = TestClient(create_training_hub_app(settings))
     _login_client(client, settings, user_id=user_id)
-    confirm_token = _set_confirm_flow_cookie(client, settings, user_id=user_id, page="privacy", action="data-purge")
+    flow_id = _set_confirm_flow_cookie(client, settings, user_id=user_id, page="privacy", action="data-purge")
 
     profile = ExternalAuthProfile(
         provider="github",
@@ -374,11 +372,12 @@ def test_external_step_up_callback_executes_confirmed_action_for_same_user(tmp_p
         display_name="Owner",
     )
 
-    def _fake_exchange(_settings, *, provider: str, state: str, code: str, source_ip: str = "", user_agent: str = ""):
+    def _fake_exchange(_settings, *, provider: str, state: str, code: str, browser_key: str, user_agent: str):
         assert provider == "github"
         return {
             "ok": True,
-            "redirect_path": f"/account/confirm/complete?confirm_token={confirm_token}",
+            "redirect_path": "",
+            "confirm_flow_id": flow_id,
             "profile": profile,
         }
 
@@ -416,7 +415,7 @@ def test_external_step_up_callback_rejects_mismatched_user(tmp_path: Path, monke
     )
     client = TestClient(create_training_hub_app(settings))
     _login_client(client, settings, user_id=owner_id)
-    confirm_token = _set_confirm_flow_cookie(client, settings, user_id=owner_id, page="privacy", action="data-purge")
+    flow_id = _set_confirm_flow_cookie(client, settings, user_id=owner_id, page="privacy", action="data-purge")
 
     profile = ExternalAuthProfile(
         provider="github",
@@ -427,10 +426,11 @@ def test_external_step_up_callback_rejects_mismatched_user(tmp_path: Path, monke
         display_name="Other",
     )
 
-    def _fake_exchange(_settings, *, provider: str, state: str, code: str, source_ip: str = "", user_agent: str = ""):
+    def _fake_exchange(_settings, *, provider: str, state: str, code: str, browser_key: str, user_agent: str):
         return {
             "ok": True,
-            "redirect_path": f"/account/confirm/complete?confirm_token={confirm_token}",
+            "redirect_path": "",
+            "confirm_flow_id": flow_id,
             "profile": profile,
         }
 

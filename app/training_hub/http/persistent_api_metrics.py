@@ -2,17 +2,39 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..infra import db
+from .live_api_metrics import _AGENT_MAX_LENGTH, _ENDPOINT_MAX_LENGTH, OTHER_ENTRY
 
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_BUCKETS = ("public_api", "client_api", "internal_api")
 _ENTRY_LIMIT = 80
 _PERSISTENT_QUERY_LIMIT = 400
+# Clients choose the path and their version freely. The tables must not grow with everything they make up.
+_MAX_PENDING_ENTRIES = 128
+_MAX_STORED_ENTRIES = 2000
+_TRIM_INTERVAL_SECONDS = 60
+_TRIM_BATCH_SIZE = 4000
+
+
+class _PendingEntry(NamedTuple):
+    total: int
+    day: str
+    on_that_day: int
+
+
+def _add_entries(first: _PendingEntry | None, second: _PendingEntry) -> _PendingEntry:
+    """Only the newest day is kept, because the tables only have the counts of today."""
+    if first is None:
+        return second
+    day = max(first.day, second.day)
+    on_that_day = sum(entry.on_that_day for entry in (first, second) if entry.day == day)
+    return _PendingEntry(first.total + second.total, day, on_that_day)
 
 
 class PersistentApiMetricsRecorder:
@@ -20,21 +42,32 @@ class PersistentApiMetricsRecorder:
         self._database_target = database_target
         self._lock = threading.Lock()
         self._bucket_pending: dict[tuple[str, str], int] = {}
-        self._entry_pending: dict[tuple[str, str, str, str], int] = {}
+        self._entry_pending: dict[tuple[str, str, str], _PendingEntry] = {}
         self._schema_ready = False
+        self._next_trim = 0.0
 
     def record_request(self, bucket: str, endpoint: str, agent: str) -> None:
         normalized_bucket = str(bucket or "").strip()
-        normalized_endpoint = str(endpoint or "").strip()
-        normalized_agent = str(agent or "").strip()
+        normalized_endpoint = str(endpoint or "").strip()[:_ENDPOINT_MAX_LENGTH]
+        normalized_agent = str(agent or "").strip()[:_AGENT_MAX_LENGTH]
         if normalized_bucket not in _SUPPORTED_BUCKETS or not normalized_endpoint or not normalized_agent:
             return
         metric_day = datetime.now(timezone.utc).date().isoformat()
         with self._lock:
             bucket_key = (normalized_bucket, metric_day)
-            entry_key = (normalized_bucket, normalized_endpoint, normalized_agent, metric_day)
             self._bucket_pending[bucket_key] = int(self._bucket_pending.get(bucket_key, 0)) + 1
-            self._entry_pending[entry_key] = int(self._entry_pending.get(entry_key, 0)) + 1
+            self._add_pending_entry_unlocked(
+                (normalized_bucket, normalized_endpoint, normalized_agent), _PendingEntry(1, metric_day, 1)
+            )
+
+    def _add_pending_entry_unlocked(self, entry_key: tuple[str, str, str], entry: _PendingEntry) -> None:
+        if entry_key not in self._entry_pending and len(self._entry_pending) >= _MAX_PENDING_ENTRIES:
+            by_count = sorted(self._entry_pending.items(), key=lambda item: item[1].total)
+            for rare_key, _ in by_count[: _MAX_PENDING_ENTRIES // 2]:
+                other = (rare_key[0], *OTHER_ENTRY)
+                rare = self._entry_pending.pop(rare_key)
+                self._entry_pending[other] = _add_entries(self._entry_pending.get(other), rare)
+        self._entry_pending[entry_key] = _add_entries(self._entry_pending.get(entry_key), entry)
 
     def flush(self) -> bool:
         with self._lock:
@@ -54,14 +87,14 @@ class PersistentApiMetricsRecorder:
                 for (bucket, metric_day), delta in bucket_pending.items():
                     _upsert_bucket_total(connection, self._database_target, bucket, int(delta), updated_at)
                     _upsert_bucket_daily(connection, self._database_target, bucket, metric_day, int(delta), updated_at)
-                for (bucket, endpoint, agent, metric_day), delta in entry_pending.items():
+                for (bucket, endpoint, agent), entry in entry_pending.items():
                     _upsert_entry_total(
                         connection,
                         self._database_target,
                         bucket,
                         endpoint,
                         agent,
-                        int(delta),
+                        entry.total,
                         updated_at,
                     )
                     _upsert_entry_daily(
@@ -70,8 +103,8 @@ class PersistentApiMetricsRecorder:
                         bucket,
                         endpoint,
                         agent,
-                        metric_day,
-                        int(delta),
+                        entry.day,
+                        entry.on_that_day,
                         updated_at,
                     )
                 connection.execute("DELETE FROM api_request_metric_bucket_daily WHERE metric_day < ?", (current_day,))
@@ -83,9 +116,25 @@ class PersistentApiMetricsRecorder:
             with self._lock:
                 for key, delta in bucket_pending.items():
                     self._bucket_pending[key] = int(self._bucket_pending.get(key, 0)) + int(delta)
-                for key, delta in entry_pending.items():
-                    self._entry_pending[key] = int(self._entry_pending.get(key, 0)) + int(delta)
+                for key, entry in entry_pending.items():
+                    self._add_pending_entry_unlocked(key, entry)
             return False
+        finally:
+            self._trim_stored_entries()
+
+    def _trim_stored_entries(self) -> None:
+        """Count the rarest stored entries as one, when there are too many."""
+        if time.monotonic() < self._next_trim:
+            return
+        self._next_trim = time.monotonic() + _TRIM_INTERVAL_SECONDS
+        try:
+            if db.run_in_transaction(
+                self._database_target, lambda connection: _merge_rare_entries(connection, self._database_target)
+            ):
+                # Continue with the next flush.
+                self._next_trim = 0.0
+        except Exception:
+            logger.exception("Old API request metrics could not be merged.")
 
     def snapshot(self, *, focus_entries: Iterable[tuple[str, str]] = ()) -> dict[str, Any]:
         self._ensure_schema()
@@ -95,6 +144,7 @@ class PersistentApiMetricsRecorder:
             for bucket in _SUPPORTED_BUCKETS
         }
         entry_rows: dict[tuple[str, str], dict[str, Any]] = {}
+        loaded_keys: set[tuple[str, str, str]] = set()
         focus_keys = {(str(endpoint or "").strip(), str(agent or "").strip()) for endpoint, agent in focus_entries}
         focus_keys = {key for key in focus_keys if key[0] and key[1]}
 
@@ -133,10 +183,10 @@ class PersistentApiMetricsRecorder:
                 """,
                 (metric_day, _PERSISTENT_QUERY_LIMIT),
             ).fetchall()
-            for endpoint, agent in focus_keys:
-                if any(str(row["endpoint"]) == endpoint and str(row["agent"]) == agent for row in endpoint_totals_rows):
-                    continue
-                focus_row = connection.execute(
+            loaded_names = {(str(row["endpoint"]), str(row["agent"])) for row in endpoint_totals_rows}
+            # Every bucket can have its own row for the entries that were counted as one.
+            for endpoint, agent in (focus_keys - loaded_names) | {OTHER_ENTRY}:
+                focus_rows = connection.execute(
                     """
                     SELECT
                         t.bucket,
@@ -153,9 +203,8 @@ class PersistentApiMetricsRecorder:
                     WHERE t.endpoint = ? AND t.agent = ?
                     """,
                     (metric_day, endpoint, agent),
-                ).fetchone()
-                if focus_row is not None:
-                    endpoint_totals_rows.append(focus_row)
+                ).fetchall()
+                endpoint_totals_rows.extend(focus_rows)
 
         for row in totals_rows:
             bucket = str(row["bucket"])
@@ -168,15 +217,16 @@ class PersistentApiMetricsRecorder:
         for row in endpoint_totals_rows:
             endpoint = str(row["endpoint"])
             agent = str(row["agent"])
-            if not endpoint or not agent:
+            row_key = (str(row["bucket"]), endpoint, agent)
+            if not endpoint or not agent or row_key in loaded_keys:
                 continue
-            entry_rows[(endpoint, agent)] = {
-                "bucket": str(row["bucket"]),
-                "endpoint": endpoint,
-                "agent": agent,
-                "requestsToday": int(row["requests_today"]),
-                "totalSinceStart": int(row["total_count"]),
-            }
+            loaded_keys.add(row_key)
+            entry = entry_rows.setdefault(
+                (endpoint, agent),
+                {"bucket": str(row["bucket"]), "endpoint": endpoint, "agent": agent, "requestsToday": 0, "totalSinceStart": 0},
+            )
+            entry["requestsToday"] += int(row["requests_today"])
+            entry["totalSinceStart"] += int(row["total_count"])
 
         entries = list(entry_rows.values())
         entries.sort(
@@ -216,6 +266,43 @@ def _ensure_persistent_api_metrics_tables(database_target: str | Any) -> None:
         for statement in index_statements:
             connection.execute(statement)
         connection.commit()
+
+
+def _merge_rare_entries(connection, database_target: str | Any) -> bool:
+    """Merge one batch of the rarest entries. Returns whether more of them are left."""
+    count_query = "SELECT COUNT(*) FROM api_request_metric_endpoint_totals"
+    if int(connection.execute(count_query).fetchone()[0]) <= _MAX_STORED_ENTRIES:
+        return False
+    # MarketGuard uses the same tables. Count again with a lock, because it may just have merged them.
+    count = int(connection.execute(f"{count_query} FOR UPDATE").fetchone()[0])
+    if count <= _MAX_STORED_ENTRIES:
+        return False
+    surplus = count - _MAX_STORED_ENTRIES // 2
+    today = datetime.now(timezone.utc).date().isoformat()
+    rare = connection.execute(
+        """
+        SELECT t.bucket, t.endpoint, t.agent, t.total_count, COALESCE(d.request_count, 0)
+        FROM api_request_metric_endpoint_totals t
+        LEFT JOIN api_request_metric_endpoint_daily d
+          ON d.bucket = t.bucket AND d.endpoint = t.endpoint AND d.agent = t.agent AND d.metric_day = ?
+        WHERE t.endpoint <> ?
+        ORDER BY t.total_count ASC, t.updated_at ASC
+        LIMIT ?
+        FOR UPDATE
+        """,
+        (today, OTHER_ENTRY[0], min(surplus, _TRIM_BATCH_SIZE)),
+    ).fetchall()
+    keys = [(row[0], row[1], row[2]) for row in rare]
+    merged: dict[str, _PendingEntry] = {}
+    for row in rare:
+        merged[row[0]] = _add_entries(merged.get(row[0]), _PendingEntry(int(row[3]), today, int(row[4])))
+    for table in ("api_request_metric_endpoint_totals", "api_request_metric_endpoint_daily"):
+        connection.executemany(f"DELETE FROM {table} WHERE bucket = ? AND endpoint = ? AND agent = ?", keys)
+    updated_at = datetime.now(timezone.utc).isoformat()
+    for bucket, entry in merged.items():
+        _upsert_entry_total(connection, database_target, bucket, *OTHER_ENTRY, entry.total, updated_at)
+        _upsert_entry_daily(connection, database_target, bucket, *OTHER_ENTRY, today, entry.on_that_day, updated_at)
+    return surplus > len(rare)
 
 
 def combine_live_and_persistent_api_metrics(

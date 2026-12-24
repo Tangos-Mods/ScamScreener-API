@@ -13,6 +13,11 @@ _WINDOW_60_SECONDS = 60.0
 _SUPPORTED_BUCKETS = ("public_api", "client_api", "internal_api")
 _SCAMSCREENER_USER_AGENT_RE = re.compile(r"^ScamScreener/(?P<mod>[^+\s]+)\+(?P<mc>[^\s]+)$", re.IGNORECASE)
 _ENTRY_LIMIT = 80
+# Clients choose the path and the version in the user agent freely, so both need a limit.
+_MAX_TRACKED_ENTRIES = 512
+_ENDPOINT_MAX_LENGTH = 200
+_AGENT_MAX_LENGTH = 120
+OTHER_ENTRY = ("(other)", "Other")
 
 
 @dataclass(frozen=True)
@@ -45,12 +50,17 @@ class LiveApiRequestMetrics:
         now = time.monotonic()
         with self._lock:
             self._rollover_day_unlocked(self._utc_day_key())
-            self._prune_unlocked(now)
+            if entry_key not in self._entry_total and len(self._entry_total) >= _MAX_TRACKED_ENTRIES:
+                self._prune_unlocked(now)
+                self._merge_rare_entries_unlocked()
+            recent = self._entry_recent.setdefault(entry_key, deque())
+            self._drop_expired(self._recent_by_bucket[bucket], now)
+            self._drop_expired(recent, now)
             self._active_by_bucket[bucket] += 1
             self._recent_by_bucket[bucket].append(now)
             self._total_by_bucket[bucket] += 1
             self._today_by_bucket[bucket] += 1
-            self._entry_recent.setdefault(entry_key, deque()).append(now)
+            recent.append(now)
             self._entry_today[entry_key] = int(self._entry_today.get(entry_key, 0)) + 1
             self._entry_total[entry_key] = int(self._entry_total.get(entry_key, 0)) + 1
         return LiveApiRequestToken(bucket=bucket, endpoint=endpoint, agent=agent)
@@ -69,6 +79,7 @@ class LiveApiRequestMetrics:
             self._rollover_day_unlocked(self._utc_day_key())
             self._prune_unlocked(now)
             buckets = {bucket: self._bucket_snapshot_unlocked(bucket, now) for bucket in _SUPPORTED_BUCKETS}
+            entries = self._entries_snapshot_unlocked(now)
 
         return {
             "totalActive": sum(int(bucket["active"]) for bucket in buckets.values()),
@@ -79,7 +90,7 @@ class LiveApiRequestMetrics:
             "publicApi": buckets["public_api"],
             "clientApi": buckets["client_api"],
             "internalApi": buckets["internal_api"],
-            "entries": self._entries_snapshot_unlocked(now),
+            "entries": entries,
         }
 
     def _bucket_snapshot_unlocked(self, bucket: str, now: float) -> dict[str, int | float | str]:
@@ -101,21 +112,26 @@ class LiveApiRequestMetrics:
         }
 
     def _prune_unlocked(self, now: float) -> None:
-        cutoff_60s = now - _WINDOW_60_SECONDS
-        for bucket in _SUPPORTED_BUCKETS:
-            recent = self._recent_by_bucket[bucket]
-            while recent and recent[0] < cutoff_60s:
-                recent.popleft()
-        stale_keys: list[tuple[str, str]] = []
-        for entry_key, recent in self._entry_recent.items():
-            while recent and recent[0] < cutoff_60s:
-                recent.popleft()
-            if not recent and int(self._entry_today.get(entry_key, 0)) == 0 and int(self._entry_total.get(entry_key, 0)) == 0:
-                stale_keys.append(entry_key)
-        for entry_key in stale_keys:
-            self._entry_recent.pop(entry_key, None)
-            self._entry_today.pop(entry_key, None)
-            self._entry_total.pop(entry_key, None)
+        for recent in (*self._recent_by_bucket.values(), *self._entry_recent.values()):
+            self._drop_expired(recent, now)
+
+    @staticmethod
+    def _drop_expired(recent: deque[float], now: float) -> None:
+        while recent and recent[0] < now - _WINDOW_60_SECONDS:
+            recent.popleft()
+
+    def _merge_rare_entries_unlocked(self) -> None:
+        """Keep the busier half of the entries and count the rest as one."""
+        by_total = sorted(self._entry_total, key=self._entry_total.__getitem__, reverse=True)
+        merged_recent: list[float] = []
+        merged_today = merged_total = 0
+        for entry_key in {*by_total[_MAX_TRACKED_ENTRIES // 2 :], OTHER_ENTRY}:
+            merged_recent.extend(self._entry_recent.pop(entry_key, ()))
+            merged_today += self._entry_today.pop(entry_key, 0)
+            merged_total += self._entry_total.pop(entry_key, 0)
+        self._entry_recent[OTHER_ENTRY] = deque(sorted(merged_recent))
+        self._entry_today[OTHER_ENTRY] = merged_today
+        self._entry_total[OTHER_ENTRY] = merged_total
 
     def _rollover_day_unlocked(self, day_key: str) -> None:
         if day_key == self._current_day_key:
@@ -179,7 +195,7 @@ def _bucket_for_path(path: str) -> str | None:
 
 def _normalize_endpoint(path: str) -> str:
     normalized_path = str(path or "").strip()
-    return normalized_path or "/"
+    return normalized_path[:_ENDPOINT_MAX_LENGTH] or "/"
 
 
 def _classify_agent(user_agent: str) -> str:
@@ -189,7 +205,7 @@ def _classify_agent(user_agent: str) -> str:
 
     scamscreener_match = _SCAMSCREENER_USER_AGENT_RE.match(normalized)
     if scamscreener_match is not None:
-        return f"{scamscreener_match.group('mod')} {scamscreener_match.group('mc')}"
+        return f"{scamscreener_match.group('mod')} {scamscreener_match.group('mc')}"[:_AGENT_MAX_LENGTH]
 
     lowered = normalized.lower()
     if lowered.startswith("scamscreener-marketguard/"):

@@ -18,28 +18,15 @@ def _revoke_session_by_token(
     normalized_token = (session_token or "").strip()
     if not normalized_token:
         return
-    token_sha = _session_token_hash(normalized_token, secret_key)
-    legacy_token_sha = _session_token_hash(normalized_token)
-    token_hashes = [token_sha] if token_sha == legacy_token_sha else [token_sha, legacy_token_sha]
     with sqlite3.connect(database_path) as connection:
-        if len(token_hashes) == 1:
-            connection.execute(
-                """
-                UPDATE sessions
-                SET revoked_at = ?, revoke_reason = ?
-                WHERE token_sha256 = ? AND revoked_at IS NULL
-                """,
-                (_now_utc_iso(), (reason or "").strip()[:100], token_hashes[0]),
-            )
-        else:
-            connection.execute(
-                """
-                UPDATE sessions
-                SET revoked_at = ?, revoke_reason = ?
-                WHERE token_sha256 IN (?, ?) AND revoked_at IS NULL
-                """,
-                (_now_utc_iso(), (reason or "").strip()[:100], token_hashes[0], token_hashes[1]),
-            )
+        connection.execute(
+            """
+            UPDATE sessions
+            SET revoked_at = ?, revoke_reason = ?
+            WHERE token_sha256 = ? AND revoked_at IS NULL
+            """,
+            (_now_utc_iso(), (reason or "").strip()[:100], _session_token_hash(normalized_token, secret_key)),
+        )
         connection.commit()
 
 
@@ -54,6 +41,20 @@ def _revoke_all_user_sessions(database_path: Path, user_id: int, reason: str = "
             (_now_utc_iso(), (reason or "").strip()[:100], int(user_id)),
         )
         connection.commit()
+
+
+def _revoke_non_admin_sessions(database_path: Path, reason: str) -> int:
+    with sqlite3.connect(database_path) as connection:
+        cursor = connection.execute(
+            """
+            UPDATE sessions
+            SET revoked_at = ?, revoke_reason = ?
+            WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE is_admin <> 1)
+            """,
+            (_now_utc_iso(), (reason or "").strip()[:100]),
+        )
+        connection.commit()
+        return int(cursor.rowcount or 0)
 
 
 def _revoke_user_session_by_id(

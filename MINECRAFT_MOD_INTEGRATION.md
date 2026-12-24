@@ -153,12 +153,14 @@ Quota exceeded:
 Relevant status codes:
 
 - `201`: upload accepted
-- `202`: upload stored only in quarantine because every case hit a scrub rule
+- `202`: upload stored only in quarantine because every case hit a scrub rule or could not be checked in time
 - `200`: duplicate upload for the same client ID
 - `400`: invalid UTF-8, invalid JSON, invalid schema, missing `caseId`, or a line above the limits below. The whole upload is rejected
+- `408`: the upload stalled, or was slower than 10 KB per second on average. The body is plain text
 - `413`: upload too large
 - `415`: invalid content type
 - `429`: upload quota exceeded, or more than 12 uploads from one address within 10 minutes. The second case has a plain text body and a `Retry-After` header with the seconds to wait
+- `503`: too many uploads at the same time. The `Retry-After` header says how many seconds to wait
 
 ## Minimal validation the server enforces
 
@@ -206,7 +208,7 @@ Optional but safe to include:
 
 - `supervision.fixedStageCalibrations`
 
-The current server stores submitted cases as-is, unless an admin-configured content-scrubbing rule matches somewhere in a case during ingestion. Matching cases are discarded from normal ingestion and written to server-side quarantine so admins can export the false positives as a separate bundle for mod tuning. Several pages derive their visible values from these exact fields. If a field is missing, the upload still succeeds; the page simply cannot render that value.
+The current server stores submitted cases as-is, unless an admin-configured content-scrubbing rule matches somewhere in a case during ingestion, or the rules take too long to check it. Such cases are discarded from normal ingestion and written to server-side quarantine so admins can export the false positives as a separate bundle for mod tuning. Several pages derive their visible values from these exact fields. If a field is missing, the upload still succeeds; the page simply cannot render that value.
 
 ## Field-by-field contract
 
@@ -497,6 +499,7 @@ Training bundles are built from the stored cases, not from the uploaded files:
 - Every `caseId` occurs once, in its current version. Only cases that an admin has approved are included. A case whose chat changed is left out until it has been approved again.
 - When an admin corrected the label, `caseData.label` and `supervision.contextStage.targetLabel` have the corrected label. `supervision.fixedStageCalibrations` is empty for these cases, because the hints followed from the old label.
 - All other cases are written exactly as they are stored.
+- A case is left out once every upload that contained it has been deleted, for example by the retention cleanup.
 - A case that an admin deleted comes back as a new case with the next changed file that still contains it. Cases removed with "Delete Rejected" do not come back.
 
 If you want stable duplicate behavior, serialize JSON deterministically and keep line ordering stable.
@@ -520,7 +523,8 @@ Recommended error handling:
 - `400` on upload: keep the rejected payload for developer inspection
 - `413` on upload: split or reduce the file before retrying
 - `415` on upload: fix the request content type
-- `429` on upload: retry later, do not spam retries
+- `408` on upload: the connection was too slow for this file, retry later or send a smaller one
+- `429` or `503` on upload: retry later, do not spam retries
 
 ## Short summary
 

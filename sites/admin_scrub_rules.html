@@ -32,7 +32,7 @@
                 </div>
                 <div>
                     <label class="check"><input type="checkbox" name="use_regex" value="1" aria-describedby="regex-hint"{% if new_rule.use_regex %} checked{% endif %}>This is a regular expression</label>
-                    <p class="hint" id="regex-hint">The kind of match still counts. With “Exact”, for example, the expression has to cover a whole text, such as a complete chat message.</p>
+                    <p class="hint" id="regex-hint">The kind of match still counts. With “Exact”, for example, the expression has to cover a whole text, such as a complete chat message. Cases that the expressions have not checked after 5 seconds are held back as well.</p>
                 </div>
                 <div class="form-actions"><button type="submit" class="btn btn-gold">Add rule</button></div>
             </form>

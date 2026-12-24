@@ -26,8 +26,12 @@
 <section class="card" aria-labelledby="access-title">
     <h2 id="access-title">Access</h2>
     <div class="halves switches">
-        {{ access_switch("disable_login_non_admin", "Members can sign in", "Admins can sign in at any time. Nobody gets signed out by this.") }}
-        {{ access_switch("disable_signup", "New accounts can be created", "An account is created the first time somebody signs in.") }}
+        {{ access_switch("disable_login_non_admin", "Members can sign in", "Admins can sign in at any time. Switching this off signs everybody else out.") }}
+        {% if signup_closed_by_server %}
+            <p><strong>New accounts cannot be created</strong><span class="sub">TRAINING_HUB_REGISTRATION_MODE on the server keeps new people out.</span></p>
+        {% else %}
+            {{ access_switch("disable_signup", "New accounts can be created", "An account is created the first time somebody signs in.") }}
+        {% endif %}
     </div>
 </section>
 <section class="card" aria-labelledby="users-title">

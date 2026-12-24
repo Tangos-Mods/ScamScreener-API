@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import resource
 import subprocess
 from pathlib import Path
 
@@ -110,6 +111,13 @@ def test_marketguard_hub_entrypoint_uses_market_app_mode(tmp_path: Path) -> None
     assert output["MARKETGUARD_TRUSTED_PROXIES"] == "127.0.0.1,172.31.255.10"
 
     assert output["UVICORN_ARGS"].startswith("app.marketguard_hub.main:create_app ")
+
+
+def test_app_may_open_as_many_connections_as_the_container(tmp_path: Path) -> None:
+    """Docker starts a container with room for 1024, so a few hundred slow clients kept everybody else out."""
+    output = _run_entrypoint(tmp_path, {"SCAMSCREENER_APP_MODE": "market"}, [])
+
+    assert output["OPEN_FILES"] == str(resource.getrlimit(resource.RLIMIT_NOFILE)[1])
 
 
 @pytest.mark.parametrize("mode", ["hub", "api", "market"])
@@ -244,7 +252,7 @@ def _run_entrypoint(
 
     (bin_dir / "python").write_text(f"#!/bin/sh\nexit {python_exit_code}\n", encoding="utf-8")
     (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    uvicorn_lines = ["#!/bin/sh", 'printf "UVICORN_ARGS=%s\\n" "$*"']
+    uvicorn_lines = ["#!/bin/sh", 'printf "UVICORN_ARGS=%s\\n" "$*"', 'printf "OPEN_FILES=%s\\n" "$(ulimit -Sn)"']
     uvicorn_lines.extend(f'printf "{key}=%s\\n" "${{{key}:-}}"' for key in keys)
     (bin_dir / "uvicorn").write_text("\n".join(uvicorn_lines) + "\n", encoding="utf-8")
 
@@ -266,7 +274,7 @@ def _run_entrypoint(
 
     script_path = Path(__file__).resolve().parents[1] / "docker" / "entrypoint.sh"
     result = subprocess.run(
-        ["sh", str(script_path)],
+        ["sh", "-c", 'ulimit -Sn 256 && exec sh "$0"', str(script_path)],
         env=env,
         check=True,
         text=True,

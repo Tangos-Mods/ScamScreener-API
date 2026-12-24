@@ -45,11 +45,19 @@ def _request_client_ip(request: Request, settings: TrainingHubSettings) -> str:
     source_ip = request.client.host if request.client and request.client.host else ""
     if _is_request_from_trusted_proxy(request, settings.trusted_proxies):
         forwarded_for = str(request.headers.get("x-forwarded-for", "")).strip()
-        if forwarded_for:
-            first_ip = forwarded_for.split(",")[0].strip()
-            if first_ip:
-                source_ip = first_ip
+        # Anything that is not an address would end up in counters, quotas and the audit log.
+        first_ip = _parse_ip_address(forwarded_for.split(",")[0])
+        if first_ip is not None:
+            source_ip = str(first_ip)
     return source_ip
+
+
+def _address_group(value: str) -> str:
+    """The part of an address that one visitor cannot change. Most IPv6 lines have a whole /56 network."""
+    address = _parse_ip_address(value)
+    if isinstance(address, ipaddress.IPv6Address):
+        return str(ipaddress.ip_network((int(address) >> 72 << 72, 56)))
+    return str(address or value or "")
 
 
 def _parse_ip_address(value: str) -> ipaddress._BaseAddress | None:
@@ -57,9 +65,14 @@ def _parse_ip_address(value: str) -> ipaddress._BaseAddress | None:
     if not normalized:
         return None
     try:
-        return ipaddress.ip_address(normalized)
+        address = ipaddress.ip_address(normalized)
     except ValueError:
         return None
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.scope_id is not None:
+            return None
+        return address.ipv4_mapped or address
+    return address
 
 
 def _is_internal_network_ip(value: str) -> bool:

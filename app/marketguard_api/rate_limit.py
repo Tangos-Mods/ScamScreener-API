@@ -17,7 +17,7 @@ class InMemoryRateLimiter:
         # Window length in seconds -> start of the current window, requests per key.
         self._windows: dict[int, tuple[int, dict[str, int]]] = {}
 
-    def allow(self, key: str, max_requests: int, window_seconds: int) -> tuple[bool, int]:
+    def allow(self, key: str, max_requests: int, window_seconds: int, *, cost: int = 1) -> tuple[bool, int]:
         now = int(time.time())
         window_seconds = max(1, int(window_seconds))
         window_start = now - (now % window_seconds)
@@ -28,9 +28,9 @@ class InMemoryRateLimiter:
                 counts = {}
                 self._windows[window_seconds] = (window_start, counts)
             count = counts.get(key, 0)
-            if count >= int(max_requests):
+            if count + cost > int(max_requests):
                 return False, window_start + window_seconds - now
-            counts[key] = count + 1
+            counts[key] = count + cost
             return True, 0
 
 
@@ -53,11 +53,15 @@ async def enforce_rate_limit(
         # The combined app uses the limiter of the Training Hub, which asks its database.
         allowed, retry_after = await run_in_threadpool(limiter.allow, *arguments)
     if not allowed:
-        raise HTTPException(
-            status_code=429,
-            detail="Too many requests.",
-            headers={"Retry-After": str(retry_after)},
-        )
+        raise too_many_requests(retry_after)
+
+
+def too_many_requests(retry_after: int) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail="Too many requests.",
+        headers={"Retry-After": str(retry_after)},
+    )
 
 
 def client_identity(request: Request, trusted_proxies: Collection[str]) -> str:

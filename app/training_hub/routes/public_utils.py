@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote, quote_plus, urlencode
 
-from fastapi import HTTPException, Path as PathParameter, Request, UploadFile
+from fastapi import HTTPException, Path as PathParameter, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
+from starlette.requests import ClientDisconnect
 
 from ...asset_version import asset_version
 from ..config.settings import TrainingHubSettings
@@ -22,6 +23,20 @@ CONFIRMATION_OVER = "/account/security?error=" + quote_plus(
     "This confirmation is no longer valid. It was already used or replaced by a newer one, or its 10 minutes are over."
 )
 _HUB_CSS = f"/css/hub.css?v={asset_version(Path(__file__).resolve().parents[3])}"
+ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
+ACCOUNT_CONFIRM_TTL_MINUTES = 10
+
+
+def set_account_confirm_cookie(response: Response, settings: TrainingHubSettings, token: str) -> None:
+    response.set_cookie(
+        ACCOUNT_CONFIRM_COOKIE_NAME,
+        token,
+        httponly=True,
+        samesite="strict",
+        secure=settings.enforce_https,
+        max_age=ACCOUNT_CONFIRM_TTL_MINUTES * 60,
+        path="/",
+    )
 
 
 def same_site_redirect(url: str) -> HTMLResponse:
@@ -128,10 +143,11 @@ async def read_upload_bytes(upload_file: UploadFile, max_bytes: int, chunk_size:
 
 async def read_request_bytes(request: Request, max_bytes: int) -> bytes:
     payload = bytearray()
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        payload.extend(chunk)
-        if len(payload) > max_bytes:
-            raise HTTPException(status_code=413, detail=f"File exceeds limit ({max_bytes} bytes).")
+    try:
+        async for chunk in request.stream():
+            payload.extend(chunk)
+            if len(payload) > max_bytes:
+                raise HTTPException(status_code=413, detail=f"File exceeds limit ({max_bytes} bytes).")
+    except ClientDisconnect as exception:
+        raise HTTPException(status_code=400, detail="The upload was interrupted.") from exception
     return bytes(payload)
