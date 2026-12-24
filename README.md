@@ -8,15 +8,14 @@ This repository contains two separate applications in one repo:
 ## What it provides
 
 - Clear package split between `app/training_hub` and `app/marketguard_api`
-- External web sign-in via approved GitHub OAuth and/or Authelia OIDC identities
+- Web sign-in with GitHub OAuth and/or Authelia OIDC only; the hub stores neither passwords nor email addresses
 - Local app session management after external provider sign-in
-- Branded HTML emails with plain-text fallback for operational mail where enabled
 - Admin backup create/restore for DB + uploads + quarantine + bundles
 - Player dashboard with own contribution stats
 - Upload form for `training-cases-v2.jsonl` files
 - Per-account upload history with download links
 - Self-service upload deletion, full contribution purge, and account deletion
-- Self-service account data export workflow delivered by email
+- Self-service download of all account data as a ZIP file
 - Admin view over users, basic case list, training runs, and audit log
 - Case list that shows the deciding chat messages of waiting cases, so that admins can approve several at once
 - Admin-managed content scrubbing rules for quarantining matching cases from future uploads before storage and training
@@ -36,7 +35,7 @@ Data/state:
 
 Frontend files:
 
-- HTML templates of both hubs and the emails: `sites/`
+- HTML templates of both hubs: `sites/`
 - CSS: `css/hub.css` for the look both hubs share, `css/training-hub.css` and `css/marketguard-hub.css` for their own pages
 - fonts and pictures: `css/fonts/` (with their licenses) and `css/img/`
 - JavaScript: `js/`; the Training Hub pages also work without it
@@ -65,7 +64,7 @@ Set at least:
 
 Optional:
 
-- `TRAINING_HUB_ADMIN_USERNAMES` (comma-separated admin allowlist for externally provisioned users)
+- `TRAINING_HUB_ADMIN_SUBJECTS` (comma-separated account ids that become admin, for GitHub the numeric user id)
 - `TRAINING_HUB_DB_DRIVER=sqlite` if you intentionally want a local development fallback instead of MariaDB
 
 Bootstrap note: web access now comes from external identity providers. Configure either GitHub OAuth or Authelia OIDC plus an explicit allowlist before first sign-in.
@@ -125,8 +124,7 @@ What this path expects:
 - a real public domain in `CADDY_SITE_ADDRESS` such as `scamscreener.creepans.net`
 - `TRAINING_HUB_PUBLIC_BASE_URL` is set to the real public `https://...` URL
 - GitHub OAuth and/or Authelia OIDC are configured with explicit allowlists
-- `TRAINING_HUB_ADMIN_USERNAMES` and/or `TRAINING_HUB_ADMIN_EMAILS` are set for deterministic admin bootstrap
-- SMTP is configured only if users should get their account exports by email
+- `TRAINING_HUB_ADMIN_SUBJECTS` names the account id of the admin
 - `TRAINING_HUB_SITE_*` values are reviewed for `/impressum` and `/datenschutz`
 - persistent storage is kept on the Docker volumes
 
@@ -157,7 +155,7 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_HOST` default `0.0.0.0`
 - `TRAINING_HUB_PORT` default `8080`
 - `TRAINING_HUB_ENV` default `development` (`production` enforces strict startup checks)
-- `TRAINING_HUB_PUBLIC_BASE_URL` optional absolute public base URL; required for external sign-in, also used for links in emails and as allowed-host fallback
+- `TRAINING_HUB_PUBLIC_BASE_URL` optional absolute public base URL; required for external sign-in, also used as allowed-host fallback
 - `TRAINING_HUB_ALLOWED_HOSTS` optional allowlist for `Host` header validation
 - `SCAMSCREENER_DB_MANAGED` default `false`; set `true` for the bundled internal MariaDB service
 - `SCAMSCREENER_DB_NAME` default `scamscreener_hub`
@@ -176,30 +174,18 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_DB_SSL_VERIFY_HOSTNAME` default `true`
 - `TRAINING_HUB_SECRET_KEY` required
 - `TRAINING_HUB_SESSION_TTL_MINUTES` default `720`
-- `TRAINING_HUB_SESSION_BIND_IP` default `false`
-- `TRAINING_HUB_SESSION_BIND_USER_AGENT` default `false`
 - `TRAINING_HUB_GITHUB_OAUTH_CLIENT_ID` / `TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET` enable GitHub sign-in
-- `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS` / `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_EMAILS` / `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_SUBJECTS` restrict GitHub access
+- `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS` / `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_SUBJECTS` restrict GitHub access; `*` as login allows every GitHub account
 - `TRAINING_HUB_AUTHELIA_OIDC_ISSUER_URL` / `TRAINING_HUB_AUTHELIA_OIDC_CLIENT_ID` / `TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET` enable Authelia OIDC
-- `TRAINING_HUB_AUTHELIA_OIDC_SCOPES` default `openid,profile,email`
-- `TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_EMAILS` / `TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_USERNAMES` / `TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_SUBJECTS` restrict Authelia access
-- `TRAINING_HUB_REGISTRATION_MODE` default `open`; `closed` stops new accounts, except for the people in the two admin settings below. Existing accounts keep working
-- `TRAINING_HUB_SMTP_HOST` SMTP server host
-- `TRAINING_HUB_SMTP_PORT` SMTP server port (default `587`)
-- `TRAINING_HUB_SMTP_USERNAME` optional SMTP username
-- `TRAINING_HUB_SMTP_PASSWORD` optional SMTP password
-- `TRAINING_HUB_SMTP_FROM_EMAIL` sender address for outbound account exports and operational mail
-- `TRAINING_HUB_SMTP_USE_TLS` default `false` (implicit TLS/SMTPS)
-- `TRAINING_HUB_SMTP_USE_STARTTLS` default `true` (explicit STARTTLS)
+- `TRAINING_HUB_AUTHELIA_OIDC_SCOPES` default `openid,profile`
+- `TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_USERNAMES` / `TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_SUBJECTS` restrict Authelia access
+- `TRAINING_HUB_REGISTRATION_MODE` default `open`; `closed` stops new accounts, except for the people in `TRAINING_HUB_ADMIN_SUBJECTS`. Existing accounts keep working
 - `TRAINING_HUB_SITE_PROJECT_CLASSIFICATION` default `Private non-commercial community project`
 - `TRAINING_HUB_SITE_OPERATOR_NAME` optional operator/provider name rendered on `/impressum`
 - `TRAINING_HUB_SITE_POSTAL_ADDRESS` optional postal address rendered on `/impressum`
 - `TRAINING_HUB_SITE_CONTACT_CHANNEL` optional public contact channel rendered on `/impressum`
 - `TRAINING_HUB_SITE_PRIVACY_CONTACT` optional privacy contact rendered on `/datenschutz`
 - `TRAINING_HUB_SITE_HOSTING_LOCATION` default `Ashburn, Virginia, USA`
-- `TRAINING_HUB_WEBAUTHN_RP_ID` optional WebAuthn relying-party ID (defaults from `TRAINING_HUB_PUBLIC_BASE_URL` or allowed hosts)
-- `TRAINING_HUB_WEBAUTHN_RP_NAME` default `ScamScreener`
-- `TRAINING_HUB_WEBAUTHN_ORIGINS` optional comma-separated WebAuthn origins (defaults from `TRAINING_HUB_PUBLIC_BASE_URL`, or from allowed hosts in production)
 - `TRAINING_HUB_ENFORCE_HTTPS` default `false` (`true` in production)
 - `TRAINING_HUB_ENABLE_RATE_LIMIT` default `true`
 - `TRAINING_HUB_ENFORCE_ORIGIN_CHECK` default `true`
@@ -212,8 +198,8 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_MAX_UPLOADS_PER_DAY_PER_IP` default `120`
 - `TRAINING_HUB_MAX_UPLOAD_BYTES_PER_DAY_PER_IP` default `104857600`
 - `TRAINING_HUB_GLOBAL_UPLOAD_STORAGE_CAP_BYTES` default `5368709120`; uploads also stop while less than 1 GiB of the disk is free
-- `TRAINING_HUB_RETENTION_SESSIONS_DAYS` default `30`
-- `TRAINING_HUB_RETENTION_PASSWORD_RESET_DAYS` default `7`
+- `TRAINING_HUB_RETENTION_SESSIONS_DAYS` default `1`, for ended sessions, confirmations, and unfinished sign-ins
+- `TRAINING_HUB_RETENTION_IP_DAYS` default `7`, for the IP address and browser in uploads and audit log entries
 - `TRAINING_HUB_RETENTION_AUDIT_LOGS_DAYS` default `180`
 - `TRAINING_HUB_RETENTION_UPLOADS_DAYS` default `365`
 - `TRAINING_HUB_RETENTION_BUNDLES_DAYS` default `365`
@@ -225,11 +211,8 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_SECURITY_ALERT_WINDOW_MINUTES` default `15`
 - `TRAINING_HUB_SECURITY_ALERT_COOLDOWN_MINUTES` default `15`
 - `TRAINING_HUB_SECURITY_ALERT_FAILED_LOGIN_THRESHOLD` default `10`
-- `TRAINING_HUB_SECURITY_ALERT_MFA_FAILED_THRESHOLD` default `6`
-- `TRAINING_HUB_SECURITY_ALERT_PASSWORD_RESET_THRESHOLD` default `10`
 - `TRAINING_HUB_STORAGE_DIR` default `./data`
-- `TRAINING_HUB_ADMIN_EMAILS` optional in development, but required in production unless `TRAINING_HUB_ADMIN_USERNAMES` is set
-- `TRAINING_HUB_ADMIN_USERNAMES` optional in development, but required in production unless `TRAINING_HUB_ADMIN_EMAILS` is set. Everybody in these two settings gets the admin role whenever an account is created for them, so take a former admin out here as well
+- `TRAINING_HUB_ADMIN_SUBJECTS` account ids that become admin at their first sign-in, for GitHub the numeric user id from `https://api.github.com/users/<name>`; required in production and whenever every GitHub account may sign in. They get the admin role whenever an account is created for them, so take a former admin out here as well
 - `TRAINING_HUB_TRUSTED_PROXIES` optional, comma-separated exact IPs or CIDR ranges (`docker-compose.yml` keeps `127.0.0.1` for the internal healthcheck and appends the internal Caddy IP automatically)
 - `TRAINING_HUB_PROJECT_ROOT` optional
 - `SCAMSCREENER_INTERNAL_API_METRICS_URL` optional absolute internal URL for aggregating live API metrics from a separate API process or container
@@ -279,9 +262,9 @@ Admin trigger creates a training bundle and records the run as `prepared`.
 
 Security headers include CSP, COOP/CORP, `X-Frame-Options`, and `Permissions-Policy`.
 Sign-ins and refused confirmations are written to the audit log.
-Admin can run retention cleanup from `/admin` or `/admin/system` to prune stale sessions, reset tokens, legacy MFA challenges, generic auth flows, logs, uploads, bundles, backups, and rate-limit rows.
+Admin can run retention cleanup from `/admin` or `/admin/system` to prune ended sessions, confirmations, old IP addresses, logs, uploads, bundles, backups, and rate-limit rows.
 Automatic retention cleanup runs in the background when `TRAINING_HUB_RETENTION_AUTO_ENABLED=true`.
-Admin can create and restore backups from `/admin/system`. The archive has a DB export plus the files of uploads, quarantine, and bundles, but no sessions, sign-in tokens, or data export requests. A restore needs a valid signed manifest and signs out everyone except the admin who runs it.
+Admin can create and restore backups from `/admin/system`. The archive has a DB export plus the files of uploads, quarantine, and bundles, but no sessions, sign-in tokens, or IP addresses. A restore needs a valid signed manifest and signs out everyone except the admin who runs it.
 Prometheus-compatible monitoring is available at the internal-only `/api/v1/metrics` endpoint.
 
 Container hardening defaults:

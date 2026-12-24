@@ -33,7 +33,6 @@ from app.training_hub.main import create_training_hub_app
 MARIADB_URL_ENV = "TRAINING_HUB_TEST_MARIADB_URL"
 _MARIADB_SERVER_URL = os.environ.get(MARIADB_URL_ENV, "").strip().rstrip("/")
 DATABASE_DRIVERS = ("sqlite", "mariadb") if _MARIADB_SERVER_URL else ("sqlite",)
-USER_AGENT = "testclient"
 # For behavior that SQLite does not have. Without a server, pytest reports these tests as skipped.
 mariadb_only = pytest.mark.parametrize("hub", [name for name in DATABASE_DRIVERS if name == "mariadb"], indirect=True)
 
@@ -71,27 +70,25 @@ class Hub:
         created_at = "2026-01-01T00:00:00Z"
         user_id = self.execute(
             """
-            INSERT INTO users (created_at, username, email, password_hash, is_admin, mfa_enabled)
-            VALUES (?, ?, ?, 'unused', ?, 0)
+            INSERT INTO users (created_at, username, password_hash, is_admin)
+            VALUES (?, ?, '', ?)
             """,
-            (created_at, name, f"{name}@example.com", 1 if admin else 0),
+            (created_at, name, 1 if admin else 0),
         )
         self.execute(
             """
-            INSERT INTO external_identities (created_at, updated_at, user_id, provider, issuer, subject, email, username)
-            VALUES (?, ?, ?, ?, 'https://github.com', ?, ?, ?)
+            INSERT INTO external_identities (created_at, updated_at, user_id, provider, issuer, subject, username)
+            VALUES (?, ?, ?, ?, 'https://github.com', ?, ?)
             """,
-            (created_at, created_at, user_id, provider, f"subject-{name}", f"{name}@example.com", name),
+            (created_at, created_at, user_id, provider, f"subject-{name}", name),
         )
         return user_id
 
-    def login(self, client: TestClient, user_id: int, *, user_agent: str = USER_AGENT) -> str:
+    def login(self, client: TestClient, user_id: int) -> str:
         token = _create_session(
             self.settings.database_path,
             user_id=user_id,
             ttl_minutes=self.settings.session_ttl_minutes,
-            remote_addr="testclient",
-            user_agent=user_agent,
             secret_key=self.settings.secret_key,
         )
         client.cookies.set(SESSION_COOKIE_NAME, token)
@@ -173,8 +170,7 @@ def hub(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Hub]:
         storage_dir=tmp_path / "data",
         pipeline_command="",
         project_root=tmp_path,
-        admin_emails=set(),
-        admin_usernames={"owner"},
+        admin_subjects={"1001"},
         trusted_proxies=set(),
         public_base_url="http://testserver",
         github_oauth_client_id="github-client",

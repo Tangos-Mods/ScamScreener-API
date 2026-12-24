@@ -133,6 +133,47 @@ def test_first_release_is_upgraded_without_losing_rows(hub: Hub) -> None:
     assert client.get("/admin/cases").status_code == 200
 
 
+def test_upgrade_forgets_what_an_account_does_not_need(hub: Hub) -> None:
+    replace_with_first_release(hub)
+    hub.execute("UPDATE users SET last_login_at = ?", (CREATED_AT,))
+    hub.execute(
+        """
+        INSERT INTO sessions (created_at, user_id, token_sha256, expires_at, remote_addr, user_agent)
+        VALUES (?, 7, 'hash', '2099-01-01T00:00:00Z', '192.0.2.1', 'Firefox')
+        """,
+        (CREATED_AT,),
+    )
+    hub.execute("CREATE TABLE user_passkeys (id INTEGER)")
+    hub.execute(
+        """
+        INSERT INTO audit_logs (created_at, actor_user_id, action, details)
+        VALUES (?, 7, 'security.alert.raised', 'signal=auth.login.failed;ip=2001:db8::1;count=10;threshold=10')
+        """,
+        (CREATED_AT,),
+    )
+    _init_database(hub.settings.database_path)
+    hub.add_user("member")
+    hub.execute("UPDATE external_identities SET updated_at = '2026-05-05T05:05:05Z'")  # The last sign-in.
+
+    _init_database(hub.settings.database_path)
+
+    assert hub.scalar("SELECT details FROM audit_logs WHERE action = 'security.alert.raised'") == (
+        "signal=auth.login.failed;count=10;threshold=10"
+    )
+    assert hub.scalar("SELECT COUNT(*) FROM external_identities WHERE updated_at <> created_at") == 0
+    assert hub.rows("SELECT id, username, email, password_hash, is_admin, last_login_at FROM users WHERE id = 7") == [
+        {"id": 7, "username": "owner", "email": None, "password_hash": "", "is_admin": 1, "last_login_at": None}
+    ]
+    assert hub.rows("SELECT token_sha256, remote_addr, user_agent FROM sessions") == [
+        {"token_sha256": "hash", "remote_addr": "", "user_agent": ""}
+    ]
+    assert not {row["name"] for row in hub.rows(_LIST_TABLES[hub.driver])} & set(storage_migrations._DROPPED_TABLES)
+    # Uploads keep the address for the daily limit until the cleanup finds it too old.
+    assert hub.scalar("SELECT COUNT(*) FROM uploads WHERE source_ip = '192.0.2.1'") == 2
+    # Accounts without an address do not get in each other's way.
+    assert hub.add_user("first") != hub.add_user("second")
+
+
 def test_another_start_changes_nothing(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
     replace_with_first_release(hub)
     changes = record_schema_changes(monkeypatch)

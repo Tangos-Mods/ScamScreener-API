@@ -3,8 +3,8 @@ from __future__ import annotations
 import json
 import os
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -103,7 +103,7 @@ def test_retention_keeps_going_when_one_step_fails(hub: Hub, monkeypatch: pytest
     assert _run_retention_cleanup(hub.settings)["uploads"] == 1
 
 
-def test_retention_removes_finished_login_states_and_export_requests(hub: Hub) -> None:
+def test_retention_removes_finished_login_states_and_sessions(hub: Hub) -> None:
     user_id = hub.add_user("alice")
     for index, expires_at in enumerate((LONG_AGO, NOW_ISH)):
         hub.execute(
@@ -113,16 +113,44 @@ def test_retention_removes_finished_login_states_and_export_requests(hub: Hub) -
             """,
             (LONG_AGO, str(index) * 64, expires_at),
         )
-    for status, created_at in (("sent", LONG_AGO), ("failed", LONG_AGO), ("pending", LONG_AGO), ("sent", NOW_ISH)):
         hub.execute(
-            "INSERT INTO data_export_requests (created_at, user_id, requested_email, status) VALUES (?, ?, 'a@example.com', ?)",
-            (created_at, user_id, status),
+            "INSERT INTO sessions (created_at, user_id, token_sha256, expires_at) VALUES (?, ?, ?, ?)",
+            (LONG_AGO, user_id, str(index) * 64, expires_at),
         )
 
     _run_retention_cleanup(hub.settings)
 
     assert hub.scalar("SELECT COUNT(*) FROM external_auth_states") == 1
-    assert [row["status"] for row in hub.rows("SELECT status FROM data_export_requests ORDER BY id")] == ["pending", "sent"]
+    assert hub.scalar("SELECT COUNT(*) FROM sessions") == 1
+
+
+def test_retention_forgets_addresses_after_a_week_and_keeps_the_rest(hub: Hub) -> None:
+    def _days_ago(days: float) -> str:
+        return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat().replace("+00:00", "Z")
+
+    _create_content_scrub_rule(
+        hub.settings.database_path, actor_user_id=hub.add_user("owner", admin=True), pattern_text="secret", match_mode="contains", use_regex=False
+    )
+    tables = ("uploads", "upload_quarantine_files", "audit_logs")
+    for index, age in enumerate((7.1, 6.9)):
+        _upload(hub, case_payload(f"case-{index}", f"secret {index}"), case_payload(f"open-{index}"), client_id=f"client-{index}")
+        hub.execute(
+            "INSERT INTO audit_logs (created_at, action, details, source_ip, user_agent) VALUES (?, 'a', '', '203.0.113.7', 'Firefox')",
+            (_days_ago(age),),
+        )
+        for table in tables:
+            # Whatever was stored just now, the rows of the round before are at least a day old.
+            hub.execute(f"UPDATE {table} SET created_at = ? WHERE created_at > ?", (_days_ago(age), _days_ago(1)))
+
+    assert _run_retention_cleanup(hub.settings)["ip_addresses"] >= 3
+
+    for table in tables:
+        rows = hub.rows(f"SELECT * FROM {table} ORDER BY created_at")
+        old = [row for row in rows if row["created_at"] < _days_ago(7)]
+        assert old and len(old) < len(rows), table
+        assert not any(row["source_ip"] or row.get("user_agent") for row in old), table
+        assert rows[-1]["source_ip"] == "203.0.113.7" and rows[-1].get("user_agent", "none stored"), table
+    assert _run_retention_cleanup(hub.settings)["ip_addresses"] == 0
 
 
 def test_retention_removes_training_bundles_and_interrupted_backup_folders(hub: Hub) -> None:
@@ -212,10 +240,6 @@ def test_account_with_every_kind_of_reference_can_be_deleted(hub: Hub) -> None:
     hub.execute("UPDATE client_identities SET linked_user_id = ?", (leaving,))
     hub.execute("UPDATE training_cases SET status = 'approved'")
     assert _run_training_pipeline(hub.settings, leaving)["status"] != "failed"
-    hub.execute(
-        "INSERT INTO data_export_requests (created_at, user_id, requested_email, status) VALUES (?, ?, 'l@example.com', 'sent')",
-        (LONG_AGO, leaving),
-    )
 
     result = _delete_user_account(hub.settings, leaving)
 
@@ -410,25 +434,6 @@ def test_large_numbers_of_rejected_cases_can_be_cleared(hub: Hub) -> None:
 
     assert result["deleted_cases"] == 1200
     assert hub.scalar("SELECT COUNT(*) FROM upload_cases") == 0
-
-
-def test_export_interrupted_by_a_restart_does_not_block_the_account(hub: Hub) -> None:
-    alice = hub.add_user("alice")
-    hub.execute(
-        """
-        INSERT INTO data_export_requests (created_at, user_id, requested_email, status)
-        VALUES (?, ?, 'alice@example.com', 'processing')
-        """,
-        (LONG_AGO, alice),
-    )
-
-    with TestClient(hub.create_app()):
-        deadline = time.monotonic() + 10
-        while hub.scalar("SELECT status FROM data_export_requests") == "processing" and time.monotonic() < deadline:
-            time.sleep(0.02)
-
-    assert hub.scalar("SELECT status FROM data_export_requests") == "failed"
-    assert _delete_user_account(hub.settings, alice)["ok"] is True
 
 
 def test_retention_route_reports_a_failed_step(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:

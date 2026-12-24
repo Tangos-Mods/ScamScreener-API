@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import FastAPI, Form, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from ..config.settings import SESSION_COOKIE_NAME, TrainingHubSettings
 from ..core.account_ops import _find_client_identity_to_link, _user_linked_client_identities
@@ -16,7 +16,6 @@ from ..core.hub_core import (
     _delete_user_account,
     _link_client_identity_to_user,
     _purge_user_uploads,
-    _queue_user_data_export_request,
     _refresh_user,
     _render_account,
     _render_dashboard,
@@ -25,11 +24,12 @@ from ..core.hub_core import (
     _unlink_client_identity_from_user,
     _validate_csrf_token,
 )
-from ..core.mfa import (
+from ..core.auth_flow import (
     _consume_auth_flow_by_id,
     _create_auth_flow,
     _load_auth_flow,
 )
+from ..core.data_exports import DataExportError, _build_user_data_export_archive
 from .public_auth_external import remember_browser, start_external_auth
 from .public_utils import (
     ACCOUNT_CONFIRM_COOKIE_NAME,
@@ -41,12 +41,20 @@ from .public_utils import (
     request_meta as _request_meta,
     same_site_redirect,
     set_account_confirm_cookie as _set_account_confirm_cookie,
+    set_flow_cookie,
 )
 
+_DATA_EXPORT_COOKIE_NAME = "training_hub_data_export"
+_DATA_EXPORT_TTL_MINUTES = 15
 
-def _clear_account_confirm_cookie(response: RedirectResponse, settings: TrainingHubSettings) -> None:
+
+def _clear_account_confirm_cookie(response: Response, settings: TrainingHubSettings) -> None:
+    _clear_flow_cookie(response, settings, ACCOUNT_CONFIRM_COOKIE_NAME)
+
+
+def _clear_flow_cookie(response: Response, settings: TrainingHubSettings, name: str) -> None:
     response.delete_cookie(
-        ACCOUNT_CONFIRM_COOKIE_NAME,
+        name,
         httponly=True,
         samesite="strict",
         secure=settings.enforce_https,
@@ -68,8 +76,8 @@ def _account_action_metadata(action: str) -> dict[str, str]:
         },
         "data-export-request": {
             "page": "privacy",
-            "title": "Email your data",
-            "description": "Your data is packed into a ZIP file and sent to your email address.",
+            "title": "Download your data",
+            "description": "Afterwards you can download everything the hub stores about you as a ZIP file.",
         },
         "data-purge": {
             "page": "privacy",
@@ -106,8 +114,6 @@ def _start_account_confirm_response(
     page: str,
     action: str,
     values: dict[str, str] | None,
-    source_ip: str,
-    user_agent: str,
 ) -> RedirectResponse:
     flow = _create_auth_flow(
         settings,
@@ -119,32 +125,25 @@ def _start_account_confirm_response(
             "values": dict(values or {}),
         },
         ttl_minutes=ACCOUNT_CONFIRM_TTL_MINUTES,
-        source_ip=source_ip,
-        user_agent=user_agent,
     )
     response = RedirectResponse(url="/account/confirm", status_code=303)
     _set_account_confirm_cookie(response, settings, str(flow["token"]))
     return response
 
 
-def _load_account_confirm_flow(
-    request: Request,
-    settings: TrainingHubSettings,
-    *,
-    source_ip: str,
-    user_agent: str,
-) -> dict:
+def _load_account_confirm_flow(request: Request, settings: TrainingHubSettings) -> dict:
     flow_token = str(request.cookies.get(ACCOUNT_CONFIRM_COOKIE_NAME, "")).strip()
     if not flow_token:
         return {"ok": False, "error": "Confirmation required.", "status_code": 400}
-    return _load_auth_flow(
-        settings,
-        token=flow_token,
-        flow_type="account-confirm",
-        source_ip=source_ip,
-        user_agent=user_agent,
-        max_attempts=settings.admin_mfa_max_attempts,
+    return _load_auth_flow(settings, token=flow_token, flow_type="account-confirm")
+
+
+def _load_data_export_flow(request: Request, settings: TrainingHubSettings, user: dict) -> dict | None:
+    """The permission to download the data once, or ``None``."""
+    flow = _load_auth_flow(
+        settings, token=str(request.cookies.get(_DATA_EXPORT_COOKIE_NAME, "")), flow_type="data-export"
     )
+    return flow if bool(flow["ok"]) and int(flow["user_id"]) == int(user["id"]) else None
 
 
 def _account_confirm_context(
@@ -317,49 +316,17 @@ async def _execute_confirmed_account_action(
         )
 
     if action == "data-export-request":
-        queue_result = await run_in_threadpool(
-            _queue_user_data_export_request,
+        flow = await run_in_threadpool(
+            _create_auth_flow,
             settings,
-            int(user["id"]),
-            source_ip,
-            user_agent,
+            user_id=int(user["id"]),
+            flow_type="data-export",
+            payload={},
+            ttl_minutes=_DATA_EXPORT_TTL_MINUTES,
         )
-        if not bool(queue_result.get("ok")):
-            return await run_in_threadpool(
-                _render_account,
-                request=request,
-                templates=app.state.templates,
-                settings=settings,
-                user=user,
-                error=str(queue_result.get("error", "Could not queue account data export.")),
-                status_code=int(queue_result.get("status_code", 400)),
-                page=page,
-            )
-        await run_in_threadpool(
-            _create_audit_log,
-            settings.database_path,
-            actor_user_id=int(user["id"]),
-            action="account.data_export.requested",
-            target_type="data_export_request",
-            target_id=int(queue_result["request_id"]),
-            details=f"Queued account data export request #{int(queue_result['request_id'])} after step-up auth using {method}.",
-            source_ip=source_ip,
-            user_agent=user_agent,
-        )
-        data_export_wake = getattr(app.state, "data_export_wake", None)
-        if data_export_wake is not None:
-            data_export_wake.set()
-        refreshed_user = await run_in_threadpool(_refresh_user, settings.database_path, int(user["id"])) or user
-        return await run_in_threadpool(
-            _render_account,
-            request=request,
-            templates=app.state.templates,
-            settings=settings,
-            user=refreshed_user,
-            notice=f"Account data export requested. It will be emailed to {queue_result['recipient_email']}.",
-            status_code=202,
-            page=page,
-        )
+        response = RedirectResponse(url="/account/privacy", status_code=303)
+        set_flow_cookie(response, settings, _DATA_EXPORT_COOKIE_NAME, str(flow["token"]), _DATA_EXPORT_TTL_MINUTES)
+        return response
 
     if action == "data-purge":
         purge_result = await run_in_threadpool(_purge_user_uploads, settings, int(user["id"]))
@@ -526,6 +493,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             notice=notice,
             error=error,
             page="privacy",
+            data_export_ready=await run_in_threadpool(_load_data_export_flow, request, settings, user) is not None,
         )
 
     @app.get("/account/confirm", response_class=HTMLResponse)
@@ -533,14 +501,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         user = request.state.user
         if user is None:
             return RedirectResponse(url="/login", status_code=303)
-        source_ip, user_agent = _request_meta(request, settings)
-        flow = await run_in_threadpool(
-            _load_account_confirm_flow,
-            request,
-            settings,
-            source_ip=source_ip,
-            user_agent=user_agent,
-        )
+        flow = await run_in_threadpool(_load_account_confirm_flow, request, settings)
         if not bool(flow.get("ok")) or int(flow["user_id"]) != int(user["id"]):
             response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
@@ -564,14 +525,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         user = request.state.user
         if user is None:
             return RedirectResponse(url="/login", status_code=303)
-        source_ip, user_agent = _request_meta(request, settings)
-        flow = await run_in_threadpool(
-            _load_account_confirm_flow,
-            request,
-            settings,
-            source_ip=source_ip,
-            user_agent=user_agent,
-        )
+        flow = await run_in_threadpool(_load_account_confirm_flow, request, settings)
         # Another tab can have asked something else since the page of this link was opened.
         if not bool(flow.get("ok")) or int(flow["user_id"]) != int(user["id"]) or int(flow["id"]) != flow_id:
             response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
@@ -606,14 +560,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         user = request.state.user
         if user is None:
             return RedirectResponse(url="/login", status_code=303)
-        source_ip, user_agent = _request_meta(request, settings)
-        flow = await run_in_threadpool(
-            _load_account_confirm_flow,
-            request,
-            settings,
-            source_ip=source_ip,
-            user_agent=user_agent,
-        )
+        flow = await run_in_threadpool(_load_account_confirm_flow, request, settings)
         if not bool(flow.get("ok")) or int(flow.get("user_id", 0)) != int(user["id"]):
             response = RedirectResponse(url=CONFIRMATION_OVER, status_code=303)
             _clear_account_confirm_cookie(response, settings)
@@ -764,7 +711,6 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 page="clients",
                 action_values=_action_values(client_id=client_id),
             )
-        source_ip, user_agent = _request_meta(request, settings)
         return await run_in_threadpool(
             _start_account_confirm_response,
             settings,
@@ -772,8 +718,6 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             page="clients",
             action="client-link",
             values=_action_values(client_id=client_id),
-            source_ip=source_ip,
-            user_agent=user_agent,
         )
 
     @app.post("/account/clients/{client_identity_id}/unlink", response_class=HTMLResponse)
@@ -786,7 +730,6 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         if user is None:
             return RedirectResponse(url="/login", status_code=303)
         _validate_csrf_token(request, csrf_token)
-        source_ip, user_agent = _request_meta(request, settings)
         clients = await run_in_threadpool(_user_linked_client_identities, settings.database_path, int(user["id"]))
         client_id = next((row["normalized_client_id"] for row in clients if row["id"] == client_identity_id), "")
         return await run_in_threadpool(
@@ -796,8 +739,6 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             page="clients",
             action="client-unlink",
             values={"client_identity_id": str(int(client_identity_id)), "client_id": client_id},
-            source_ip=source_ip,
-            user_agent=user_agent,
         )
 
     @app.post("/account/privacy/data-export/request", response_class=HTMLResponse)
@@ -809,7 +750,6 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         if user is None:
             return RedirectResponse(url="/login", status_code=303)
         _validate_csrf_token(request, csrf_token)
-        source_ip, user_agent = _request_meta(request, settings)
         return await run_in_threadpool(
             _start_account_confirm_response,
             settings,
@@ -817,9 +757,49 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             page="privacy",
             action="data-export-request",
             values={},
+        )
+
+    @app.post("/account/privacy/data-export/download")
+    async def download_account_data_export(request: Request, csrf_token: str = Form(...)):
+        user = request.state.user
+        if user is None:
+            return RedirectResponse(url="/login", status_code=303)
+        _validate_csrf_token(request, csrf_token)
+        flow = await run_in_threadpool(_load_data_export_flow, request, settings, user)
+        if flow is None:
+            return redirect_with_message(
+                "/account/privacy", error="This download is no longer available. Please confirm it again."
+            )
+        try:
+            archive_name, archive_bytes = await run_in_threadpool(
+                _build_user_data_export_archive, settings, int(user["id"])
+            )
+        except DataExportError as exception:
+            return redirect_with_message("/account/privacy", error=str(exception))
+        # Only now, so that a failed attempt can be repeated.
+        if not await run_in_threadpool(_consume_auth_flow_by_id, settings, int(flow["id"])):
+            return redirect_with_message(
+                "/account/privacy", error="This download is no longer available. Please confirm it again."
+            )
+        source_ip, user_agent = _request_meta(request, settings)
+        await run_in_threadpool(
+            _create_audit_log,
+            settings.database_path,
+            actor_user_id=int(user["id"]),
+            action="account.data_export.downloaded",
+            target_type="user",
+            target_id=int(user["id"]),
+            details="Downloaded the account data export.",
             source_ip=source_ip,
             user_agent=user_agent,
         )
+        response = Response(
+            content=archive_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{archive_name}"'},
+        )
+        _clear_flow_cookie(response, settings, _DATA_EXPORT_COOKIE_NAME)
+        return response
 
     @app.post("/account/privacy/data/purge", response_class=HTMLResponse)
     async def purge_own_uploads_and_cases(
@@ -843,7 +823,6 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 status_code=400,
                 action_values=_action_values(confirmation=confirmation),
             )
-        source_ip, user_agent = _request_meta(request, settings)
         return await run_in_threadpool(
             _start_account_confirm_response,
             settings,
@@ -851,8 +830,6 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             page="privacy",
             action="data-purge",
             values={},
-            source_ip=source_ip,
-            user_agent=user_agent,
         )
 
     @app.post("/account/privacy/account/delete", response_class=HTMLResponse)
@@ -877,7 +854,6 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 status_code=400,
                 action_values=_action_values(confirmation=confirmation),
             )
-        source_ip, user_agent = _request_meta(request, settings)
         return await run_in_threadpool(
             _start_account_confirm_response,
             settings,
@@ -885,6 +861,4 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             page="privacy",
             action="account-delete",
             values={},
-            source_ip=source_ip,
-            user_agent=user_agent,
         )

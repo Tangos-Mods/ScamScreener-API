@@ -29,7 +29,7 @@ from ..core.hub_core import (
     _set_session_cookie,
     _validate_csrf_token,
 )
-from ..core.mfa import _consume_auth_flow_by_id, _create_auth_flow, _load_auth_flow_by_id
+from ..core.auth_flow import _consume_auth_flow_by_id, _create_auth_flow, _load_auth_flow_by_id
 from ..core.recovery_retention import _record_failed_sign_in
 from .public_utils import (
     ACCOUNT_CONFIRM_TTL_MINUTES,
@@ -57,12 +57,10 @@ _LOGIN_PAGE_MESSAGES = frozenset(
         "Requested provider is not available",
         "Signed out",
         "The backup was restored. Your account is not in it, so please sign in again.",
-        "The external identity did not provide a verified email address for first sign-in.",
         "The sign-in was not completed.",
         "This Authelia account is not allowed to sign in.",
         "This GitHub account is not allowed to sign in.",
         "This identity is too similar to one that belongs to another account.",
-        "This sign-in began in another browser. Please start again.",
         "This sign-in is no longer valid. Please start again.",
         "This sign-in took longer than 10 minutes. Please start again.",
         _START_FAILED,
@@ -80,13 +78,10 @@ def _login_page_error(error: str) -> RedirectResponse:
 
 async def start_external_auth(app: FastAPI, request: Request, settings: TrainingHubSettings, **options: Any) -> dict[str, Any]:
     """Prepare the visit to a provider. The result holds the key that ``remember_browser`` has to store."""
-    source_ip, user_agent = _request_meta(request, settings)
     browser_key = external_auth_browser_key(request.cookies.get(_BROWSER_KEY_COOKIE_NAME, ""))
 
     def _start() -> dict[str, Any]:
-        return create_external_auth_redirect(
-            settings, browser_key=browser_key, source_ip=source_ip, user_agent=user_agent, **options
-        )
+        return create_external_auth_redirect(settings, browser_key=browser_key, **options)
 
     result = await asyncio.get_running_loop().run_in_executor(app.state.external_auth_threads, _start)
     return {**result, "browser_key": browser_key}
@@ -175,8 +170,6 @@ def _complete_account_confirmation(
         flow_type="account-confirm",
         payload={**flow["payload"], "confirmed_method": f"external:{provider}"},
         ttl_minutes=ACCOUNT_CONFIRM_TTL_MINUTES,
-        source_ip=source_ip,
-        user_agent=user_agent,
     )
     _audit("auth.external.step_up.success", f"Confirmed a sensitive account action with {provider_label}.")
     response = same_site_redirect("/account/confirm/complete")
@@ -235,21 +228,20 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
 
         def _exchange() -> dict[str, Any]:
             return complete_external_auth_exchange(
-                settings, provider=provider, state=state, code=code, browser_key=browser_key, user_agent=user_agent
+                settings, provider=provider, state=state, code=code, browser_key=browser_key
             )
 
         label = external_auth_provider_display_name(provider)
         try:
             result = await asyncio.get_running_loop().run_in_executor(app.state.external_auth_threads, _exchange)
             profile = result.get("profile")
-            identity = f" subject={profile.subject[:64]}" if profile is not None else ""
             if not bool(result.get("ok")):
                 if result.get("confirm_flow_id") is not None:
                     # Still signed in, and the question is still open: back to it instead of to the login page.
                     return same_site_redirect(
                         "/account/confirm?" + urlencode({"error": f"{result['error']} Nothing was changed."})
                     )
-                return await _refuse(str(result["error"]), f"Refused {label} sign-in{identity}: {result['error']}")
+                return await _refuse(str(result["error"]), f"Refused {label} sign-in: {result['error']}")
 
             if result["confirm_flow_id"] is not None:
                 return await run_in_threadpool(
@@ -282,12 +274,12 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
             )
             return _login_page_error(str(sign_in["error"]))
         if not bool(sign_in.get("ok")):
-            return await _refuse(str(sign_in["error"]), f"Refused {label} sign-in{identity}: {sign_in['error']}")
+            return await _refuse(str(sign_in["error"]), f"Refused {label} sign-in: {sign_in['error']}")
 
         if await run_in_threadpool(_refresh_user, settings.database_path, int(user_id)) is None:
             return _login_page_error("Account could not be loaded")
         response = same_site_redirect(str(result["redirect_path"]))
-        await run_in_threadpool(_set_session_cookie, response, settings, int(user_id), request)
+        await run_in_threadpool(_set_session_cookie, response, settings, int(user_id))
         await run_in_threadpool(
             _create_audit_log,
             settings.database_path,
@@ -295,8 +287,7 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
             action="auth.external.login.success",
             target_type="user",
             target_id=int(user_id),
-            details=f"Signed in with {label}{identity}."
-            + (" Linked this identity to the existing account." if bool(sign_in["linked"]) else ""),
+            details=f"Signed in with {label}.",
             source_ip=source_ip,
             user_agent=user_agent,
         )

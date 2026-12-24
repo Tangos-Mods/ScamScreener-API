@@ -2,11 +2,6 @@
 {% import "_ui.html" as ui %}
 {% set active_page = "/account/privacy" %}
 
-{% macro export_chip(status) -%}
-    {% set look = {"pending": ("blue", "clock"), "processing": ("gold", "gear"), "sent": ("green", "check"), "failed": ("red", "warn")}.get(status, ("grey", "clock")) %}
-    {{- ui.chip(look[0], look[1], status|capitalize) }}
-{%- endmacro %}
-
 {% macro confirm_field(id, phrase, action) %}
     <div class="field">
         <label for="{{ id }}">Type {{ phrase }}</label>
@@ -25,60 +20,18 @@
         <span class="tile">{{ ui.icon("down") }}</span>
         <div>
             <h2 id="export-title">Your data as a ZIP file</h2>
-            {% if email_exports_enabled %}
-                <p class="about">Account details, sessions, uploads, linked clients, cases and activity, sent by email to {{ current_user.email }}.</p>
-                <p class="hint">
-                    {% if pending_export_count %}You can request the next one when your last export is finished.
-                    {% else %}Next you confirm with {{ provider }}. You can ask for a new file {{ data_export_cooldown_minutes }} {{ "minute" if data_export_cooldown_minutes == 1 else "minutes" }} after the last request.{% endif %}
-                </p>
+            <p class="about">Account details, sessions, uploads, linked clients, cases and activity.</p>
+            {% if data_export_ready %}
+                <p class="hint">Confirmed. The download works once and within 15 minutes.</p>
             {% else %}
-                <p class="about">This hub cannot send email at the moment, so exports are switched off. The <a href="/privacy">privacy notice</a> names a contact you can ask for your data.</p>
+                <p class="hint">First you confirm with {{ provider }}, then the download is ready here.</p>
             {% endif %}
         </div>
-        {% if email_exports_enabled %}
-            <form method="post" action="/account/privacy/data-export/request">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <button type="submit" class="btn btn-gold"{% if pending_export_count %} disabled{% endif %}>Request export</button>
-            </form>
-        {% endif %}
+        <form method="post" action="/account/privacy/data-export/{{ "download" if data_export_ready else "request" }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-gold">{{ "Download ZIP file" if data_export_ready else "Get my data" }}</button>
+        </form>
     </div>
-    {% if data_export_requests %}
-        <table class="list">
-            <thead>
-            <tr>
-                <th scope="col" class="wide-only">ID</th>
-                <th scope="col">Requested (UTC)</th>
-                <th scope="col">Status</th>
-                <th scope="col" class="wide-only">Finished (UTC)</th>
-                <th scope="col" class="wide-only">Result</th>
-            </tr>
-            </thead>
-            <tbody>
-            {% for row in data_export_requests %}
-                {% set day, _, time = (row.created_at|day_time).partition(", ") %}
-                {% set finished = (row.completed_at or row.failed_at)|day_time %}
-                {% set result = row.size_bytes|file_size if row.size_bytes else row.delivery_error %}
-                <tr>
-                    <td class="wide-only muted">{{ row.id }}</td>
-                    <th scope="row">
-                        <span class="wide-only">{{ day }}, {{ time }}</span>
-                        <span class="narrow-only nowrap">{{ day }}<span class="sub">{{ time }}, No. {{ row.id }}</span></span>
-                    </th>
-                    <td>
-                        {{ export_chip(row.status|lower) }}
-                        <span class="narrow-only">
-                            {% if result %}<span class="sub">{{ result }}</span>{% endif %}
-                            {% if finished %}<span class="sub">{{ finished }}</span>{% endif %}
-                        </span>
-                    </td>
-                    <td class="wide-only nowrap">{{ finished or "-" }}</td>
-                    <td class="wide-only">{{ result or "-" }}</td>
-                </tr>
-            {% endfor %}
-            </tbody>
-        </table>
-        {% if data_export_requests|length >= 10 %}<p class="list-end">These are your 10 newest requests.</p>{% endif %}
-    {% endif %}
 </section>
 
 <section class="card" aria-labelledby="delete-title">
@@ -103,15 +56,12 @@
             <h3>Your account</h3>
             <dl class="fate">
                 <dt>Deleted</dt>
-                <dd>Your uploads and cases as above, and your account with its sign-ins, sessions, export requests and activity.{% if current_user.is_admin == 1 %} Training runs you started go too, with their bundles.{% endif %}</dd>
+                <dd>Your uploads and cases as above, and your account with its sign-ins, sessions and activity.{% if current_user.is_admin == 1 %} Training runs you started go too, with their bundles.{% endif %}</dd>
                 <dt>Kept</dt>
                 <dd>The client IDs, no longer linked to you. The mod can go on uploading.</dd>
-                {% if pending_export_count or current_user.is_admin == 1 %}
+                {% if current_user.is_admin == 1 %}
                     <dt>Note</dt>
-                    <dd>
-                        {% if pending_export_count %}This has to wait until your export is finished.{% endif %}
-                        {% if current_user.is_admin == 1 %}The last admin account cannot be deleted.{% endif %}
-                    </dd>
+                    <dd>The last admin account cannot be deleted.</dd>
                 {% endif %}
             </dl>
         </div>

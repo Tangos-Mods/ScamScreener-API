@@ -97,10 +97,6 @@ def _request_originates_from_internal_network(request: Request, trusted_proxies:
     return _is_internal_network_ip(source_ip)
 
 
-def _normalize_user_agent_for_binding(value: str) -> str:
-    return (value or "").strip().lower()[:180]
-
-
 def _authorization_bearer_token(value: str) -> str:
     normalized = (value or "").strip()
     if not normalized:
@@ -134,33 +130,6 @@ def _format_day_time(value: Any) -> str:
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone(timezone.utc)
     return f"{parsed.day} {parsed:%b %Y, %H:%M}"
-
-
-def _format_device_name(value: Any) -> str:
-    """Friendly name for a user agent, e.g. "Firefox on Windows". Edge and Chrome also claim to be Safari, so the order matters."""
-    agent = str(value or "")
-    browsers = {
-        "Edg": "Edge",
-        "OPR": "Opera",
-        "SamsungBrowser": "Samsung Internet",
-        "Firefox": "Firefox",
-        "FxiOS": "Firefox",
-        "Chrome": "Chrome",
-        "CriOS": "Chrome",
-        "Safari": "Safari",
-    }
-    systems = {
-        "Android": "Android",
-        "iPhone": "iPhone",
-        "iPad": "iPad",
-        "Windows": "Windows",
-        "Mac OS X": "Mac",
-        "CrOS": "ChromeOS",
-        "Linux": "Linux",
-    }
-    browser = next((name for mark, name in browsers.items() if mark in agent), "")
-    system = next((name for mark, name in systems.items() if mark in agent), "")
-    return " on ".join(filter(None, [browser, system])) or "Unknown device"
 
 
 def _format_file_size(value: Any) -> str:

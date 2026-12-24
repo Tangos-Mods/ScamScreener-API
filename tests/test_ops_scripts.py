@@ -170,15 +170,15 @@ def test_scripts_read_the_env_file_like_docker_compose(tmp_path: Path, line_end:
     assert compose_ops.read_env_value(env_file, "MISSING") == ""
 
 
-def test_preflight_accepts_the_shipped_mail_defaults(tmp_path: Path) -> None:
-    """.env.example sets the SMTP port and leaves the host empty, which means no mail."""
+def test_preflight_needs_the_number_of_the_admin(tmp_path: Path) -> None:
+    """The hub would refuse to start without it, so say so while the old release is still running."""
     env_file = tmp_path / "test.env"
     env_file.write_text(
         (_ROOT / ".env.example").read_text(encoding="utf-8")
-        + "TRAINING_HUB_ADMIN_USERNAMES=admin\n"
+        + "TRAINING_HUB_ADMIN_SUBJECTS=1001, 1002\n"
         + "TRAINING_HUB_GITHUB_OAUTH_CLIENT_ID=id\n"
         + "TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET=secret\n"
-        + "TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS=admin\n",
+        + "TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS=*\n",
         encoding="utf-8",
     )
     bin_dir = tmp_path / "bin"
@@ -198,9 +198,18 @@ def test_preflight_accepts_the_shipped_mail_defaults(tmp_path: Path) -> None:
     result = _preflight()
     assert result.returncode == 0, result.stderr
 
+    for wrong in ("", "admin", ",", "1001 1002"):
+        with env_file.open("a", encoding="utf-8") as handle:
+            handle.write(f"TRAINING_HUB_ADMIN_SUBJECTS={wrong}\n")
+        result = _preflight()
+        assert result.returncode == 1
+        assert "TRAINING_HUB_ADMIN_SUBJECTS" in result.stderr
+
     with env_file.open("a", encoding="utf-8") as handle:
-        handle.write("TRAINING_HUB_SMTP_USERNAME=mailer\n")
-    assert _preflight().returncode == 1
+        handle.write("TRAINING_HUB_ADMIN_SUBJECTS=1001\nTRAINING_HUB_RETENTION_AUTO_ENABLED=false\n")
+    result = _preflight()
+    assert result.returncode == 1
+    assert "TRAINING_HUB_RETENTION_AUTO_ENABLED" in result.stderr
 
 
 def test_auth_probe_asks_like_a_visitor_behind_the_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -438,7 +447,6 @@ def test_containers_only_get_the_secrets_they_use() -> None:
         "TRAINING_HUB_SECRET_KEY",
         "TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET",
         "TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET",
-        "TRAINING_HUB_SMTP_PASSWORD",
     }
     secrets = hub_secrets | {
         "MARKETGUARD_HYPIXEL_API_KEY",

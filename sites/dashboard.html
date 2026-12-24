@@ -70,10 +70,8 @@
         <ul class="facts">
             <li><a href="/account/security">Linked sign-ins<strong>{{ linked_external_identities|map(attribute="provider_label")|unique|join(", ") or "None" }}</strong>{{ ui.icon("next") }}</a></li>
             <li><a href="/account/clients">Linked clients<strong>{{ linked_client_identity_count }}</strong>{{ ui.icon("next") }}</a></li>
-            <li><a href="/account/privacy">Data exports<strong>{{ data_export_requests|length }}</strong>{{ ui.icon("next") }}</a></li>
-            <li><a href="/account/privacy">Pending exports<strong>{{ pending_export_count }}</strong>{{ ui.icon("next") }}</a></li>
+            <li><a href="/account/privacy">Download or delete your data{{ ui.icon("next") }}</a></li>
         </ul>
-        {% if email_exports_enabled %}<p>Data exports reach you by email as a ZIP file.</p>{% endif %}
     </section>
 </div>
 {% endblock %}

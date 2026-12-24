@@ -14,9 +14,12 @@ from fastapi.testclient import TestClient
 
 from app.training_hub.config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME
 from app.training_hub.core import external_auth
-from app.training_hub.core.access_policies import ACCESS_POLICY_DISABLE_LOGIN_NON_ADMIN, _set_access_policy
+from app.training_hub.core.access_policies import (
+    ACCESS_POLICY_DISABLE_LOGIN_NON_ADMIN,
+    ACCESS_POLICY_DISABLE_SIGNUP,
+    _set_access_policy,
+)
 from app.training_hub.core.external_auth import ExternalAuthProfile, _upsert_external_identity_user
-from app.training_hub.core.mfa import _create_auth_flow, _load_auth_flow
 
 from tests.training_hub_support import Hub, csrf_token, hub  # noqa: F401
 
@@ -30,20 +33,12 @@ class Provider:
 
     def __init__(self) -> None:
         self.github = {"id": 1001, "login": "Owner", "name": "Owner"}
-        self.github_emails: list[dict[str, Any]] = [{"email": "owner@example.com", "verified": True, "primary": True}]
-        self.authelia: dict[str, Any] = {
-            "sub": "sub-owner",
-            "preferred_username": "owner",
-            "name": "Owner",
-            "email": "owner@example.com",
-            "email_verified": True,
-        }
+        self.authelia: dict[str, Any] = {"sub": "sub-owner", "preferred_username": "owner", "name": "Owner"}
         self.discovery_requests = 0
         self.unavailable = False
 
     def person(self, name: str, number: int) -> None:
         self.github = {"id": number, "login": name, "name": name}
-        self.github_emails = [{"email": f"{name.lower()}@example.com", "verified": True, "primary": True}]
 
     def get_json(self, url: str, *, headers: dict[str, str] | None = None) -> Any:
         if url.endswith("/.well-known/openid-configuration"):
@@ -58,7 +53,6 @@ class Provider:
             }
         return {
             "https://api.github.com/user": self.github,
-            "https://api.github.com/user/emails": self.github_emails,
             f"{ISSUER}/userinfo": self.authelia,
         }[url]
 
@@ -119,6 +113,12 @@ def audit_actions(hub: Hub) -> list[str]:
     return [row["action"] for row in hub.rows("SELECT action FROM audit_logs ORDER BY id")]
 
 
+def set_signup(hub: Hub, *, open_to_all: bool) -> None:
+    _set_access_policy(
+        hub.settings.database_path, policy_key=ACCESS_POLICY_DISABLE_SIGNUP, enabled=not open_to_all, actor_user_id=None
+    )
+
+
 def test_first_sign_in_creates_the_account_and_a_session(hub: Hub, provider: Provider) -> None:
     client = TestClient(hub.create_app())
     response = sign_in(client)
@@ -127,10 +127,58 @@ def test_first_sign_in_creates_the_account_and_a_session(hub: Hub, provider: Pro
     assert next_page(response) == "/dashboard"
     assert "samesite=strict" in response.headers["set-cookie"].lower()
     assert client.get("/dashboard", follow_redirects=False).status_code == 200
-    assert hub.rows("SELECT username, email, is_admin FROM users") == [
-        {"username": "owner", "email": "owner@example.com", "is_admin": 1}
-    ]
     assert audit_actions(hub) == ["auth.external.login.success"]
+
+
+def test_an_account_consists_of_the_number_and_the_name(hub: Hub, provider: Provider) -> None:
+    provider.github |= {"email": "owner@example.com", "bio": "secret bio", "avatar_url": "https://avatars.example/1"}
+    client = TestClient(hub.create_app(), headers={"User-Agent": "Secret Browser"})
+    target = client.get("/auth/external/github", follow_redirects=False).headers["location"]
+    asked = parse_qs(urlsplit(target).query)
+    # Without a scope GitHub only shows the public profile, and the consent page asks for nothing more.
+    assert "scope" not in asked
+    finish(client, asked["state"][0])
+
+    (user,) = hub.rows("SELECT * FROM users")
+    assert {key: value for key, value in user.items() if value} == {
+        "id": user["id"], "created_at": user["created_at"], "username": "owner", "is_admin": 1
+    }
+    (identity,) = hub.rows("SELECT * FROM external_identities")
+    assert (identity["subject"], identity["username"]) == ("1001", "owner")
+    stored = {table: str(hub.rows(f"SELECT * FROM {table}")) for table in ("external_identities", "sessions", "external_auth_states")}
+    for table, content in stored.items():
+        assert not re.search("example|secret|testclient", content, re.I), table
+
+
+def test_everybody_with_a_github_account_gets_in_once_signup_is_open(hub: Hub, provider: Provider) -> None:
+    boss = hub.add_user("boss", admin=True)
+    app = hub.with_settings(github_oauth_allowed_logins=("*",)).create_app()
+    assert "Use your GitHub account to sign in." in TestClient(app).get("/login").text
+    provider.person("somebody", 2002)
+    # Nobody has touched the switch yet.
+    assert login_error(sign_in(TestClient(app))) == "New accounts cannot be created at the moment."
+    admin = TestClient(app)
+    hub.login(admin, boss)
+    assert 'name="enabled" value="0"' in admin.get("/admin/users").text
+
+    set_signup(hub, open_to_all=True)
+    assert next_page(sign_in(TestClient(app))) == "/dashboard"
+    assert hub.rows("SELECT username, is_admin FROM users ORDER BY id") == [
+        {"username": "boss", "is_admin": 1},
+        {"username": "somebody", "is_admin": 0},
+    ]
+
+    set_signup(hub, open_to_all=False)
+    assert next_page(sign_in(TestClient(app))) == "/dashboard"
+    provider.person("late", 3003)
+    assert login_error(sign_in(TestClient(app))) == "New accounts cannot be created at the moment."
+    assert hub.scalar("SELECT COUNT(*) FROM users") == 2
+
+
+def test_open_github_does_not_open_authelia(hub: Hub, provider: Provider) -> None:
+    client = TestClient(with_authelia(hub, github_oauth_allowed_logins=("*",)).create_app())
+    provider.authelia["preferred_username"] = "guest"
+    assert login_error(sign_in(client, "authelia")) == "This Authelia account is not allowed to sign in."
 
 
 def test_cancelled_sign_in_says_so(hub: Hub, provider: Provider) -> None:
@@ -224,7 +272,7 @@ def test_failed_sign_ins_are_recorded_and_the_overview_warns_about_many(hub: Hub
             "action": "auth.login.failed",
             "actor_user_id": None,
             "target_type": "user",
-            "details": "Refused GitHub sign-in subject=2002: This GitHub account is not allowed to sign in.",
+            "details": "Refused GitHub sign-in: This GitHub account is not allowed to sign in.",
             "source_ip": "testclient",
         }
     ]
@@ -254,7 +302,7 @@ def test_blocked_members_read_who_can_sign_in(hub: Hub, provider: Provider) -> N
 def test_closed_signup_keeps_new_people_out(hub: Hub, provider: Provider, setting: str) -> None:
     hub.add_user("member")
     if setting == "switch":
-        _set_access_policy(hub.settings.database_path, policy_key="disable_signup", enabled=True, actor_user_id=None)
+        set_signup(hub, open_to_all=False)
         site = hub.with_settings(github_oauth_allowed_logins=("owner", "member", "newcomer"))
     else:
         site = hub.with_settings(github_oauth_allowed_logins=("owner", "member", "newcomer"), registration_mode=setting)
@@ -292,82 +340,69 @@ def test_disabled_login_ends_sessions_and_creates_no_accounts(hub: Hub, provider
     assert owner.get("/dashboard", follow_redirects=False).status_code == 200
 
     visitor = TestClient(app)
-    last_login = hub.scalar("SELECT last_login_at FROM users WHERE id = ?", (member_id,))
     provider.github = {"id": "subject-member", "login": "member"}
     assert login_error(sign_in(visitor)) == "Only admins can sign in at the moment."
-    assert hub.scalar("SELECT last_login_at FROM users WHERE id = ?", (member_id,)) == last_login
     provider.person("newcomer", 3003)
     assert login_error(sign_in(visitor)) == "Only admins can sign in at the moment."
     assert hub.scalar("SELECT COUNT(*) FROM users") == 2
 
 
-def test_only_named_people_become_admin(hub: Hub, provider: Provider) -> None:
-    site = hub.with_settings(github_oauth_allowed_subjects=("5005", "5006", "5007"), admin_usernames={"ow-ner", "owner"})
-    app = site.create_app()
-    people = [
-        ("first", "first@example.com"),  # the first account of all
-        ("ow.ner", "second@example.com"),  # becomes "ow-ner" locally
-        ("x", "owner@example.com"),  # too short, so the local name comes from the address
-    ]
-    for number, (name, email) in enumerate(people, start=5005):
-        provider.github = {"id": number, "login": name}
-        provider.github_emails = [{"email": email, "verified": True, "primary": True}]
-        assert next_page(sign_in(TestClient(app))) == "/dashboard"
+def test_the_admin_is_recognised_by_the_number_and_not_by_the_name(hub: Hub, provider: Provider) -> None:
+    set_signup(hub, open_to_all=True)
+    app = hub.with_settings(github_oauth_allowed_logins=("*",)).create_app()
+    provider.person("owner", 6006)  # Took the name after the admin had renamed the account.
+    assert next_page(sign_in(TestClient(app))) == "/dashboard"
+    provider.person("renamed", 1001)
+    assert next_page(sign_in(TestClient(app))) == "/dashboard"
+    provider.person("owner", 6006)
+    assert next_page(sign_in(TestClient(app))) == "/dashboard"
+
     assert hub.rows("SELECT username, is_admin FROM users ORDER BY id") == [
-        {"username": "first", "is_admin": 0},
-        {"username": "ow-ner", "is_admin": 0},
         {"username": "owner", "is_admin": 0},
+        {"username": "renamed", "is_admin": 1},
     ]
 
 
 def test_a_corrected_admin_setting_reaches_an_account_while_there_is_no_admin(
     hub: Hub, provider: Provider, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def _sign_in_with(admin_names: set[str]) -> int:
-        site = hub.with_settings(github_oauth_allowed_logins=("owner", "friend"), admin_usernames=admin_names)
+    def _sign_in_with(admin_subjects: set[str]) -> int:
+        site = hub.with_settings(github_oauth_allowed_logins=("owner", "friend"), admin_subjects=admin_subjects)
         with TestClient(site.create_app()) as client:
             assert next_page(sign_in(client)) == "/dashboard"
-        return int(hub.scalar("SELECT is_admin FROM users WHERE email = ?", (provider.github_emails[0]["email"],)))
+        return int(hub.scalar("SELECT is_admin FROM users WHERE username = ?", (provider.github["login"].lower(),)))
 
-    assert _sign_in_with({"ownre"}) == 0
+    assert _sign_in_with({"1010"}) == 0
     assert "has no admin" not in caplog.text
-    assert _sign_in_with({"ownre"}) == 0
+    assert _sign_in_with({"1010"}) == 0
     assert "has no admin" in caplog.text
 
-    assert _sign_in_with({"owner"}) == 1
+    assert _sign_in_with({"1001"}) == 1
 
     provider.person("friend", 2002)
-    assert _sign_in_with({"owner"}) == 0
-    assert _sign_in_with({"owner", "friend"}) == 0  # The admin decides from now on.
+    assert _sign_in_with({"1001"}) == 0
+    assert _sign_in_with({"1001", "2002"}) == 0  # The admin decides from now on.
+
+    # An admin of an older release who never linked a sign-in cannot get in, so the hub would have none.
+    hub.execute("DELETE FROM external_identities WHERE username = 'owner'")
+    assert _sign_in_with({"1001", "2002"}) == 1
 
 
-@pytest.mark.parametrize("members_can_sign_in", [True, False])
-def test_named_person_becomes_admin_with_an_account_that_was_not_linked_yet(
-    hub: Hub, provider: Provider, members_can_sign_in: bool
-) -> None:
-    hub.execute(
-        """
-        INSERT INTO users (created_at, username, email, password_hash, is_admin, mfa_enabled)
-        VALUES ('2026-01-01T00:00:00Z', 'old-name', 'owner@example.com', 'unused', 0, 0)
-        """
-    )
-    _set_access_policy(
-        hub.settings.database_path,
-        policy_key="disable_login_non_admin",
-        enabled=not members_can_sign_in,
-        actor_user_id=None,
-    )
-    site = hub.with_settings(github_oauth_allowed_logins=("owner",), admin_usernames={"owner"})
+def test_sign_ins_leave_no_time_with_the_account(hub: Hub, provider: Provider) -> None:
+    app = hub.with_settings(github_oauth_allowed_logins=("owner",)).create_app()
+    sign_in(TestClient(app))
+    hub.execute("UPDATE external_identities SET created_at = '2026-01-01', updated_at = '2026-01-01'")
+    before = hub.rows("SELECT * FROM users") + hub.rows("SELECT * FROM external_identities")
 
-    assert next_page(sign_in(TestClient(site.create_app()))) == "/dashboard"
+    assert next_page(sign_in(TestClient(app))) == "/dashboard"
 
-    assert hub.rows("SELECT username, is_admin FROM users") == [{"username": "old-name", "is_admin": 1}]
+    assert hub.rows("SELECT * FROM users") + hub.rows("SELECT * FROM external_identities") == before
 
 
 def test_parallel_first_sign_ins_create_one_admin(hub: Hub) -> None:
-    settings = hub.with_settings(admin_usernames=set()).settings
+    settings = hub.with_settings(admin_subjects=set()).settings
     profiles = [
-        ExternalAuthProfile("github", "https://github.com", str(i // 2), f"u{i // 2}@example.com", f"user{i // 2}", "")
+        ExternalAuthProfile("github", "https://github.com", str(i // 2), f"user{i // 2}")
         for i in range(8)
     ]
     with ThreadPoolExecutor(8) as pool:
@@ -379,60 +414,56 @@ def test_parallel_first_sign_ins_create_one_admin(hub: Hub) -> None:
 
 def test_account_created_by_another_process_is_used(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
     """The lock only covers one process. The unique index covers the rest."""
-    profile = ExternalAuthProfile("github", "https://github.com", "1001", "owner@example.com", "owner", "Owner")
-    original = external_auth._hash_password
+    profile = ExternalAuthProfile("github", "https://github.com", "1001", "owner")
+    original = external_auth._should_be_admin
 
-    def _hash_password(password: str) -> str:
-        monkeypatch.setattr(external_auth, "_hash_password", original)
+    def _should_be_admin(*args: Any) -> bool:
+        monkeypatch.setattr(external_auth, "_should_be_admin", original)
         external_auth._sign_in_external_identity(hub.settings, profile)
-        return original(password)
+        return original(*args)
 
     if hub.driver == "sqlite":
         # SQLite would let the second writer wait for the first one.
         hub.execute("PRAGMA journal_mode=WAL")
-    monkeypatch.setattr(external_auth, "_hash_password", _hash_password)
+    monkeypatch.setattr(external_auth, "_should_be_admin", _should_be_admin)
     assert _upsert_external_identity_user(hub.settings, profile)["ok"]
     assert hub.scalar("SELECT COUNT(*) FROM users") == 1
     assert hub.scalar("SELECT COUNT(*) FROM external_identities") == 1
 
 
-@pytest.mark.parametrize(
-    ("subject", "email"),
-    [("SUB-OWNER", "other@example.com"), ("sub-öwner", "other@example.com"), ("sub-2", "ówner@example.com")],
-)
-def test_similar_identity_does_not_open_another_account(hub: Hub, provider: Provider, subject: str, email: str) -> None:
+@pytest.mark.parametrize("subject", ["SUB-OWNER", "sub-öwner"])
+def test_similar_identity_does_not_open_another_account(hub: Hub, provider: Provider, subject: str) -> None:
     owner = hub.add_user("owner", admin=True)
     hub.execute(
         "UPDATE external_identities SET provider = 'authelia', issuer = ?, subject = 'sub-owner' WHERE user_id = ?",
         (ISSUER, owner),
     )
     client = TestClient(with_authelia(hub, authelia_oidc_allowed_subjects=(subject,)).create_app())
-    provider.authelia = {"sub": subject, "preferred_username": "guest", "email": email, "email_verified": True}
+    provider.authelia = {"sub": subject, "preferred_username": "guest"}
     response = sign_in(client, "authelia")
     if hub.driver == "mariadb":
         assert login_error(response) == "This identity is too similar to one that belongs to another account."
         assert hub.scalar("SELECT COUNT(*) FROM users") == 1
     else:
         assert next_page(response) == "/dashboard"
-        assert hub.scalar("SELECT is_admin FROM users WHERE email = ?", (email,)) == 0
+        assert hub.scalar("SELECT is_admin FROM users WHERE username = 'guest'") == 0
     assert hub.scalar("SELECT COUNT(*) FROM external_identities WHERE user_id = ?", (owner,)) == 1
 
 
-def test_unverified_address_does_not_open_an_existing_account(hub: Hub, provider: Provider) -> None:
-    hub.add_user("owner", admin=True)
+def test_the_same_name_at_another_provider_is_another_person(hub: Hub, provider: Provider) -> None:
+    owner = hub.add_user("owner", admin=True)
     client = TestClient(with_authelia(hub).create_app())
-    provider.authelia["email_verified"] = False
-    assert login_error(sign_in(client, "authelia")) == (
-        "The external identity did not provide a verified email address for first sign-in."
-    )
-    provider.authelia["email_verified"] = True
     assert next_page(sign_in(client, "authelia")) == "/dashboard"
-    assert "Linked this identity to the existing account." in hub.scalar("SELECT MAX(details) FROM audit_logs WHERE action = 'auth.external.login.success'")
+    assert hub.scalar("SELECT COUNT(*) FROM external_identities WHERE user_id = ?", (owner,)) == 1
+    assert hub.rows("SELECT username, is_admin FROM users ORDER BY id") == [
+        {"username": "owner", "is_admin": 1},
+        {"username": "owner-1", "is_admin": 0},
+    ]
 
 
 def test_display_name_is_no_user_name(hub: Hub, provider: Provider) -> None:
     client = TestClient(with_authelia(hub).create_app())
-    provider.authelia = {"sub": "sub-9", "name": "owner", "email": "guest@example.com", "email_verified": True}
+    provider.authelia = {"sub": "sub-9", "name": "owner"}
     assert login_error(sign_in(client, "authelia")) == "This Authelia account is not allowed to sign in."
 
 
@@ -441,51 +472,29 @@ def test_released_user_name_does_not_pass_on_the_permission(hub: Hub, provider: 
     assert next_page(sign_in(client)) == "/dashboard"
 
     provider.person("owner", 6006)
-    provider.github_emails = [{"email": "someone@example.com", "verified": True, "primary": True}]
     assert login_error(sign_in(TestClient(hub.create_app()))) == "This GitHub account is not allowed to sign in."
     assert hub.scalar("SELECT COUNT(*) FROM users") == 1
     allowed_by_id = TestClient(hub.with_settings(github_oauth_allowed_subjects=("6006",)).create_app())
     assert next_page(sign_in(allowed_by_id)) == "/dashboard"
 
 
-def test_admin_name_of_somebody_else_makes_nobody_admin(hub: Hub, provider: Provider) -> None:
-    site = hub.with_settings(github_oauth_allowed_subjects=("1001", "6006"))
-    app = site.create_app()
-    assert next_page(sign_in(TestClient(app))) == "/dashboard"
-    provider.github = {"id": 1001, "login": "renamed"}
-    assert next_page(sign_in(TestClient(app))) == "/dashboard"
-
-    provider.person("owner", 6006)
-    provider.github_emails = [{"email": "someone@example.com", "verified": True, "primary": True}]
-    assert next_page(sign_in(TestClient(app))) == "/dashboard"
-    assert hub.rows("SELECT username, email, is_admin FROM users ORDER BY id") == [
-        {"username": "owner", "email": "owner@example.com", "is_admin": 1},
-        {"username": "owner-1", "email": "someone@example.com", "is_admin": 0},
-    ]
-
-
 def test_first_admin_does_not_need_a_free_name(hub: Hub, provider: Provider) -> None:
     hub.add_user("owner")
-    provider.github_emails = [{"email": "boss@example.com", "verified": True, "primary": True}]
     site = hub.with_settings(github_oauth_allowed_subjects=("1001",))
     assert next_page(sign_in(TestClient(site.create_app()))) == "/dashboard"
-    assert hub.scalar("SELECT is_admin FROM users WHERE email = 'boss@example.com'") == 1
+    assert hub.scalar("SELECT is_admin FROM users WHERE username = 'owner-1'") == 1
 
 
-def test_admin_name_can_be_too_short_for_a_local_name(hub: Hub, provider: Provider) -> None:
-    provider.person("ab", 1001)
-    site = hub.with_settings(github_oauth_allowed_logins=("ab",), admin_usernames={"ab"})
-    assert next_page(sign_in(TestClient(site.create_app()))) == "/dashboard"
-    assert hub.scalar("SELECT is_admin FROM users") == 1
-
-
-def test_people_get_in_again_after_authelia_lost_its_storage(hub: Hub, provider: Provider) -> None:
-    app = with_authelia(hub).create_app()
-    assert next_page(sign_in(TestClient(app), "authelia")) == "/dashboard"
-
-    provider.authelia["sub"] = "sub-from-the-new-storage"
-    assert next_page(sign_in(TestClient(app), "authelia")) == "/dashboard"
-    assert hub.scalar("SELECT COUNT(*) FROM users") == 1
+def test_people_with_similar_or_very_short_names_get_an_account_each(hub: Hub, provider: Provider) -> None:
+    set_signup(hub, open_to_all=True)
+    app = hub.with_settings(github_oauth_allowed_logins=("*",)).create_app()
+    for number, name in enumerate(["n" * 39, "n" * 38, "ab", "cd"], start=2002):
+        provider.person(name, number)
+        for _ in range(2):
+            assert next_page(sign_in(TestClient(app))) == "/dashboard"
+    assert [row["username"] for row in hub.rows("SELECT username FROM users ORDER BY id")] == [
+        "n" * 32, "n" * 24 + "-1", "github-user", "github-user-1"
+    ]
 
 
 def test_long_user_name_is_shortened(hub: Hub, provider: Provider) -> None:
@@ -504,7 +513,7 @@ def test_sessions_end_when_the_allowlist_no_longer_covers_the_account(hub: Hub) 
         clients[user_id] = TestClient(hub.create_app())
         hub.login(clients[user_id], user_id)
 
-    with TestClient(hub.with_settings(github_oauth_allowed_logins=("owner", "member")).create_app()):
+    with TestClient(hub.with_settings(github_oauth_allowed_logins=("*",)).create_app()):
         pass
     active = "SELECT user_id FROM sessions WHERE revoked_at IS NULL ORDER BY user_id"
     assert [row["user_id"] for row in hub.rows(active)] == [owner, member]
@@ -589,16 +598,6 @@ def test_logout_works_after_the_session_expired(hub: Hub) -> None:
     assert response.headers["location"] == "/login?notice=Signed+out"
 
 
-@pytest.mark.parametrize("agent", ["another browser", ""])
-def test_session_is_bound_to_the_browser(hub: Hub, agent: str) -> None:
-    client = TestClient(hub.with_settings(session_bind_user_agent=True).create_app())
-    hub.login(client, hub.add_user("owner"), user_agent="Firefox")
-    assert client.get("/dashboard", headers={"User-Agent": "Firefox"}, follow_redirects=False).status_code == 200
-    response = client.get("/dashboard", headers={"User-Agent": agent}, follow_redirects=False)
-    assert response.headers["location"] == "/login"
-    assert hub.scalar("SELECT revoke_reason FROM sessions") == "session-ua-mismatch"
-
-
 def test_stored_token_hashes_are_keyed(hub: Hub) -> None:
     """Somebody who can write to the database, but does not know the secret key, cannot create a session."""
     import hashlib
@@ -647,6 +646,46 @@ def test_confirmed_action_runs_once(hub: Hub, provider: Provider) -> None:
     assert audit_actions(hub).count("account.data.purged") == 1
     # Confirming an action is no way to renew a session.
     assert hub.scalar("SELECT COUNT(*) FROM sessions") == sessions
+
+
+def test_confirmed_download_works_once_and_only_in_this_browser(hub: Hub, provider: Provider) -> None:
+    set_signup(hub, open_to_all=True)
+    app = hub.with_settings(github_oauth_allowed_logins=("*",)).create_app()
+    client, other_browser, somebody = TestClient(app), TestClient(app), TestClient(app)
+    sign_in(client)
+    sign_in(other_browser)
+    provider.person("somebody", 2002)
+    sign_in(somebody)
+    provider.person("owner", 1001)
+
+    def _post(browser: TestClient, action: str):
+        return browser.post(
+            f"/account/privacy/data-export/{action}",
+            data={"csrf_token": csrf_token(browser)},
+            headers=SAME_ORIGIN,
+            follow_redirects=False,
+        )
+
+    refused = "This download is no longer available. Please confirm it again."
+    assert refused in client.get(_post(client, "download").headers["location"]).text
+
+    assert _post(client, "request").headers["location"] == "/account/confirm"
+    client.get(next_page(finish(client, begin_confirmation(client))))
+    assert "Download ZIP file" in client.get("/account/privacy").text
+    assert "Download ZIP file" not in other_browser.get("/account/privacy").text
+    assert refused in other_browser.get(_post(other_browser, "download").headers["location"]).text
+    # The cookie alone does not help another account.
+    somebody.cookies.set("training_hub_data_export", client.cookies["training_hub_data_export"])
+    assert "Download ZIP file" not in somebody.get("/account/privacy").text
+    assert refused in somebody.get(_post(somebody, "download").headers["location"]).text
+
+    archive = _post(client, "download")
+    assert archive.headers["content-type"] == "application/zip"
+    assert archive.headers["content-disposition"].startswith("attachment;")
+    assert "no-store" in archive.headers["cache-control"]
+    assert archive.content[:2] == b"PK"
+    assert refused in client.get(_post(client, "download").headers["location"]).text
+    assert audit_actions(hub).count("account.data_export.downloaded") == 1
 
 
 def test_cancelled_confirmation_changes_nothing_and_can_be_tried_again(hub: Hub, provider: Provider) -> None:
@@ -706,16 +745,6 @@ def test_sign_in_link_cannot_confirm_an_action(hub: Hub, provider: Provider) -> 
         finish(visitor, begin(visitor, next_path=target))
         visitor.cookies.clear()
     assert hub.scalar("SELECT consumed_at FROM auth_flow_tokens WHERE id = ?", (flow_id,)) is None
-
-
-def test_confirmation_survives_a_new_address(hub: Hub) -> None:
-    user_id = hub.add_user("owner")
-    options = {"flow_type": "account-confirm", "source_ip": "192.0.2.1", "user_agent": "Firefox"}
-    flow = _create_auth_flow(hub.settings, user_id=user_id, payload={}, ttl_minutes=5, **options)
-    moved = {**options, "source_ip": "192.0.2.2"}
-    assert _load_auth_flow(hub.settings, token=flow["token"], **moved)["ok"]
-    bound = hub.with_settings(session_bind_ip=True).settings
-    assert not _load_auth_flow(bound, token=flow["token"], **moved)["ok"]
 
 
 @pytest.mark.parametrize("expired", [["auth_flow_tokens"], ["auth_flow_tokens", "external_auth_states"]])

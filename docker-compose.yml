@@ -4,7 +4,6 @@ x-without-hub-secrets: &without-hub-secrets
   TRAINING_HUB_SECRET_KEY: ""
   TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET: ""
   TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET: ""
-  TRAINING_HUB_SMTP_PASSWORD: ""
 
 x-without-secrets: &without-secrets
   <<: *without-hub-secrets

@@ -21,6 +21,7 @@ from starlette.requests import Request
 from app.training_hub.core import scrub_matching, training_data, upload_workflow
 from app.training_hub.core.common import _address_group, _request_client_ip
 from app.training_hub.core.content_scrubbing import _create_content_scrub_rule
+from app.training_hub.core.recovery import _run_retention_cleanup
 from app.training_hub.http import live_api_metrics, persistent_api_metrics
 from app.training_hub.http.body_limit import RequestBodyLimitMiddleware
 from app.training_hub.http.live_api_metrics import LiveApiRequestMetrics
@@ -340,6 +341,13 @@ def test_one_address_cannot_fill_the_storage_with_new_client_ids(hub: Hub) -> No
     # Most IPv6 lines have a whole /56 network, and every address in it can be used.
     assert [_send(index, f"2001:db8:0:1{index}::1") for index in range(10, 13)] == ["accepted", "accepted", refused]
     assert _send(14, "2001:db8:0:210::1") == "accepted"
+
+
+def test_cleaning_up_addresses_does_not_reset_the_daily_limit(hub: Hub) -> None:
+    limited = hub.with_settings(max_uploads_per_day_per_ip=1, retention_ip_days=1)
+    assert _accept(limited, "client-1", encode_cases(case_payload("case-1"))) == "accepted"
+    _run_retention_cleanup(limited.settings)
+    assert _accept(limited, "client-2", encode_cases(case_payload("case-2"))) == "Daily upload count limit reached for your IP."
 
 
 def test_quotas_count_what_is_stored(hub: Hub) -> None:

@@ -11,13 +11,15 @@ def _init_database_sqlite(database_path: Path | str) -> None:
         connection.execute("PRAGMA journal_mode = WAL")
         # All or nothing, and one process at a time.
         connection.execute("BEGIN IMMEDIATE")
+        # Only older releases fill email, password_hash, last_login_at, remote_addr and the second factor and lockout
+        # columns, and the address and agent of a sign-in. They stay empty here, see storage_migrations.
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at TEXT NOT NULL,
                 username TEXT NOT NULL UNIQUE,
-                email TEXT NOT NULL UNIQUE,
+                email TEXT UNIQUE,
                 password_hash TEXT NOT NULL,
                 is_admin INTEGER NOT NULL DEFAULT 0,
                 mfa_enabled INTEGER NOT NULL DEFAULT 0,
@@ -196,38 +198,6 @@ def _init_database_sqlite(database_path: Path | str) -> None:
         )
         connection.execute(
             """
-            CREATE TABLE IF NOT EXISTS password_reset_tokens (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                user_id INTEGER NOT NULL,
-                token_sha256 TEXT NOT NULL UNIQUE,
-                expires_at TEXT NOT NULL,
-                consumed_at TEXT,
-                source_ip TEXT NOT NULL DEFAULT '',
-                user_agent TEXT NOT NULL DEFAULT '',
-                FOREIGN KEY (user_id) REFERENCES users(id)
-            )
-            """
-        )
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS admin_mfa_challenges (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                user_id INTEGER NOT NULL,
-                token_sha256 TEXT NOT NULL UNIQUE,
-                code_sha256 TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                consumed_at TEXT,
-                failed_attempts INTEGER NOT NULL DEFAULT 0,
-                source_ip TEXT NOT NULL DEFAULT '',
-                user_agent TEXT NOT NULL DEFAULT '',
-                FOREIGN KEY (user_id) REFERENCES users(id)
-            )
-            """
-        )
-        connection.execute(
-            """
             CREATE TABLE IF NOT EXISTS auth_flow_tokens (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at TEXT NOT NULL,
@@ -246,75 +216,12 @@ def _init_database_sqlite(database_path: Path | str) -> None:
         )
         connection.execute(
             """
-            CREATE TABLE IF NOT EXISTS user_totp_factors (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                user_id INTEGER NOT NULL,
-                label TEXT NOT NULL,
-                encrypted_secret TEXT NOT NULL,
-                verified_at TEXT,
-                last_used_at TEXT,
-                FOREIGN KEY (user_id) REFERENCES users(id)
-            )
-            """
-        )
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS user_passkeys (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                user_id INTEGER NOT NULL,
-                label TEXT NOT NULL,
-                credential_id TEXT NOT NULL UNIQUE,
-                public_key TEXT NOT NULL,
-                sign_count INTEGER NOT NULL DEFAULT 0,
-                aaguid TEXT NOT NULL DEFAULT '',
-                credential_device_type TEXT NOT NULL DEFAULT '',
-                backed_up INTEGER NOT NULL DEFAULT 0,
-                last_used_at TEXT,
-                FOREIGN KEY (user_id) REFERENCES users(id)
-            )
-            """
-        )
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS user_backup_codes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                user_id INTEGER NOT NULL,
-                code_sha256 TEXT NOT NULL,
-                consumed_at TEXT,
-                FOREIGN KEY (user_id) REFERENCES users(id)
-            )
-            """
-        )
-        connection.execute(
-            """
             CREATE TABLE IF NOT EXISTS rate_limit_hits (
                 bucket_key TEXT NOT NULL,
                 bucket_start INTEGER NOT NULL,
                 count INTEGER NOT NULL,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (bucket_key, bucket_start)
-            )
-            """
-        )
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS data_export_requests (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                user_id INTEGER NOT NULL,
-                requested_email TEXT NOT NULL,
-                status TEXT NOT NULL,
-                requested_from_ip TEXT NOT NULL DEFAULT '',
-                request_user_agent TEXT NOT NULL DEFAULT '',
-                completed_at TEXT,
-                failed_at TEXT,
-                delivery_error TEXT NOT NULL DEFAULT '',
-                archive_sha256 TEXT NOT NULL DEFAULT '',
-                size_bytes INTEGER NOT NULL DEFAULT 0,
-                FOREIGN KEY (user_id) REFERENCES users(id)
             )
             """
         )
@@ -382,20 +289,10 @@ def _init_database_sqlite(database_path: Path | str) -> None:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_external_identities_provider_subject ON external_identities(provider, issuer, subject)"
         )
         connection.execute("CREATE INDEX IF NOT EXISTS idx_external_identities_user ON external_identities(user_id)")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_user_totp_factors_user ON user_totp_factors(user_id)")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_user_passkeys_user ON user_passkeys(user_id)")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_user_backup_codes_user ON user_backup_codes(user_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_uploads_source_ip ON uploads(source_ip)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON audit_logs(actor_user_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_target ON audit_logs(target_type, target_id)")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_password_reset_user ON password_reset_tokens(user_id)")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_password_reset_expires ON password_reset_tokens(expires_at)")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_admin_mfa_user ON admin_mfa_challenges(user_id)")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_admin_mfa_expires ON admin_mfa_challenges(expires_at)")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_data_export_requests_user ON data_export_requests(user_id)")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_data_export_requests_status ON data_export_requests(status)")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_data_export_requests_created_at ON data_export_requests(created_at)")
         connection.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_content_scrub_rules_signature

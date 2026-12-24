@@ -42,7 +42,6 @@ Before deployment, make sure:
 - inbound `80/tcp` and `443/tcp` are open for it
 - you can SSH to the server
 - you have credentials for at least one supported external sign-in provider
-- you have SMTP credentials if users should get their account exports by email
 - you have reviewed the legal/privacy values rendered on `/impressum` and `/datenschutz`
 
 ## 1) Provision The Server
@@ -220,7 +219,6 @@ TRAINING_HUB_ENV=production
 TRAINING_HUB_PUBLIC_BASE_URL=https://scamscreener.example.com
 TRAINING_HUB_ENFORCE_HTTPS=true
 TRAINING_HUB_ALLOWED_HOSTS=scamscreener.example.com
-TRAINING_HUB_SESSION_BIND_USER_AGENT=true
 TRAINING_HUB_RETENTION_AUTO_ENABLED=true
 
 SCAMSCREENER_DB_MANAGED=true
@@ -229,16 +227,7 @@ SCAMSCREENER_DB_USER=scamscreener
 SCAMSCREENER_REDIS_MANAGED=true
 
 TRAINING_HUB_SECRET_KEY=SET_A_REAL_SECRET_WITH_AT_LEAST_32_CHARACTERS
-TRAINING_HUB_ADMIN_USERNAMES=your-admin-username
-TRAINING_HUB_ADMIN_EMAILS=admin@example.com
-
-TRAINING_HUB_SMTP_HOST=
-TRAINING_HUB_SMTP_PORT=587
-TRAINING_HUB_SMTP_USERNAME=
-TRAINING_HUB_SMTP_PASSWORD=
-TRAINING_HUB_SMTP_FROM_EMAIL=
-TRAINING_HUB_SMTP_USE_STARTTLS=true
-TRAINING_HUB_SMTP_USE_TLS=false
+TRAINING_HUB_ADMIN_SUBJECTS=YOUR_NUMERIC_GITHUB_USER_ID
 
 TRAINING_HUB_SITE_PROJECT_CLASSIFICATION=Private non-commercial community project
 TRAINING_HUB_SITE_OPERATOR_NAME=YOUR_LEGAL_NAME_OR_ENTITY
@@ -262,7 +251,6 @@ GitHub OAuth example:
 TRAINING_HUB_GITHUB_OAUTH_CLIENT_ID=YOUR_GITHUB_CLIENT_ID
 TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET=YOUR_GITHUB_CLIENT_SECRET
 TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS=your-github-login
-TRAINING_HUB_GITHUB_OAUTH_ALLOWED_EMAILS=admin@example.com
 ```
 
 Authelia OIDC example:
@@ -271,7 +259,7 @@ Authelia OIDC example:
 TRAINING_HUB_AUTHELIA_OIDC_ISSUER_URL=https://auth.example.com
 TRAINING_HUB_AUTHELIA_OIDC_CLIENT_ID=YOUR_AUTHELIA_CLIENT_ID
 TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET=YOUR_AUTHELIA_CLIENT_SECRET
-TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_EMAILS=admin@example.com
+TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_USERNAMES=your-authelia-username
 ```
 
 Optional MarketGuard Redis cache:
@@ -292,9 +280,9 @@ Important notes:
 - the managed MariaDB container generates and persists strong app/root passwords on first boot
 - if `TRAINING_HUB_SECRET_KEY` is omitted, the app generates one in `/app/data/runtime`; for production, set it explicitly
 - at least one external provider must be configured, otherwise the public login flow has no usable sign-in method
-- set `TRAINING_HUB_ADMIN_USERNAMES` and/or `TRAINING_HUB_ADMIN_EMAILS` before the first OAuth/OIDC deploy; preflight blocks if both are empty
-- keep the provider allowlists explicit; do not rely on open provider access in production
-- leave SMTP blank unless users should get their account exports by email
+- set `TRAINING_HUB_ADMIN_SUBJECTS` to your account id, for GitHub the number that `https://api.github.com/users/<name>` shows. The hub does not go by the name, because somebody else can take it after a rename
+- `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS=*` lets everybody with a GitHub account in, once you have switched on "New accounts can be created" under Admin > Users
+- the hub sends no emails, and it stores neither email addresses nor passwords
 - keep `TRAINING_HUB_TRUSTED_PROXIES=127.0.0.1` unless you know you need more; proxies in front of the stack belong into `CADDY_EXTRA_TRUSTED_PROXIES` instead
 - if a key appears twice in the file, the last one counts, as in Docker Compose
 - `/docs`, `/redoc`, and `/openapi.json` should stay disabled publicly unless you intentionally expose them
@@ -318,8 +306,7 @@ This checks:
 - Caddy host and public base URL match
 - GitHub OAuth and Authelia OIDC blocks are complete when enabled
 - at least one external provider is configured
-- bootstrap admin anchors are present
-- SMTP settings are internally consistent only when SMTP-related features are enabled
+- the account id of the admin is set
 - MariaDB and Redis settings are coherent for Compose
 - Compose resolves successfully
 
@@ -408,11 +395,18 @@ After startup:
 2. sign in through the configured external provider
 3. verify the user reaches `/dashboard`
 4. verify admin access works for the intended account
-5. open Account > Privacy, request a data export or start another protected action, and verify that the hub asks for the external sign-in again
+5. open Account > Privacy, press "Get my data" or start another protected action, and verify that the hub asks for the external sign-in again
 
-If you rely on external sign-in, keep `TRAINING_HUB_ADMIN_USERNAMES` or `TRAINING_HUB_ADMIN_EMAILS` aligned with the real bootstrap admin identity.
+If the account is no admin, either `TRAINING_HUB_ADMIN_SUBJECTS` has another account id, or somebody else is admin already and has to make this account one under Admin > Users.
 
 ## 14) Regular Updates
+
+**Coming from commit `41d9b5a` or older:** the first start deletes email addresses, passwords, passkeys, and the addresses stored with sessions, and there is no way back to them except a database backup. Accounts then only exist through their GitHub or Authelia sign-in. Before the update, edit `.env.production`:
+
+- set `TRAINING_HUB_ADMIN_SUBJECTS`, otherwise preflight stops
+- add whoever was only allowed by email address to `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS` or `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_SUBJECTS`
+- delete the lines `TRAINING_HUB_SMTP_*`, `TRAINING_HUB_ADMIN_USERNAMES`, `TRAINING_HUB_ADMIN_EMAILS`, `*_ALLOWED_EMAILS`, `TRAINING_HUB_SESSION_BIND_*`, `TRAINING_HUB_ADMIN_MFA_REQUIRED`, and `TRAINING_HUB_PASSWORD_RESET_*`, which nothing reads any more
+- set `TRAINING_HUB_RETENTION_AUTO_ENABLED=true`, otherwise preflight stops, because the cleanup is what removes old IP addresses
 
 `update.py` rebuilds and restarts whatever is checked out; it does not fetch new commits (its `--pull` only refreshes the base image of the app). Keep `.env.production`, then run the commands below. They first print the release that is running. Note it, so that you can go back to it; a second run already prints the new one. They only rebuild if the new release could be pulled:
 
@@ -509,6 +503,8 @@ The dump works while the stack is running:
   docker exec scamscreener-db sh -c 'exec mariadb-dump --user=root --password="$(cat /scamscreener-shared/runtime/mariadb/root-password)" --single-transaction --all-databases' | gzip > scamscreener-db-$(date +%Y%m%d).sql.gz
 )
 ```
+
+Such a dump also has the IP addresses and browsers of the last days, and one from commit `41d9b5a` or older has email addresses and password hashes too. Delete a dump as soon as you no longer need it, at the latest after the 30 days that the privacy page names for backups.
 
 Keep the parentheses. They end the `umask` together with the dump; `git pull` would otherwise write a `Caddyfile` that Caddy cannot read.
 
@@ -632,7 +628,6 @@ Check:
 Typical causes:
 
 - invalid production env values
-- incomplete SMTP values
 - mismatched domain settings
 - missing external-auth provider credentials when that flow is enabled
 - the API container failing its healthcheck because the event loop is busy; with

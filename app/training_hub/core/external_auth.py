@@ -22,14 +22,15 @@ from .access_policies import (
     _access_policies,
     _effective_registration_mode,
 )
-from .common import _normalize_user_agent_for_binding, _now_utc_iso
-from .session_auth_password import _hash_password, _normalize_email, _normalize_username
+from .common import _now_utc_iso
 
 logger = logging.getLogger(__name__)
 
 EXTERNAL_AUTH_STATE_TTL_MINUTES = 10
 EXTERNAL_AUTH_PROVIDER_GITHUB = "github"
 EXTERNAL_AUTH_PROVIDER_AUTHELIA = "authelia"
+# In the GitHub user name allowlist: everybody with a GitHub account may sign in.
+ANY_GITHUB_ACCOUNT = "*"
 _GITHUB_ISSUER = "https://github.com"
 _HTTP_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 _OIDC_DISCOVERY_TTL_SECONDS = 600.0
@@ -48,9 +49,7 @@ class ExternalAuthProfile:
     provider: str
     issuer: str
     subject: str
-    email: str
     username: str
-    display_name: str
 
 
 def external_auth_provider_options(settings: TrainingHubSettings) -> list[dict[str, str]]:
@@ -60,7 +59,11 @@ def external_auth_provider_options(settings: TrainingHubSettings) -> list[dict[s
             {
                 "name": EXTERNAL_AUTH_PROVIDER_GITHUB,
                 "label": "Continue with GitHub",
-                "description": "Use your approved GitHub account to sign in.",
+                "description": (
+                    "Use your GitHub account to sign in."
+                    if _open_to_all_github_accounts(settings)
+                    else "Use your approved GitHub account to sign in."
+                ),
             }
         )
     if settings.authelia_oidc_enabled:
@@ -72,6 +75,10 @@ def external_auth_provider_options(settings: TrainingHubSettings) -> list[dict[s
             }
         )
     return providers
+
+
+def _open_to_all_github_accounts(settings: TrainingHubSettings) -> bool:
+    return ANY_GITHUB_ACCOUNT in settings.github_oauth_allowed_logins
 
 
 def external_auth_provider_enabled(settings: TrainingHubSettings, provider: str) -> bool:
@@ -105,8 +112,6 @@ def create_external_auth_redirect(
     browser_key: str,
     next_path: str = "/dashboard",
     confirm_flow_id: int | None = None,
-    source_ip: str = "",
-    user_agent: str = "",
 ) -> dict[str, Any]:
     """Prepare a visit to the provider, either to sign in or to confirm the account action ``confirm_flow_id``."""
     normalized_provider = str(provider or "").strip().lower()
@@ -136,8 +141,6 @@ def create_external_auth_redirect(
             if confirm_flow_id is None
             else f"{_CONFIRMATION_PREFIX}{int(confirm_flow_id)}"
         ),
-        source_ip=source_ip,
-        user_agent=user_agent,
     )
     return {"ok": True, "redirect_url": authorization_url}
 
@@ -149,7 +152,6 @@ def complete_external_auth_exchange(
     state: str,
     code: str,
     browser_key: str,
-    user_agent: str = "",
 ) -> dict[str, Any]:
     normalized_provider = str(provider or "").strip().lower()
     flow = _consume_external_auth_state(
@@ -157,7 +159,6 @@ def complete_external_auth_exchange(
         provider=normalized_provider,
         state=state,
         browser_key=browser_key,
-        user_agent=user_agent,
     )
     redirect_path = str(flow.get("redirect_path", ""))
     confirm_flow_id = None
@@ -218,10 +219,10 @@ def _authorization_url_for_provider(
     challenge = _pkce_code_challenge(code_verifier)
 
     if provider == EXTERNAL_AUTH_PROVIDER_GITHUB:
+        # Without a scope GitHub only gives access to the public profile.
         params = {
             "client_id": settings.github_oauth_client_id,
             "redirect_uri": redirect_uri,
-            "scope": "read:user user:email",
             "state": state,
             "allow_signup": "false",
             "code_challenge": challenge,
@@ -287,8 +288,6 @@ def _store_external_auth_state(
     code_verifier: str,
     nonce: str,
     redirect_path: str,
-    source_ip: str,
-    user_agent: str,
 ) -> None:
     with sqlite3.connect(settings.database_path) as connection:
         connection.execute(
@@ -300,11 +299,8 @@ def _store_external_auth_state(
                 code_verifier,
                 nonce,
                 redirect_path,
-                expires_at,
-                consumed_at,
-                source_ip,
-                user_agent
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 _now_utc_iso(),
@@ -314,8 +310,6 @@ def _store_external_auth_state(
                 nonce,
                 redirect_path,
                 _state_expiry(),
-                (source_ip or "").strip()[:80],
-                (user_agent or "").strip()[:300],
             ),
         )
         connection.commit()
@@ -327,7 +321,6 @@ def _consume_external_auth_state(
     provider: str,
     state: str,
     browser_key: str,
-    user_agent: str,
 ) -> dict[str, Any]:
     now_iso = _now_utc_iso()
     invalid = {"ok": False, "error": "This sign-in is no longer valid. Please start again.", "status_code": 400}
@@ -335,7 +328,7 @@ def _consume_external_auth_state(
         connection.row_factory = sqlite3.Row
         row = connection.execute(
             """
-            SELECT id, provider, code_verifier, nonce, redirect_path, expires_at, user_agent
+            SELECT id, provider, code_verifier, nonce, redirect_path, expires_at
             FROM external_auth_states
             WHERE state_sha256 = ?
             """,
@@ -355,9 +348,6 @@ def _consume_external_auth_state(
         return refused
     if str(row["expires_at"] or "") <= now_iso:
         return {**refused, "error": "This sign-in took longer than 10 minutes. Please start again."}
-    expected_user_agent = _normalize_user_agent_for_binding(str(row["user_agent"] or ""))
-    if expected_user_agent and expected_user_agent != _normalize_user_agent_for_binding(user_agent):
-        return {**refused, "error": "This sign-in began in another browser. Please start again."}
     return {
         "ok": True,
         "id": int(row["id"]),
@@ -471,41 +461,16 @@ def _github_profile_from_code(
     user_payload = _http_get_json("https://api.github.com/user", headers=auth_headers)
     if not isinstance(user_payload, dict):
         raise ValueError("GitHub returned an invalid profile response.")
-    emails_payload = _http_get_json("https://api.github.com/user/emails", headers=auth_headers)
-    emails = emails_payload if isinstance(emails_payload, list) else []
-    verified_email = _github_verified_email(emails)
     subject = str(user_payload.get("id", "")).strip()
     if not subject:
         raise ValueError("GitHub did not return a stable user identifier.")
     username = str(user_payload.get("login", "") or "").strip().lower()
-    display_name = str(user_payload.get("name", "") or username or verified_email or "GitHub user").strip()
     return ExternalAuthProfile(
         provider=EXTERNAL_AUTH_PROVIDER_GITHUB,
         issuer=_GITHUB_ISSUER,
         subject=subject,
-        email=verified_email,
         username=username,
-        display_name=display_name,
     )
-
-
-def _github_verified_email(payload: list[Any]) -> str:
-    if not isinstance(payload, list):
-        return ""
-    primary_verified = ""
-    fallback_verified = ""
-    for row in payload:
-        if not isinstance(row, dict):
-            continue
-        email = _normalize_email(str(row.get("email", "")))
-        if not email or not bool(row.get("verified")):
-            continue
-        if bool(row.get("primary")):
-            primary_verified = email
-            break
-        if not fallback_verified:
-            fallback_verified = email
-    return primary_verified or fallback_verified
 
 
 def _authelia_profile_from_code(
@@ -545,25 +510,13 @@ def _authelia_profile_from_code(
     if "nonce" in userinfo_payload and str(userinfo_payload.get("nonce", "")).strip() != expected_nonce:
         raise ValueError("Authelia userinfo nonce did not match the original login request.")
 
-    email = _normalize_email(str(userinfo_payload.get("email", "")))
-    # Authelia always sends this claim. Without it the address comes from the operator's own directory.
-    if email and userinfo_payload.get("email_verified", True) is not True:
-        email = ""
     # "name" is a display name that people can choose themselves, so it never stands in for the user name.
     username = str(userinfo_payload.get("preferred_username", "") or "").strip().lower()
-    display_name = str(
-        userinfo_payload.get("name", "")
-        or userinfo_payload.get("preferred_username", "")
-        or email
-        or subject
-    ).strip()
     return ExternalAuthProfile(
         provider=EXTERNAL_AUTH_PROVIDER_AUTHELIA,
         issuer=str(discovery["issuer"]).strip().rstrip("/"),
         subject=subject,
-        email=email,
         username=username,
-        display_name=display_name,
     )
 
 
@@ -574,17 +527,17 @@ def _refused_profile(provider: str) -> dict[str, Any]:
 
 def _authorize_external_profile(settings: TrainingHubSettings, profile: ExternalAuthProfile) -> dict[str, Any]:
     if profile.provider == EXTERNAL_AUTH_PROVIDER_GITHUB:
+        if _open_to_all_github_accounts(settings):
+            return {"ok": True}
         allowed_subjects = settings.github_oauth_allowed_subjects
-        allowed_emails = settings.github_oauth_allowed_emails
         allowed_usernames = settings.github_oauth_allowed_logins
     elif profile.provider == EXTERNAL_AUTH_PROVIDER_AUTHELIA:
         allowed_subjects = settings.authelia_oidc_allowed_subjects
-        allowed_emails = settings.authelia_oidc_allowed_emails
         allowed_usernames = settings.authelia_oidc_allowed_usernames
     else:
         return {"ok": False, "error": "External provider is not supported.", "status_code": 404}
 
-    if str(profile.subject or "").strip() in allowed_subjects or _normalize_email(profile.email) in allowed_emails:
+    if str(profile.subject or "").strip() in allowed_subjects:
         return {"ok": True}
     if str(profile.username or "").strip().lower() in allowed_usernames:
         return {"ok": True, "by_username_only": True}
@@ -611,7 +564,7 @@ def _username_belongs_to_another_identity(settings: TrainingHubSettings, profile
 
 def _log_access_warnings(settings: TrainingHubSettings) -> None:
     """Point the operator to settings that work but are weaker than they could be."""
-    if settings.github_oauth_enabled and settings.github_oauth_allowed_logins:
+    if settings.github_oauth_enabled and settings.github_oauth_allowed_logins and not _open_to_all_github_accounts(settings):
         logger.warning(
             "TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS allows people by GitHub user name. Names can change hands, "
             "TRAINING_HUB_GITHUB_OAUTH_ALLOWED_SUBJECTS with the numeric account id is safer."
@@ -621,14 +574,13 @@ def _log_access_warnings(settings: TrainingHubSettings) -> None:
     if settings.external_auth_enabled and _effective_registration_mode(settings.registration_mode, {}) != "open":
         logger.warning(
             "TRAINING_HUB_REGISTRATION_MODE is not 'open': only existing accounts and the people in "
-            "TRAINING_HUB_ADMIN_USERNAMES or TRAINING_HUB_ADMIN_EMAILS can sign in."
+            "TRAINING_HUB_ADMIN_SUBJECTS can sign in."
         )
     with sqlite3.connect(settings.database_path) as connection:
         has_accounts = connection.execute("SELECT id FROM users LIMIT 1").fetchone() is not None
         if has_accounts and not _has_admin(connection):
             logger.warning(
-                "This hub has no admin. The first person in TRAINING_HUB_ADMIN_USERNAMES or TRAINING_HUB_ADMIN_EMAILS "
-                "who signs in becomes one."
+                "This hub has no admin. The first person in TRAINING_HUB_ADMIN_SUBJECTS who signs in becomes one."
             )
 
 
@@ -649,15 +601,13 @@ def _end_sessions_without_allowed_identity(settings: TrainingHubSettings) -> int
             return 0
         allowed = set()
         for row in connection.execute(
-            "SELECT user_id, provider, issuer, subject, email, username FROM external_identities"
+            "SELECT user_id, provider, issuer, subject, username FROM external_identities"
         ).fetchall():
             profile = ExternalAuthProfile(
                 provider=str(row["provider"]),
                 issuer=str(row["issuer"]),
                 subject=str(row["subject"]),
-                email=str(row["email"] or ""),
                 username=str(row["username"] or ""),
-                display_name="",
             )
             if external_auth_provider_enabled(settings, profile.provider) and bool(
                 _authorize_external_profile(settings, profile).get("ok")
@@ -687,9 +637,8 @@ def _upsert_external_identity_user(settings: TrainingHubSettings, profile: Exter
 
 
 def _sign_in_external_identity(settings: TrainingHubSettings, profile: ExternalAuthProfile) -> dict[str, Any]:
-    normalized_email = _normalize_email(profile.email)
     provider_username = str(profile.username or "").strip().lower()
-    policies = _access_policies(settings.database_path)
+    policies = _access_policies(settings)
     login_disabled = bool(policies.get(ACCESS_POLICY_DISABLE_LOGIN_NON_ADMIN))
     signup_open = _effective_registration_mode(settings.registration_mode, policies) == "open"
     now_iso = _now_utc_iso()
@@ -710,93 +659,48 @@ def _sign_in_external_identity(settings: TrainingHubSettings, profile: ExternalA
             return _unclear_identity()
         if user is not None:
             user_id = int(user["id"])
-            is_admin = _is_admin_or_becomes_first(settings, connection, user, provider_username, normalized_email)
+            is_admin = int(user["is_admin"]) == 1
+            if not is_admin and profile.subject in settings.admin_subjects and not _has_admin(connection):
+                # The setting was wrong when the account was created. Nobody else could correct that.
+                connection.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (user_id,))
+                is_admin = True
+                logger.warning("Account %s became admin, because it is in the admin settings and there was no admin.", user_id)
             if login_disabled and not is_admin:
                 return _login_disabled(user_id)
             connection.execute(
                 """
                 UPDATE external_identities
-                SET updated_at = ?, email = ?, username = ?, last_login_at = ?
+                SET username = ?
                 WHERE provider = ? AND issuer = ? AND subject = ?
                 """,
                 (
-                    now_iso,
-                    normalized_email,
                     provider_username[:_MAX_USERNAME_LENGTH],
-                    now_iso,
                     profile.provider,
                     profile.issuer,
                     profile.subject,
                 ),
             )
-            connection.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (now_iso, user_id))
             connection.commit()
-            return {"ok": True, "user_id": user_id, "linked": False}
+            return {"ok": True, "user_id": user_id}
 
-        if not normalized_email:
-            return {
-                "ok": False,
-                "error": "The external identity did not provide a verified email address for first sign-in.",
-                "status_code": 403,
-            }
-
-        existing_user = connection.execute(
-            "SELECT id, email, is_admin FROM users WHERE email = ?",
-            (normalized_email,),
-        ).fetchone()
-        if existing_user is None:
-            username = _unique_external_username(
-                connection,
-                preferred_username=provider_username,
-                email=normalized_email,
-                provider=profile.provider,
-            )
-            is_admin = _should_external_user_be_admin(
-                settings, provider_username, username, normalized_email, connection
-            )
-            if login_disabled and not is_admin:
-                return _login_disabled(None)
-            if not signup_open and not is_admin:
-                return {"ok": False, "error": "New accounts cannot be created at the moment.", "status_code": 403}
-            cursor = connection.execute(
-                """
-                INSERT INTO users (created_at, username, email, password_hash, is_admin, mfa_enabled, last_login_at)
-                VALUES (?, ?, ?, ?, ?, 0, ?)
-                """,
-                (
-                    now_iso,
-                    username,
-                    normalized_email,
-                    _hash_password(secrets.token_urlsafe(32)),
-                    1 if is_admin else 0,
-                    now_iso,
-                ),
-            )
-            user_id = int(cursor.lastrowid)
-        else:
-            user_id = int(existing_user["id"])
-            if _normalize_email(str(existing_user["email"])) != normalized_email:
-                return _unclear_identity()
-            is_admin = _is_admin_or_becomes_first(
-                settings, connection, existing_user, provider_username, normalized_email
-            )
-            if login_disabled and not is_admin:
-                return _login_disabled(user_id)
-            connection.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (now_iso, user_id))
-
+        username = _unique_external_username(
+            connection, preferred_username=provider_username, provider=profile.provider
+        )
+        is_admin = _should_be_admin(settings, profile, connection)
+        if login_disabled and not is_admin:
+            return _login_disabled(None)
+        if not signup_open and not is_admin:
+            return {"ok": False, "error": "New accounts cannot be created at the moment.", "status_code": 403}
+        user_id = int(
+            connection.execute(
+                "INSERT INTO users (created_at, username, password_hash, is_admin) VALUES (?, ?, '', ?)",
+                (now_iso, username, 1 if is_admin else 0),
+            ).lastrowid
+        )
         connection.execute(
             """
-            INSERT INTO external_identities (
-                created_at,
-                updated_at,
-                user_id,
-                provider,
-                issuer,
-                subject,
-                email,
-                username,
-                last_login_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO external_identities (created_at, updated_at, user_id, provider, issuer, subject, username)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 now_iso,
@@ -805,13 +709,11 @@ def _sign_in_external_identity(settings: TrainingHubSettings, profile: ExternalA
                 profile.provider,
                 profile.issuer,
                 profile.subject,
-                normalized_email,
                 provider_username[:_MAX_USERNAME_LENGTH],
-                now_iso,
             ),
         )
         connection.commit()
-    return {"ok": True, "user_id": user_id, "linked": existing_user is not None}
+    return {"ok": True, "user_id": user_id}
 
 
 def _user_for_identity(connection, profile: ExternalAuthProfile) -> Any:
@@ -862,7 +764,7 @@ def external_identities_for_user(settings: TrainingHubSettings, user_id: int) ->
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
             """
-            SELECT id, provider, issuer, subject, email, username, last_login_at, updated_at
+            SELECT id, provider, issuer, subject, username
             FROM external_identities
             WHERE user_id = ?
             ORDER BY provider ASC, id ASC
@@ -876,64 +778,44 @@ def external_identities_for_user(settings: TrainingHubSettings, user_id: int) ->
             "provider_label": external_auth_provider_display_name(str(row["provider"])),
             "issuer": str(row["issuer"]),
             "subject": str(row["subject"]),
-            "email": str(row["email"] or ""),
             "username": str(row["username"] or ""),
-            "last_login_at": str(row["last_login_at"] or ""),
-            "updated_at": str(row["updated_at"] or ""),
         }
         for row in rows
     ]
 
 
-def _should_external_user_be_admin(
-    settings: TrainingHubSettings,
-    provider_username: str,
-    local_username: str,
-    email: str,
-    connection,
-) -> bool:
-    """Decide with the name the provider reports. The local user name can be shortened or taken from the address."""
-    if settings.admin_usernames or settings.admin_emails:
-        wanted_username = _sanitize_external_username(provider_username)
-        if wanted_username and local_username != wanted_username and _has_admin(connection):
-            provider_username = ""  # Somebody else here already has the name, so it proves nothing.
-        return _is_named_admin(settings, provider_username, email)
-    # Without any admin setting, which production refuses to start with, the first account runs the hub.
+def _should_be_admin(settings: TrainingHubSettings, profile: ExternalAuthProfile, connection) -> bool:
+    """Decide with the id. User names can change hands, and with them the hub would."""
+    if settings.admin_subjects:
+        return profile.subject in settings.admin_subjects
+    # Without that setting, which production refuses to start without, the first account runs the hub.
     return not _has_admin(connection)
 
 
-def _is_admin_or_becomes_first(
-    settings: TrainingHubSettings, connection, user: Any, provider_username: str, email: str
-) -> bool:
-    if int(user["is_admin"]) == 1:
-        return True
-    if not _is_named_admin(settings, provider_username, email) or _has_admin(connection):
-        return False
-    # The setting was wrong when the account was created. Nobody else could correct that.
-    connection.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (user["id"],))
-    logger.warning("Account %s became admin, because it is in the admin settings and there was no admin.", user["id"])
-    return True
-
-
-def _is_named_admin(settings: TrainingHubSettings, provider_username: str, email: str) -> bool:
-    return provider_username in settings.admin_usernames or email in settings.admin_emails
-
-
 def _has_admin(connection) -> bool:
-    return connection.execute("SELECT id FROM users WHERE is_admin = 1 LIMIT 1").fetchone() is not None
+    """Admins of older releases who never linked a sign-in do not count, because they cannot get in any more."""
+    return (
+        connection.execute(
+            """
+            SELECT 1
+            FROM users
+            JOIN external_identities ON external_identities.user_id = users.id
+            WHERE users.is_admin = 1
+            LIMIT 1
+            """
+        ).fetchone()
+        is not None
+    )
 
 
 def _unique_external_username(
     connection,
     *,
     preferred_username: str,
-    email: str,
     provider: str,
 ) -> str:
     bases = [
         preferred_username,
-        email.partition("@")[0],
-        f"{provider}-admin",
         f"{provider}-user",
     ]
     for base in bases:
@@ -942,7 +824,7 @@ def _unique_external_username(
             available = _first_available_username(connection, candidate)
             if available:
                 return available
-    return _first_available_username(connection, "user-admin") or "user-admin"
+    return _first_available_username(connection, "user") or "user"
 
 
 def _sanitize_external_username(value: str) -> str:
@@ -954,6 +836,11 @@ def _sanitize_external_username(value: str) -> str:
     if len(normalized) < 3:
         return ""
     return normalized if _normalize_username(normalized) else ""
+
+
+def _normalize_username(value: str) -> str:
+    normalized = (value or "").strip().lower()
+    return normalized if re.fullmatch(r"[a-z0-9_-]{3,32}", normalized) else ""
 
 
 def _first_available_username(connection, base_username: str) -> str | None:

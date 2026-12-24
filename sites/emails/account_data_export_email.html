@@ -1,6 +1,0 @@
-{% extends "_frame.html" %}
-{% set facts = [("Requested at", requested_at), ("Attachment", archive_name ~ " (" ~ size_bytes ~ "\u00a0bytes)")] %}
-
-{% block heading %}Your account data export{% endblock %}
-{% block intro %}You asked for an export of your ScamScreener account data. It is attached to this email.{% endblock %}
-{% block note %}For security reasons, the export leaves out secret hashes, internal server paths, the contents of training bundles and the full detail text of the audit log.{% endblock %}

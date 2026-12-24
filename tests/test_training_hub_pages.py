@@ -36,8 +36,7 @@ def settings(tmp_path: Path) -> TrainingHubSettings:
         storage_dir=tmp_path / "data",
         pipeline_command="",
         project_root=tmp_path,
-        admin_emails=set(),
-        admin_usernames=set(),
+        admin_subjects=set(),
         trusted_proxies=set(),
         enforce_origin_check=False,
     )
@@ -63,24 +62,22 @@ def _signed_in(settings: TrainingHubSettings, *, username: str, is_admin: bool) 
     created_at = "2026-01-01T00:00:00Z"
     with sqlite3.connect(settings.database_path) as connection:
         user_id = connection.execute(
-            "INSERT INTO users (created_at, username, email, password_hash, is_admin) VALUES (?, ?, ?, ?, ?)",
-            (created_at, username, f"{username}@example.com", "unused", int(is_admin)),
+            "INSERT INTO users (created_at, username, password_hash, is_admin) VALUES (?, ?, '', ?)",
+            (created_at, username, int(is_admin)),
         ).lastrowid
         connection.execute(
             """
             INSERT INTO external_identities (
-                created_at, updated_at, user_id, provider, issuer, subject, email, username, last_login_at
-            ) VALUES (?, ?, ?, 'github', 'https://github.com', ?, ?, ?, ?)
+                created_at, updated_at, user_id, provider, issuer, subject, username
+            ) VALUES (?, ?, ?, 'github', 'https://github.com', ?, ?)
             """,
-            (created_at, created_at, user_id, username, f"{username}@example.com", username, created_at),
+            (created_at, created_at, user_id, username, username),
         )
         connection.commit()
     token = _create_session(
         settings.database_path,
         user_id=int(user_id),
         ttl_minutes=settings.session_ttl_minutes,
-        remote_addr="testclient",
-        user_agent="testclient",
         secret_key=settings.secret_key,
     )
     client.cookies.set(SESSION_COOKIE_NAME, token)
@@ -120,13 +117,6 @@ def test_visitors_see_the_landing_page_with_real_numbers(visitor: TestClient, me
     assert "Teach ScamScreener to spot scams" in response.text
     assert "<strong>1</strong> accounts" in response.text
     assert "<strong>1</strong> uploads so far" in response.text
-
-
-def test_landing_page_offers_an_export_only_if_it_can_be_emailed(settings: TrainingHubSettings, visitor: TestClient) -> None:
-    assert "Once signed in you can delete uploads and your account." in visitor.get("/").text
-
-    with_email = _restarted(visitor, replace(settings, smtp_host="smtp.example.com", smtp_from_email="hub@example.com"))
-    assert "export your data by email, or delete uploads and your account." in with_email.get("/").text
 
 
 def test_signed_in_users_skip_the_landing_page(member: TestClient) -> None:
@@ -738,24 +728,6 @@ def test_numbers_dates_and_sizes_are_easy_to_read() -> None:
     assert common._format_file_size(5 * 1024 * 1024) == "5 MB"
 
 
-def test_devices_get_a_friendly_name() -> None:
-    webkit = "AppleWebKit/537.36 (KHTML, like Gecko)"
-    names = {
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0": "Firefox on Windows",
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) {webkit} Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0": "Edge on Windows",
-        f"Mozilla/5.0 (Linux; Android 10; K) {webkit} Chrome/143.0.0.0 Mobile Safari/537.36": "Chrome on Android",
-        f"Mozilla/5.0 (X11; Linux x86_64) {webkit} Chrome/143.0.0.0 Safari/537.36 OPR/125.0.0.0": "Opera on Linux",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15": "Safari on Mac",
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0.7499.92 Mobile/15E148 Safari/604.1": "Chrome on iPhone",
-        "Mozilla/5.0 (Windows NT 10.0)": "Windows",
-        "curl/8.5.0": "Unknown device",
-        "-": "Unknown device",
-        None: "Unknown device",
-    }
-
-    assert {agent: common._format_device_name(agent) for agent in names} == names
-
-
 def test_deleted_accounts_leave_no_row_that_points_to_them(settings: TrainingHubSettings, admin: TestClient) -> None:
     # MariaDB refuses to delete a user while such a row exists, SQLite only lists it
     _signed_in(settings, username="second-boss", is_admin=True)
@@ -805,7 +777,7 @@ def _question(html: str, action: str) -> str:
     return next(part for part in re.findall(r"<details.*?</details>", html, re.S) if f'action="{action}"' in part)
 
 
-def test_session_list_tells_the_devices_apart(settings: TrainingHubSettings, member: TestClient) -> None:
+def test_session_list_only_shows_since_when_a_session_runs(settings: TrainingHubSettings, member: TestClient) -> None:
     alone = member.get("/account/sessions").text
     assert alone.count("This device") == 1
     assert "/revoke" not in alone
@@ -814,13 +786,11 @@ def test_session_list_tells_the_devices_apart(settings: TrainingHubSettings, mem
         settings.database_path,
         user_id=1,
         ttl_minutes=60,
-        remote_addr="198.51.100.23",
-        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0",
         secret_key=settings.secret_key,
     )
     both = member.get("/account/sessions").text
     assert both.count("This device") == 1
-    assert 'aria-label="Sign out Firefox on Windows, session 2"' in both
+    assert 'aria-label="Sign out session 2"' in both
     assert 'action="/account/sessions/1/revoke"' not in both
 
     assert "Signed out session 2." in _post(member, "/account/sessions/2/revoke").text
@@ -833,16 +803,7 @@ def test_every_signed_in_page_names_the_account(member: TestClient) -> None:
     menu = member.get("/account/sessions").text.partition('class="side-user"')[2]
 
     assert ">mia</strong>" in menu
-    assert "Your account on this hub is mia, mia@example.com." in member.get("/account/security").text
-
-
-def test_security_page_says_why_the_admin_pages_are_locked(settings: TrainingHubSettings, admin: TestClient) -> None:
-    assert "admin-mfa-setup" not in admin.get("/account/security").text
-
-    page = _restarted(admin, replace(settings, admin_mfa_required=True)).get("/account/security").text
-
-    assert '/account/security?notice=Complete+MFA+setup#admin-mfa-setup"' in page
-    assert 'id="admin-mfa-setup"' in page
+    assert "Your account on this hub is mia." in member.get("/account/security").text
 
 
 def test_confirm_page_comes_before_the_provider(settings: TrainingHubSettings, member: TestClient) -> None:
@@ -938,32 +899,6 @@ def test_questions_have_a_name_and_errors_belong_to_their_field(member: TestClie
     assert refused.count('id="question-error"') == 1
 
 
-def test_exports_need_email_and_show_their_state(settings: TrainingHubSettings, member: TestClient) -> None:
-    request_form = 'action="/account/privacy/data-export/request"'
-    without_email = member.get("/account/privacy").text
-    assert request_form not in without_email
-    assert "exports are switched off" in without_email
-
-    member = _restarted(member, replace(settings, smtp_host="smtp.example.com", smtp_from_email="hub@example.com"))
-    ready = member.get("/account/privacy").text
-    assert request_form in ready
-    assert " disabled>Request export" not in ready
-
-    with sqlite3.connect(settings.database_path) as connection:
-        for status, size, error in [("sent", 184320, ""), ("failed", 0, "Mailbox full"), ("pending", 0, "")]:
-            connection.execute(
-                """
-                INSERT INTO data_export_requests (user_id, created_at, requested_email, status, size_bytes, delivery_error)
-                VALUES (1, '2026-01-02T03:04:05Z', 'mia@example.com', ?, ?, ?)
-                """,
-                (status, size, error),
-            )
-        connection.commit()
-    waiting = member.get("/account/privacy").text
-    assert " disabled>Request export" in waiting
-    assert all(text in waiting for text in ("Sent</span>", "180 KB", "Failed</span>", "Mailbox full", "Pending</span>"))
-
-
 def _set_case_status(settings: TrainingHubSettings, case_id: str, status: str) -> None:
     with sqlite3.connect(settings.database_path) as connection:
         connection.execute("UPDATE training_cases SET status = ? WHERE case_id = ?", (status, case_id))
@@ -1053,7 +988,7 @@ def test_admin_overview_says_what_the_retention_run_deletes(settings: TrainingHu
         "audit_logs": 183,
         "backups": 34,
         "sessions": 35,
-        "password_reset": 6,
+        "ip": 6,
         "rate_limit": 8,
     }
     admin = _signed_in(
@@ -1252,7 +1187,7 @@ def test_access_switches_are_on_while_something_is_allowed(
 
         assert message in page
         assert _admin_audit_logs(settings.database_path)[0]["details"] == message
-        policies = _access_policies(settings.database_path)
+        policies = _access_policies(settings)
         assert policies.pop(policy_key) is (sent == "1")
         assert not any(policies.values())
 
@@ -1311,7 +1246,7 @@ def test_deleting_an_account_needs_the_tick(
 
     (form,) = _forms(admin.get("/admin/users").text, action)
 
-    assert "mia@example.com and has 1 upload with 2 cases." in form
+    assert "It has 1 upload with 2 cases." in form
     assert '<input type="checkbox" name="confirm_delete" value="yes" required>' in form
     assert admin.post(action, data=_hidden_fields(form)).status_code == 400
     assert "mia" in _user_ids(settings)
@@ -1323,52 +1258,19 @@ def test_deleting_an_account_needs_the_tick(
     assert "mia" not in _user_ids(settings)
 
 
-def test_an_account_with_a_running_export_cannot_be_deleted(
-    settings: TrainingHubSettings, admin: TestClient, member: TestClient
-) -> None:
-    mia = _user_ids(settings)["mia"]
-    with sqlite3.connect(settings.database_path) as connection:
-        connection.execute(
-            "INSERT INTO data_export_requests (created_at, user_id, requested_email, status) VALUES (?, ?, ?, ?)",
-            ("2026-01-01T00:00:00Z", mia, "mia@example.com", "pending"),
-        )
-        connection.commit()
-
-    response = _post(admin, f"/admin/users/{mia}/delete", confirm_delete="yes")
-
-    assert response.status_code == 409
-    assert "A data export of this account is still running. Try again when it is finished." in response.text
-    assert "mia" in _user_ids(settings)
-
-
-@pytest.mark.parametrize("smtp_host", ["", "smtp.example.com"])
-def test_deleting_an_account_offers_an_email_only_if_it_can_be_sent(
-    settings: TrainingHubSettings, smtp_host: str
-) -> None:
-    settings = replace(settings, smtp_host=smtp_host, smtp_from_email="hub@example.com")
-    admin = _signed_in(settings, username="boss", is_admin=True)
-    _signed_in(settings, username="mia", is_admin=False)
-
-    (form,) = _forms(admin.get("/admin/users").text, f"/admin/users/{_user_ids(settings)['mia']}/delete")
-
-    box = re.search(r'<input type="checkbox" name="notify_user_email" value="yes"[^>]*>', form)[0]
-    assert ("disabled" in box) is not bool(smtp_host)
-    assert ("Email is not set up on this server" in form) is not bool(smtp_host)
-
-
 def test_user_list_names_the_roles(admin: TestClient, member: TestClient) -> None:
     rows = re.findall(r'<th scope="row">(\w+).*?<span class="chip .*?</svg>(\w+)', admin.get("/admin/users").text, re.S)
 
     assert dict(rows) == {"boss": "Admin", "mia": "Member"}
 
 
-def test_user_list_shows_names_and_addresses_as_text(settings: TrainingHubSettings, admin: TestClient) -> None:
+def test_user_list_shows_names_as_text(settings: TrainingHubSettings, admin: TestClient) -> None:
     _signed_in(settings, username="<b>mia</b>", is_admin=False)
 
     page = admin.get("/admin/users").text
 
     assert "<b>mia" not in page
-    assert "&lt;b&gt;mia&lt;/b&gt;@<wbr>example.com" in page
+    assert "&lt;b&gt;mia&lt;/b&gt;" in page
 
 
 def test_content_filter_rules_are_added_and_deleted(admin: TestClient) -> None:
@@ -1493,7 +1395,7 @@ def test_retention_names_the_limits_before_it_deletes(settings: TrainingHubSetti
         retention_audit_logs_days=33,
         retention_sessions_days=44,
         retention_backups_days=55,
-        retention_password_reset_days=66,
+        retention_ip_days=66,
         retention_rate_limit_days=77,
     )
     admin = _signed_in(settings, username="boss", is_admin=True)
@@ -1504,9 +1406,9 @@ def test_retention_names_the_limits_before_it_deletes(settings: TrainingHubSetti
             "Uploaded files": "1 day",
             "Training runs and bundles": "22 days",
             "Audit log entries": "33 days",
-            "Ended sessions": "44 days",
+            "Ended sessions and confirmations": "44 days",
             "Leftover backup files": "55 days",
-            "Codes and links for signing in": "66 days",
+            "IP addresses and browsers of uploads and audit log entries": "66 days",
             "Counters for rate limits": "77 days",
         }
     assert admin.post("/admin/retention/run", data=_hidden_fields(form)).status_code == 303
@@ -1535,7 +1437,7 @@ def test_retention_says_what_it_deleted(settings: TrainingHubSettings, admin: Te
 def test_audit_log_shows_text_as_text_and_leaves_no_gaps(settings: TrainingHubSettings, admin: TestClient) -> None:
     with sqlite3.connect(settings.database_path) as connection:
         for entry in [
-            ("2026-01-02T03:04:05Z", 1, "user.admin.grant", "data_export_request", 7, "<b>x</b>", "2001:db8::1", "<i>"),
+            ("2026-01-02T03:04:05Z", 1, "user.admin.grant", "client_identity", 7, "<b>x</b>", "2001:db8::1", "<i>"),
             ("2026-01-01T03:04:05Z", None, "security.alert.raised", "", None, "", "", ""),
         ]:
             connection.execute(
@@ -1553,7 +1455,7 @@ def test_audit_log_shows_text_as_text_and_leaves_no_gaps(settings: TrainingHubSe
     full, empty = (" ".join(re.sub(r"<[^>]+>", " ", row).split()) for row in re.findall(r"<tr>.*?</tr>", page, re.S)[1:])
     assert full == (
         "1 2 Jan 2026 03:04:05 boss User admin grant 2 Jan 2026, 03:04:05 UTC, boss &lt;b&gt;x&lt;/b&gt; "
-        "No. 1, target: data export request 7, IP: 2001:db8::1 &lt;i&gt; Data export request 7 2001:db8::1"
+        "No. 1, target: client identity 7, IP: 2001:db8::1 &lt;i&gt; Client identity 7 2001:db8::1"
     )
     assert empty == "2 1 Jan 2026 03:04:05 Unknown Security alert raised 1 Jan 2026, 03:04:05 UTC, Unknown No. 2 - -"
 
@@ -1607,11 +1509,12 @@ def test_privacy_notice_lists_every_section_in_its_contents(visitor: TestClient)
     assert contents == re.findall(r'<h2(?: id="([^"]+)")?>([^<]+)</h2>', page)
 
 
-def test_privacy_notice_says_whether_emails_are_sent(settings: TrainingHubSettings, visitor: TestClient) -> None:
-    with_mail = replace(settings, smtp_host="smtp.example.com", smtp_from_email="hub@example.com")
-    page = TestClient(create_training_hub_app(with_mail)).get("/privacy").text
+def test_privacy_notice_names_what_is_stored_and_for_how_long(settings: TrainingHubSettings) -> None:
+    github = replace(settings, github_oauth_client_id="id", github_oauth_client_secret="secret", retention_ip_days=5, retention_auto_enabled=True)
+    page = " ".join(re.sub(r"<[^>]+>", "", TestClient(create_training_hub_app(github)).get("/privacy").text).split())
 
-    assert "smtp.example.com" in page
-    assert "Authenticated users can request an email export of their account data from the dashboard." in page
-    assert "Transactional email delivery is not enabled in this configuration." not in page
-    assert "Transactional email delivery is not enabled in this configuration." in visitor.get("/privacy").text
+    assert "Account: the number and name of your GitHub account, your name and role on this hub" in page
+    assert "IP addresses and browsers in uploads and the audit log: up to 5 days." in page
+    assert "Sessions and confirmations: up to 1 day after they ended." in page
+    assert "Anything older goes with the next cleanup, which runs at least every 24 hours." in page
+    assert "This hub sends no emails." in page

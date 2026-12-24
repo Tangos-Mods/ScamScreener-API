@@ -111,7 +111,7 @@ def _user_active_sessions(database_path: Path, user_id: int, current_session_id:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
             """
-            SELECT id, created_at, expires_at, remote_addr, user_agent
+            SELECT id, created_at, expires_at
             FROM sessions
             WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
             ORDER BY created_at DESC
@@ -128,8 +128,6 @@ def _user_active_sessions(database_path: Path, user_id: int, current_session_id:
                 "id": session_id,
                 "created_at": str(row["created_at"]),
                 "expires_at": str(row["expires_at"]),
-                "remote_addr": str(row["remote_addr"] or "-"),
-                "user_agent": str(row["user_agent"] or "-"),
                 "is_current": current_session_id is not None and session_id == int(current_session_id),
             }
         )

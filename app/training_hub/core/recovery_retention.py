@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 
 _PROCESS_STARTED_AT = datetime.now(timezone.utc)
 _UPLOAD_BATCH_SIZE = 200
+_ADDRESS_COLUMNS = {
+    "uploads": ("source_ip", "user_agent"),
+    "upload_quarantine_files": ("source_ip",),
+    "audit_logs": ("source_ip", "user_agent"),
+}
 
 
 def _format_bytes(value: int) -> str:
@@ -199,7 +204,8 @@ def _run_retention_cleanup(settings: TrainingHubSettings) -> dict[str, int]:
         )
 
     expiring_token = "expires_at < ? OR (consumed_at IS NOT NULL AND consumed_at < ?) OR created_at < ?"
-    token_cutoff = _cutoff(settings.retention_password_reset_days)
+    # Sessions, confirmations and unfinished sign-ins: nobody needs them once they are over.
+    session_cutoff = _cutoff(settings.retention_sessions_days)
     audit_cutoff = _cutoff(settings.retention_audit_logs_days)
     uploads_cutoff = _cutoff(settings.retention_uploads_days)
     rate_limit_cutoff = int(_cutoff(settings.retention_rate_limit_days).timestamp())
@@ -207,18 +213,16 @@ def _run_retention_cleanup(settings: TrainingHubSettings) -> dict[str, int]:
         "sessions": lambda: _delete_before(
             "sessions",
             "(revoked_at IS NOT NULL AND revoked_at < ?) OR (revoked_at IS NULL AND expires_at < ?)",
-            _cutoff(settings.retention_sessions_days),
+            session_cutoff,
         ),
-        "password_reset_tokens": lambda: _delete_before("password_reset_tokens", expiring_token, token_cutoff),
-        "admin_mfa_challenges": lambda: _delete_before("admin_mfa_challenges", expiring_token, token_cutoff),
-        "auth_flow_tokens": lambda: _delete_before("auth_flow_tokens", expiring_token, token_cutoff),
-        "external_auth_states": lambda: _delete_before("external_auth_states", "expires_at < ?", token_cutoff),
-        # The request log holds an address and an IP, so it follows the audit log.
-        "data_export_requests": lambda: _delete_before(
-            "data_export_requests", "status NOT IN ('pending', 'processing') AND created_at < ?", audit_cutoff
-        ),
+        "auth_flow_tokens": lambda: _delete_before("auth_flow_tokens", expiring_token, session_cutoff),
+        "external_auth_states": lambda: _delete_before("external_auth_states", "expires_at < ?", session_cutoff),
         "audit_logs": lambda: _delete_before("audit_logs", "created_at < ?", audit_cutoff),
         "uploads": lambda: _delete_expired_uploads(settings, uploads_cutoff),
+        "ip_addresses": lambda: sqlite3.run_in_transaction(
+            settings.database_path,
+            lambda connection: _clear_old_addresses(connection, _cutoff(settings.retention_ip_days)),
+        ),
         "restored_case_content": lambda: _clear_restored_case_content(settings.database_path),
         "orphaned_files": lambda: _delete_orphaned_payload_files(settings, uploads_cutoff.timestamp()),
         "bundles": lambda: _delete_expired_bundles(settings, _cutoff(settings.retention_bundles_days)),
@@ -244,6 +248,20 @@ def _run_retention_cleanup(settings: TrainingHubSettings) -> dict[str, int]:
     if failed_steps:
         raise RetentionCleanupError(failed_steps, summary)
     return summary
+
+
+def _clear_old_addresses(connection, cutoff: datetime) -> int:
+    """Forget from which address and browser something came. The daily limits only look at the current day."""
+    cutoff_iso = cutoff.isoformat().replace("+00:00", "Z")
+    cleared = 0
+    for table, columns in _ADDRESS_COLUMNS.items():
+        assignments = ", ".join(f"{column} = ''" for column in columns)
+        filled = " OR ".join(f"{column} <> ''" for column in columns)
+        cursor = connection.execute(
+            f"UPDATE {table} SET {assignments} WHERE created_at < ? AND ({filled})", (cutoff_iso,)
+        )
+        cleared += int(cursor.rowcount or 0)
+    return cleared
 
 
 def _delete_expired_uploads(settings: TrainingHubSettings, cutoff: datetime) -> int:
@@ -396,32 +414,10 @@ def _monitoring_snapshot(settings: TrainingHubSettings) -> dict[str, Any]:
                 (since_iso,),
             ).fetchone()[0]
         )
-        mfa_failed = int(
-            connection.execute(
-                """
-                SELECT COUNT(*) FROM audit_logs
-                WHERE action = 'auth.mfa.failed' AND created_at >= ?
-                """,
-                (since_iso,),
-            ).fetchone()[0]
-        )
-        password_reset_requested = int(
-            connection.execute(
-                """
-                SELECT COUNT(*) FROM audit_logs
-                WHERE action = 'auth.password.reset.requested' AND created_at >= ?
-                """,
-                (since_iso,),
-            ).fetchone()[0]
-        )
 
     login_events = login_failed + login_locked
     alerts = {
         "failed_login_spike": int(login_events >= int(settings.security_alert_failed_login_threshold)),
-        "mfa_failed_spike": int(mfa_failed >= int(settings.security_alert_mfa_failed_threshold)),
-        "password_reset_spike": int(
-            password_reset_requested >= int(settings.security_alert_password_reset_threshold)
-        ),
     }
     return {
         "window_minutes": int(settings.security_alert_window_minutes),
@@ -440,9 +436,6 @@ def _monitoring_snapshot(settings: TrainingHubSettings) -> dict[str, Any]:
             "login_failed": login_failed,
             "login_locked": login_locked,
             "login_failures_total": login_events,
-            "mfa_failed": mfa_failed,
-            "password_reset_requested": password_reset_requested,
-            "password_resets_total": password_reset_requested,
         },
         "alerts": alerts,
     }
@@ -520,7 +513,7 @@ def _maybe_raise_security_alert(
         if signal_count < int(threshold):
             return {"triggered": False, "count": signal_count}
 
-        dedupe_key = f"signal={normalized_signal};ip={normalized_ip};"
+        dedupe_key = f"signal={normalized_signal};"
         existing = connection.execute(
             """
             SELECT id

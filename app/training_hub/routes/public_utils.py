@@ -27,16 +27,22 @@ ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
 ACCOUNT_CONFIRM_TTL_MINUTES = 10
 
 
-def set_account_confirm_cookie(response: Response, settings: TrainingHubSettings, token: str) -> None:
+def set_flow_cookie(
+    response: Response, settings: TrainingHubSettings, name: str, token: str, ttl_minutes: int
+) -> None:
     response.set_cookie(
-        ACCOUNT_CONFIRM_COOKIE_NAME,
+        name,
         token,
         httponly=True,
         samesite="strict",
         secure=settings.enforce_https,
-        max_age=ACCOUNT_CONFIRM_TTL_MINUTES * 60,
+        max_age=ttl_minutes * 60,
         path="/",
     )
+
+
+def set_account_confirm_cookie(response: Response, settings: TrainingHubSettings, token: str) -> None:
+    set_flow_cookie(response, settings, ACCOUNT_CONFIRM_COOKIE_NAME, token, ACCOUNT_CONFIRM_TTL_MINUTES)
 
 
 def same_site_redirect(url: str) -> HTMLResponse:
@@ -104,21 +110,9 @@ def prometheus_metrics(snapshot: dict[str, Any]) -> str:
         "# HELP scamscreener_login_failures_recent Login failures+lockouts in alert window.",
         "# TYPE scamscreener_login_failures_recent gauge",
         f"scamscreener_login_failures_recent {int(events.get('login_failures_total', 0))}",
-        "# HELP scamscreener_mfa_failures_recent MFA failures in alert window.",
-        "# TYPE scamscreener_mfa_failures_recent gauge",
-        f"scamscreener_mfa_failures_recent {int(events.get('mfa_failed', 0))}",
-        "# HELP scamscreener_password_reset_requests_recent Password reset requests in alert window.",
-        "# TYPE scamscreener_password_reset_requests_recent gauge",
-        f"scamscreener_password_reset_requests_recent {int(events.get('password_reset_requested', 0))}",
         "# HELP scamscreener_security_alert_failed_login_spike 1 when login failure alert threshold exceeded.",
         "# TYPE scamscreener_security_alert_failed_login_spike gauge",
         f"scamscreener_security_alert_failed_login_spike {int(alerts.get('failed_login_spike', 0))}",
-        "# HELP scamscreener_security_alert_mfa_failed_spike 1 when MFA failure alert threshold exceeded.",
-        "# TYPE scamscreener_security_alert_mfa_failed_spike gauge",
-        f"scamscreener_security_alert_mfa_failed_spike {int(alerts.get('mfa_failed_spike', 0))}",
-        "# HELP scamscreener_security_alert_password_reset_spike 1 when reset request alert threshold exceeded.",
-        "# TYPE scamscreener_security_alert_password_reset_spike gauge",
-        f"scamscreener_security_alert_password_reset_spike {int(alerts.get('password_reset_spike', 0))}",
         "# HELP scamscreener_security_alert_window_minutes Current security alert window size in minutes.",
         "# TYPE scamscreener_security_alert_window_minutes gauge",
         f"scamscreener_security_alert_window_minutes {window_minutes}",

@@ -1506,39 +1506,6 @@
     color: var(--link);
 }
 
-.device summary {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 10px;
-    width: fit-content;
-    min-height: 44px;
-    padding: 8px 0;
-    border-radius: 8px;
-    list-style: none;
-    cursor: pointer;
-}
-
-.device summary::-webkit-details-marker {
-    display: none;
-}
-
-.device span:first-child > .icon {
-    margin-left: 4px;
-    color: var(--link);
-    vertical-align: -5px;
-}
-
-.device[open] span:first-child > .icon {
-    transform: rotate(180deg);
-}
-
-/* The long text must not push the other columns around */
-.device p {
-    contain: inline-size;
-    padding-bottom: 6px;
-}
-
 .how-to {
     margin: 8px 0 0;
     padding-left: 20px;
@@ -1605,15 +1572,6 @@
 
     .sign-ins .tile {
         display: none;
-    }
-
-    /* Leaves room for a date and a time in one line */
-    tr:has(.device) > th {
-        padding-right: 10px;
-    }
-
-    tr:has(.device) .btn {
-        padding: 0 10px;
     }
 }
 

@@ -54,6 +54,8 @@ In normal cases you do not restore into a fresh empty stack. You update the exis
 
 ## Critical Compatibility Rule
 
+**Do this migration with commit `41d9b5a`, not with a newer release.** Newer releases delete all email addresses at their first start and no longer link old local accounts. Update to them as in section 14 of [DEPLOY.md](DEPLOY.md) once every account that matters has signed in through its provider. They need `TRAINING_HUB_ADMIN_SUBJECTS` instead of the admin names and emails below.
+
 Existing local users will only map cleanly to the new external sign-in flow if their old account email addresses match the verified email returned by the external provider.
 
 That matters because first external sign-in links users by provider identity or, for the first login, by existing local email address.
