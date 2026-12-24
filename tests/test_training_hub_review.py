@@ -764,6 +764,8 @@ def test_uploads_that_match_the_same_rules_do_not_deadlock(hub: Hub) -> None:
         (r"(?i)DISCORD", "join discord"),
         (r"(?#invites)(?i)DISCORD", "join discord"),
         ("(?x) # invites\n (?i) DISCORD", "join discord"),
+        (r" (?#a\)(?i)gg|discord", "discord"),
+        ("#[\n(?i)]x", "join #ix"),
         (r"a|bc", "xbc"),
         (r"(?x) \d+  # a number", "code 12"),
         (r"foo$", "a foo"),
