@@ -11,7 +11,7 @@ from app.training_hub.core.account_ops import _unlink_client_identity_from_user
 from app.training_hub.core.pipeline import _run_training_pipeline
 from app.training_hub.core.upload_workflow import _accept_training_upload
 
-from tests.training_hub_support import Hub, case_payload, csrf_token, encode_cases, hub  # noqa: F401
+from tests.training_hub_support import Hub, case_payload, confirm_admin, csrf_token, encode_cases, hub  # noqa: F401
 
 SAME_ORIGIN = {"Origin": "http://testserver"}
 SECRET = "only alice and the admins may read this"
@@ -41,6 +41,16 @@ def filled(hub: Hub) -> Hub:  # noqa: F811
 def _rows(hub: Hub) -> dict[str, list]:  # noqa: F811
     tables = ("users", "uploads", "training_cases", "client_identities", "training_runs", "content_scrub_rules", "access_policies")
     return {table: hub.rows(f"SELECT * FROM {table}") for table in tables}
+
+
+def test_admins_confirm_before_they_download_what_others_sent(filled: Hub) -> None:
+    client = TestClient(filled.create_app(), follow_redirects=False)
+    filled.login(client, filled.scalar("SELECT id FROM users WHERE username = 'owner'"))
+    path = f"/dashboard/uploads/{filled.scalar('SELECT MIN(id) FROM uploads')}/download"
+
+    assert client.get(path).headers["location"] == "/account/confirm"
+    confirm_admin(filled.settings, client)
+    assert SECRET in client.get(path).text
 
 
 @pytest.mark.parametrize("signed_in", [True, False])

@@ -264,7 +264,7 @@ Admin can run retention cleanup from `/admin` or `/admin/system` to prune ended 
 Automatic retention cleanup runs in the background when `TRAINING_HUB_RETENTION_AUTO_ENABLED=true`.
 Admin can create and restore backups from `/admin/system`. The archive has a DB export plus the files of uploads, quarantine, and bundles, but no sessions, sign-in tokens, or IP addresses. A restore needs a valid signed manifest and signs out everyone except the admin who runs it.
 
-Deleting accounts, opening the sign-up or the sign-in, backups, and the downloads of bundles and the quarantine need a fresh confirmation with GitHub. It lasts 10 minutes and only counts for the session it was given in.
+Deleting accounts, opening the sign-up or the sign-in, backups, and the downloads of bundles, the quarantine, and other people's uploads need a fresh confirmation with GitHub. It lasts 10 minutes and only counts for the session it was given in.
 Prometheus-compatible monitoring is available at the internal-only `/api/v1/metrics` endpoint.
 
 Container hardening defaults:

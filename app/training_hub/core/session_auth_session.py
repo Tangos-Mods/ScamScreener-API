@@ -64,7 +64,9 @@ def _create_session(database_path: Path, user_id: int, ttl_minutes: int, secret_
 
 
 def _resolve_user_from_session(settings: TrainingHubSettings, session_token: str) -> dict[str, Any] | None:
-    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    now = datetime.now(timezone.utc)
+    # Also ends longer sessions from before the limit.
+    oldest_admin_session = now - timedelta(minutes=ADMIN_SESSION_TTL_MINUTES)
     with sqlite3.connect(settings.database_path) as connection:
         connection.row_factory = sqlite3.Row
         row = connection.execute(
@@ -79,8 +81,13 @@ def _resolve_user_from_session(settings: TrainingHubSettings, session_token: str
             WHERE s.token_sha256 = ?
               AND s.revoked_at IS NULL
               AND s.expires_at > ?
+              AND (u.is_admin = 0 OR s.created_at > ?)
             """,
-            (_session_token_hash(session_token, settings.secret_key), now),
+            (
+                _session_token_hash(session_token, settings.secret_key),
+                now.isoformat().replace("+00:00", "Z"),
+                oldest_admin_session.isoformat().replace("+00:00", "Z"),
+            ),
         ).fetchone()
     if row is None:
         return None

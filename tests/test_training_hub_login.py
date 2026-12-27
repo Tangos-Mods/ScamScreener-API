@@ -6,7 +6,7 @@ import html
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -744,6 +744,18 @@ def test_admin_sessions_are_shorter(hub: Hub, provider: Provider) -> None:
         for row in hub.rows("SELECT created_at, expires_at FROM sessions ORDER BY id")
     ]
     assert hours == [1, 12]
+
+
+def test_older_and_longer_sessions_of_admins_end_after_an_hour_too(hub: Hub) -> None:
+    app = hub.create_app()
+    admin, member = TestClient(app), TestClient(app)
+    hub.login(admin, hub.add_user("owner", admin=True))
+    hub.login(member, hub.add_user("member"))
+    created_at = (datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat().replace("+00:00", "Z")
+    hub.execute("UPDATE sessions SET created_at = ?, expires_at = '2099-01-01T00:00:00Z'", (created_at,))
+
+    assert admin.get("/dashboard", follow_redirects=False).headers["location"] == "/login"
+    assert member.get("/dashboard", follow_redirects=False).status_code == 200
 
 
 def test_only_admins_see_the_latest_admin_sign_ins(hub: Hub, provider: Provider) -> None:
