@@ -13,6 +13,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from ..config.settings import TrainingHubSettings
 from ..core.rendering import _render_admin
 from ..core.session_auth import _current_user_from_request
+from ..http.cloudflare_metrics import CloudflareMetrics
 from ..http.live_api_metrics import live_api_metrics_snapshot, merge_live_api_metrics_snapshots
 from ..http.persistent_api_metrics import combine_live_and_persistent_api_metrics
 from .public_utils import require_admin as _require_admin
@@ -65,6 +66,8 @@ async def _combined_live_api_metrics_snapshot(app: FastAPI, settings: TrainingHu
 
 
 def register_admin_analytics_routes(app: FastAPI, settings: TrainingHubSettings) -> None:
+    cloudflare = CloudflareMetrics(settings)
+
     @app.get("/admin/analytics", response_class=HTMLResponse)
     @app.get("/admin/analytics/statistics", response_class=HTMLResponse)
     async def admin_analytics_statistics(request: Request, notice: str = "", error: str = ""):
@@ -96,7 +99,11 @@ def register_admin_analytics_routes(app: FastAPI, settings: TrainingHubSettings)
             notice=notice,
             error=error,
             page="analytics_metrics",
-            extra_context={"live_api_metrics": await _combined_live_api_metrics_snapshot(request.app, settings)},
+            extra_context={
+                "live_api_metrics": await _combined_live_api_metrics_snapshot(request.app, settings),
+                "cloudflare_configured": cloudflare.is_configured,
+                "cloudflare": await cloudflare.snapshot() if cloudflare.is_configured else None,
+            },
         )
 
     @app.get("/admin/analytics/metrics/stream")

@@ -149,6 +149,8 @@ class TrainingHubSettings:
     site_hosting_location: str = "Ashburn, Virginia, USA"
     api_docs_enabled: bool = True
     internal_api_metrics_url: str = ""
+    cloudflare_api_token: str = ""
+    cloudflare_zone_id: str = ""
 
     @property
     def database_path(self) -> Path | str:
@@ -452,5 +454,7 @@ class TrainingHubSettings:
             site_hosting_location=site_hosting_location,
             api_docs_enabled=api_docs_enabled,
             internal_api_metrics_url=internal_api_metrics_url,
+            cloudflare_api_token=os.getenv("TRAINING_HUB_CLOUDFLARE_API_TOKEN", "").strip(),
+            cloudflare_zone_id=os.getenv("TRAINING_HUB_CLOUDFLARE_ZONE_ID", "").strip(),
         )
 

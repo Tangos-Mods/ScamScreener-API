@@ -212,6 +212,7 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_ADMIN_SUBJECTS` numeric GitHub user ids of the admins, from `https://api.github.com/users/<name>`; required in production and whenever every GitHub account may sign in. Exactly these accounts are admins. The hub checks it at every start, at every sign-in, and after a restore
 - `TRAINING_HUB_TRUSTED_PROXIES` optional, comma-separated exact IPs or CIDR ranges (`docker-compose.yml` keeps `127.0.0.1` for the internal healthcheck and appends the internal Caddy IP automatically)
 - `TRAINING_HUB_PROJECT_ROOT` optional
+- `TRAINING_HUB_CLOUDFLARE_API_TOKEN` and `TRAINING_HUB_CLOUDFLARE_ZONE_ID` optional; with both, Admin Analytics > Metrics also shows what Cloudflare received and answered from its cache. The token only needs the permission Zone > Analytics > Read for this zone
 - `SCAMSCREENER_INTERNAL_API_METRICS_URL` optional absolute internal URL for aggregating live API metrics from a separate API process or container
 - `MARKETGUARD_HYPIXEL_API_BASE_URL` default `https://api.hypixel.net/v2`
 - `MARKETGUARD_REQUEST_TIMEOUT_SECONDS` default `10`
