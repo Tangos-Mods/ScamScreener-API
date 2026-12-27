@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from .cache import CachedResponse, ResponseCacheChain
 from .client import HypixelPlayerClient, MojangNameClient
 from .config import MarketGuardSettings
 from .exceptions import HypixelAuthenticationError, HypixelRateLimitError, HypixelUpstreamError, MojangUpstreamError
@@ -16,12 +17,37 @@ from .nbt import parse_inventory_nbt
 logger = logging.getLogger(__name__)
 
 _SKILL_DEFINITION_CACHE_TTL_SECONDS = 60 * 60
+_NAME_CACHE_TTL_SECONDS = 24 * 60 * 60
+# The first login never changes. A name can go to another account 37 days after a change.
+_FIRST_LOGIN_CACHE_TTL_SECONDS = 30 * 24 * 60 * 60
+_RESULT_FRESH_SECONDS = 10 * 60
+# After that, a result is only used while Hypixel does not answer.
+_RESULT_CACHE_TTL_SECONDS = 24 * 60 * 60
 
 
 @dataclass(frozen=True, slots=True)
 class _PlayerIdentity:
     uuid: str
     name: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _KnownPlayer:
+    """What the cache has about a player."""
+
+    identity: _PlayerIdentity
+    result: dict[str, Any] | None
+    first_login: dict[str, Any] | None
+
+    @property
+    def is_fresh(self) -> bool:
+        return self.result is not None and _epoch_millis() - self.result["fetchedAt"] < _RESULT_FRESH_SECONDS * 1_000
+
+    @property
+    def needed_requests(self) -> int:
+        if self.is_fresh:
+            return 0
+        return 1 if self.first_login is not None else 2  # /skyblock/profiles and maybe /player
 
 
 class PlayerService:
@@ -31,8 +57,10 @@ class PlayerService:
         hypixel_client: HypixelPlayerClient | None = None,
         mojang_client: MojangNameClient | None = None,
         max_concurrency: int | None = None,
+        cache: ResponseCacheChain | None = None,
     ) -> None:
         self._settings = settings
+        self._cache = cache
         self._hypixel_client = hypixel_client or HypixelPlayerClient(settings)
         self._mojang_client = mojang_client or MojangNameClient(settings)
         configured_concurrency = settings.players_max_upstream_concurrency if max_concurrency is None else max_concurrency
@@ -66,23 +94,46 @@ class PlayerService:
         identities = await asyncio.gather(
             *(self._resolve_identity(query.player) for query in unique_queries.values()), return_exceptions=True
         )
-        found = sum(isinstance(identity, _PlayerIdentity) for identity in identities)
-        if found:
-            await self._hypixel_client.reserve_requests(2 * found)  # /player and /skyblock/profiles
+        known_players = {
+            key: await self._known_player(identity, query)
+            for (key, query), identity in zip(unique_queries.items(), identities, strict=True)
+            if isinstance(identity, _PlayerIdentity)
+        }
+        needed_requests = sum(known.needed_requests for known in known_players.values())
+        limit_reached = False
+        if needed_requests:
+            try:
+                await self._hypixel_client.reserve_requests(needed_requests)
+            except HypixelRateLimitError:
+                if any(known.result is None for known in known_players.values()):
+                    raise
+                limit_reached = True
+        used_old_result = False
 
         async def _lookup(
             key: tuple[str, str],
             query: PlayerProfileQuery,
             identity: _PlayerIdentity | BaseException | None,
         ) -> tuple[tuple[str, str], dict[str, object]]:
+            nonlocal used_old_result
+            known = known_players.get(key)
+            old_result = known.result if known else None
+            if known and old_result and (known.is_fresh or limit_reached):
+                used_old_result = used_old_result or not known.is_fresh
+                return key, old_result
             try:
                 if isinstance(identity, BaseException):
                     raise identity
-                return key, await self._lookup_player(query, identity, skills)
-            except (HypixelAuthenticationError, HypixelRateLimitError):
+                return key, await self._lookup_player(query, known, skills)
+            except HypixelAuthenticationError:
                 raise
-            except (HypixelUpstreamError, MojangUpstreamError):
-                logger.warning("Player lookup is temporarily unavailable.")
+            except (HypixelUpstreamError, MojangUpstreamError) as exc:
+                if old_result:
+                    used_old_result = True
+                    return key, old_result
+                if isinstance(exc, HypixelRateLimitError):
+                    raise
+                logger.warning("Player lookup is temporarily unavailable: %s", exc)
                 return key, self._unavailable_result(query, identity)
             except Exception:
                 # One player nobody foresaw must not cost the other players of the batch their answer.
@@ -97,7 +148,7 @@ class PlayerService:
         )
         results_by_key = dict(looked_up)
         return {
-            "status": "ok",
+            "status": "stale" if used_old_result else "ok",
             "players": [dict(results_by_key[key]) for key in query_keys],
         }
 
@@ -222,10 +273,10 @@ class PlayerService:
     async def _lookup_player(
         self,
         query: PlayerProfileQuery,
-        identity: _PlayerIdentity | None,
+        known: _KnownPlayer | None,
         skill_definitions: dict[str, dict[str, Any]] | None,
     ) -> dict[str, object]:
-        if identity is None:
+        if known is None:
             return {
                 "status": "not_found",
                 "uuid": None,
@@ -237,16 +288,64 @@ class PlayerService:
                 "unavailableFields": [],
             }
 
-        player, profiles = await asyncio.gather(
-            self._fetch_player(identity.uuid),
+        identity = known.identity
+        first_login, profiles = await asyncio.gather(
+            self._load_first_login(known),
             self._fetch_profiles(identity.uuid),
         )
-        fetched_at = _epoch_millis()
+        result = self._player_result(query, identity, first_login, profiles, skill_definitions)
+        # Without the definitions the skills are missing, although Hypixel has them.
+        if skill_definitions is not None:
+            await self._write_cache(_result_cache_key(identity, query), result, _RESULT_CACHE_TTL_SECONDS)
+        return result
+
+    async def _known_player(self, identity: _PlayerIdentity, query: PlayerProfileQuery) -> _KnownPlayer:
+        return _KnownPlayer(
+            identity=identity,
+            result=await self._read_cache(_result_cache_key(identity, query)),
+            first_login=await self._read_cache(_first_login_cache_key(identity)),
+        )
+
+    async def _load_first_login(self, known: _KnownPlayer) -> dict[str, Any] | None:
+        """Name and first login of the player, or None if they never joined Hypixel."""
+        if known.first_login is not None:
+            # A name that was just resolved is newer than the cached one.
+            return {**known.first_login, "name": known.identity.name or known.first_login["name"]}
+        player = await self._fetch_player(known.identity.uuid)
         if player is None:
+            return None
+        first_login = {
+            "name": _safe_text(player.get("displayname")) or known.identity.name,
+            "firstJoin": _non_negative_int(player.get("firstLogin")),
+        }
+        if first_login["firstJoin"] is not None:
+            await self._write_cache(
+                _first_login_cache_key(known.identity), first_login, _FIRST_LOGIN_CACHE_TTL_SECONDS
+            )
+        return first_login
+
+    async def _read_cache(self, key: str) -> dict[str, Any] | None:
+        cached = await self._cache.get(key) if self._cache is not None else None
+        return cached.payload if cached is not None else None
+
+    async def _write_cache(self, key: str, payload: dict[str, Any], ttl_seconds: int) -> None:
+        if self._cache is not None:
+            await self._cache.set(key, CachedResponse(payload=payload, is_stale=False), ttl_seconds)
+
+    @staticmethod
+    def _player_result(
+        query: PlayerProfileQuery,
+        identity: _PlayerIdentity,
+        first_login: dict[str, Any] | None,
+        profiles: list[dict[str, Any]],
+        skill_definitions: dict[str, dict[str, Any]] | None,
+    ) -> dict[str, object]:
+        fetched_at = _epoch_millis()
+        if first_login is None:
             return _result("not_found", identity=identity, fetched_at=fetched_at, source="hypixel")
 
-        name = _safe_text(player.get("displayname")) or identity.name
-        first_join = _non_negative_int(player.get("firstLogin"))
+        name = first_login["name"]
+        first_join = first_login["firstJoin"]
         requested_profile_id = _normalize_uuid(query.profileId)
         if requested_profile_id is None:
             profile = next((candidate for candidate in profiles if candidate.get("selected") is True), None)
@@ -351,11 +450,16 @@ class PlayerService:
         if player_uuid is not None:
             return _PlayerIdentity(uuid=player_uuid, name=None)
 
+        cache_key = f"player-name:v1:{player.strip().lower()}"
+        cached = await self._read_cache(cache_key)
+        if cached is not None:
+            return _PlayerIdentity(uuid=cached["uuid"], name=cached["name"])
         async with self._upstream_semaphore:
             resolved = await self._mojang_client.resolve_name(player)
         if resolved is None:
             return None
         resolved_uuid, resolved_name = resolved
+        await self._write_cache(cache_key, {"uuid": resolved_uuid, "name": resolved_name}, _NAME_CACHE_TTL_SECONDS)
         return _PlayerIdentity(uuid=resolved_uuid, name=resolved_name)
 
     async def _fetch_player(self, player_uuid: str) -> dict[str, Any] | None:
@@ -365,6 +469,14 @@ class PlayerService:
     async def _fetch_profiles(self, player_uuid: str) -> list[dict[str, Any]]:
         async with self._upstream_semaphore:
             return await self._hypixel_client.fetch_profiles(player_uuid)
+
+
+def _result_cache_key(identity: _PlayerIdentity, query: PlayerProfileQuery) -> str:
+    return f"player:v1:{identity.uuid}:{_normalize_uuid(query.profileId) or 'selected'}"
+
+
+def _first_login_cache_key(identity: _PlayerIdentity) -> str:
+    return f"player-first-login:v1:{identity.uuid}"
 
 
 def _result(

@@ -50,7 +50,7 @@ def create_marketguard_app(
         storage = storage or MarketGuardStorage(runtime_settings.database_url, runtime_settings.history_retention_days)
     lowestbin_service = service or LowestBinService(runtime_settings, storage=storage)
     runtime_bazaar_service = bazaar_service or BazaarService(runtime_settings, storage=storage)
-    runtime_player_service = player_service or PlayerService(runtime_settings)
+    runtime_player_service = player_service or PlayerService(runtime_settings, cache=runtime_response_cache)
     persistent_api_metrics = PersistentApiMetricsRecorder(runtime_settings.database_url)
     refresh_supervisor = build_refresh_supervisor(
         runtime_settings,

@@ -2832,7 +2832,7 @@ class _SharedMemoryCacheBackend:
     async def get(self, key: str) -> CachedResponse | None:
         return self._shared_entries.get(str(key))
 
-    async def set(self, key: str, entry: CachedResponse) -> None:
+    async def set(self, key: str, entry: CachedResponse, ttl_seconds: int | None = None) -> None:
         self._shared_entries[str(key)] = entry
 
     async def aclose(self) -> None:
