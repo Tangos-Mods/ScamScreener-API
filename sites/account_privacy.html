@@ -56,16 +56,16 @@
             <h3>Your account</h3>
             <dl class="fate">
                 <dt>Deleted</dt>
-                <dd>Your uploads and cases as above, and your account with its sign-ins, sessions and activity.{% if current_user.is_admin == 1 %} Training runs you started go too, with their bundles.{% endif %}</dd>
+                <dd>Everything: your uploads and cases as above, your linked client IDs, and your account with its sign-ins, sessions and activity.{% if current_user.is_admin == 1 %} Training runs you started go too, with their bundles.{% endif %}</dd>
                 <dt>Kept</dt>
-                <dd>The client IDs, no longer linked to you. The mod can go on uploading.</dd>
+                <dd>Cases that someone else sent in too. If the mod uploads again, it does so without an account.</dd>
                 {% if current_user.is_admin == 1 %}
                     <dt>Note</dt>
                     <dd>The last admin account cannot be deleted.</dd>
                 {% endif %}
             </dl>
         </div>
-        {% call ui.ask_first("Delete your account", "/account/privacy/account/delete", csrf_token, button="Delete account", keep="Keep it", open=active_action == "account-delete", error=action_error if active_action == "account-delete") %}
+        {% call ui.ask_first("Delete account completely", "/account/privacy/account/delete", csrf_token, button="Delete completely", keep="Keep it", open=active_action == "account-delete", error=action_error if active_action == "account-delete") %}
             {{ confirm_field("delete_account_confirmation", "DELETE MY ACCOUNT", "account-delete") }}
         {% endcall %}
     </div>

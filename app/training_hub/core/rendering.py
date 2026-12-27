@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
@@ -8,6 +9,7 @@ from fastapi import Request
 from fastapi.templating import Jinja2Templates
 
 from ..config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TrainingHubSettings
+from ..infra import db as sqlite3
 from .access_policies import _access_policies, _effective_registration_mode
 from .admin_ops import (
     _admin_audit_logs,
@@ -101,8 +103,25 @@ def _dashboard_context(
         active_session_count=len(_user_active_sessions(settings.database_path, user_id, None)),
         linked_external_identities=external_identities_for_user(settings, user_id),
         linked_client_identity_count=len(_user_linked_client_identities(settings.database_path, user_id)),
+        admin_sign_ins=_latest_admin_sign_ins(settings.database_path) if int(user["is_admin"]) == 1 else [],
     )
     return context
+
+
+def _latest_admin_sign_ins(database_path: Path | str) -> list[dict[str, Any]]:
+    with sqlite3.connect(database_path) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            """
+            SELECT a.created_at, u.username
+            FROM audit_logs a
+            JOIN users u ON u.id = a.actor_user_id
+            WHERE a.action = 'auth.external.login.success' AND u.is_admin = 1
+            ORDER BY a.id DESC
+            LIMIT 3
+            """
+        ).fetchall()
+    return [dict(row.items()) for row in rows]
 
 
 def _signed_in_context(

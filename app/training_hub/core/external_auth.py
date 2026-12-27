@@ -7,7 +7,6 @@ import logging
 import re
 import secrets
 import threading
-import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -28,13 +27,10 @@ logger = logging.getLogger(__name__)
 
 EXTERNAL_AUTH_STATE_TTL_MINUTES = 10
 EXTERNAL_AUTH_PROVIDER_GITHUB = "github"
-EXTERNAL_AUTH_PROVIDER_AUTHELIA = "authelia"
 # In the GitHub user name allowlist: everybody with a GitHub account may sign in.
 ANY_GITHUB_ACCOUNT = "*"
 _GITHUB_ISSUER = "https://github.com"
 _HTTP_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
-_OIDC_DISCOVERY_TTL_SECONDS = 600.0
-_OIDC_DISCOVERY_RETRY_SECONDS = 15.0
 _MAX_USERNAME_LENGTH = 64
 _BROWSER_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,128}")
 # Marks a state that confirms an account action instead of signing somebody in. A redirect path always
@@ -66,14 +62,6 @@ def external_auth_provider_options(settings: TrainingHubSettings) -> list[dict[s
                 ),
             }
         )
-    if settings.authelia_oidc_enabled:
-        providers.append(
-            {
-                "name": EXTERNAL_AUTH_PROVIDER_AUTHELIA,
-                "label": "Continue with Authelia",
-                "description": "Use your approved Authelia identity to sign in.",
-            }
-        )
     return providers
 
 
@@ -85,8 +73,6 @@ def external_auth_provider_enabled(settings: TrainingHubSettings, provider: str)
     normalized = str(provider or "").strip().lower()
     if normalized == EXTERNAL_AUTH_PROVIDER_GITHUB:
         return settings.github_oauth_enabled
-    if normalized == EXTERNAL_AUTH_PROVIDER_AUTHELIA:
-        return settings.authelia_oidc_enabled
     return False
 
 
@@ -94,8 +80,6 @@ def external_auth_provider_display_name(provider: str) -> str:
     normalized = str(provider or "").strip().lower()
     if normalized == EXTERNAL_AUTH_PROVIDER_GITHUB:
         return "GitHub"
-    if normalized == EXTERNAL_AUTH_PROVIDER_AUTHELIA:
-        return "Authelia"
     return "External provider"
 
 
@@ -120,14 +104,12 @@ def create_external_auth_redirect(
 
     state = secrets.token_urlsafe(24)
     code_verifier = secrets.token_urlsafe(48)
-    nonce = secrets.token_urlsafe(24)
     # The address comes first: while the provider cannot be reached, nothing is stored.
     authorization_url = _authorization_url_for_provider(
         settings,
         provider=normalized_provider,
         state=state,
         code_verifier=code_verifier,
-        nonce=nonce,
     )
     _store_external_auth_state(
         settings,
@@ -135,7 +117,6 @@ def create_external_auth_redirect(
         state=state,
         browser_key=browser_key,
         code_verifier=code_verifier,
-        nonce=nonce,
         redirect_path=(
             _sanitize_redirect_path(next_path)
             if confirm_flow_id is None
@@ -182,13 +163,6 @@ def complete_external_auth_exchange(
             code=code,
             code_verifier=str(flow["code_verifier"]),
         )
-    elif normalized_provider == EXTERNAL_AUTH_PROVIDER_AUTHELIA:
-        profile = _authelia_profile_from_code(
-            settings,
-            code=code,
-            code_verifier=str(flow["code_verifier"]),
-            expected_nonce=str(flow["nonce"]),
-        )
     else:
         return {"ok": False, "error": "External provider is not supported.", "status_code": 404}
 
@@ -213,7 +187,6 @@ def _authorization_url_for_provider(
     provider: str,
     state: str,
     code_verifier: str,
-    nonce: str,
 ) -> str:
     redirect_uri = _callback_url(settings, provider)
     challenge = _pkce_code_challenge(code_verifier)
@@ -229,20 +202,6 @@ def _authorization_url_for_provider(
             "code_challenge_method": "S256",
         }
         return "https://github.com/login/oauth/authorize?" + urlencode(params)
-
-    if provider == EXTERNAL_AUTH_PROVIDER_AUTHELIA:
-        discovery = _OIDC_DISCOVERY.get(settings.authelia_oidc_issuer_url)
-        params = {
-            "client_id": settings.authelia_oidc_client_id,
-            "redirect_uri": redirect_uri,
-            "response_type": "code",
-            "scope": " ".join(settings.authelia_oidc_scopes),
-            "state": state,
-            "nonce": nonce,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-        }
-        return str(discovery["authorization_endpoint"]) + "?" + urlencode(params)
 
     raise ValueError(f"Unsupported external auth provider: {provider}")
 
@@ -286,7 +245,6 @@ def _store_external_auth_state(
     state: str,
     browser_key: str,
     code_verifier: str,
-    nonce: str,
     redirect_path: str,
 ) -> None:
     with sqlite3.connect(settings.database_path) as connection:
@@ -300,14 +258,13 @@ def _store_external_auth_state(
                 nonce,
                 redirect_path,
                 expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, '', ?, ?)
             """,
             (
                 _now_utc_iso(),
                 provider,
                 _state_hash(state, browser_key, settings.secret_key),
                 code_verifier,
-                nonce,
                 redirect_path,
                 _state_expiry(),
             ),
@@ -328,7 +285,7 @@ def _consume_external_auth_state(
         connection.row_factory = sqlite3.Row
         row = connection.execute(
             """
-            SELECT id, provider, code_verifier, nonce, redirect_path, expires_at
+            SELECT id, provider, code_verifier, redirect_path, expires_at
             FROM external_auth_states
             WHERE state_sha256 = ?
             """,
@@ -352,55 +309,8 @@ def _consume_external_auth_state(
         "ok": True,
         "id": int(row["id"]),
         "code_verifier": str(row["code_verifier"]),
-        "nonce": str(row["nonce"]),
         "redirect_path": redirect_path,
     }
-
-
-class _OidcDiscoveryCache:
-    """Keeps the provider's endpoints for some minutes, and a failure for some seconds.
-
-    Every sign-in needs the document twice. One request at a time fetches it, so a provider that does
-    not answer costs one timeout and not one per visitor.
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._documents: dict[str, tuple[float, dict[str, Any] | None]] = {}
-
-    def get(self, issuer_url: str) -> dict[str, Any]:
-        issuer = str(issuer_url or "").strip().rstrip("/")
-        with self._lock:
-            valid_until, document = self._documents.get(issuer, (0.0, None))
-            if time.monotonic() >= valid_until:
-                # Set first: a fetch that fails keeps this entry until the next try.
-                self._documents[issuer] = (time.monotonic() + _OIDC_DISCOVERY_RETRY_SECONDS, None)
-                document = _oidc_discovery_document(issuer)
-                self._documents[issuer] = (time.monotonic() + _OIDC_DISCOVERY_TTL_SECONDS, document)
-        if document is None:
-            raise ValueError("OIDC discovery failed a moment ago and is not repeated yet.")
-        return document
-
-    def clear(self) -> None:
-        with self._lock:
-            self._documents.clear()
-
-
-_OIDC_DISCOVERY = _OidcDiscoveryCache()
-
-
-def _oidc_discovery_document(issuer_url: str) -> dict[str, Any]:
-    issuer = str(issuer_url or "").strip().rstrip("/")
-    well_known_url = f"{issuer}/.well-known/openid-configuration"
-    payload = _http_get_json(well_known_url)
-    if not isinstance(payload, dict):
-        raise ValueError("OIDC discovery returned an invalid JSON payload.")
-    if str(payload.get("issuer", "")).strip().rstrip("/") != issuer:
-        raise ValueError("OIDC discovery issuer did not match the configured Authelia issuer.")
-    for required_key in ("authorization_endpoint", "token_endpoint", "userinfo_endpoint"):
-        if not str(payload.get(required_key, "")).strip():
-            raise ValueError(f"OIDC discovery document is missing {required_key}.")
-    return payload
 
 
 def _http_get_json(url: str, *, headers: dict[str, str] | None = None) -> Any:
@@ -415,10 +325,9 @@ def _http_post_form_json(
     *,
     data: dict[str, str],
     headers: dict[str, str] | None = None,
-    auth: httpx.Auth | None = None,
 ) -> dict[str, Any]:
     with httpx.Client(timeout=_HTTP_TIMEOUT, follow_redirects=False) as client:
-        response = client.post(url, data=data, headers=headers, auth=auth)
+        response = client.post(url, data=data, headers=headers)
     _raise_for_http_error(response)
     payload = response.json()
     if not isinstance(payload, dict):
@@ -473,53 +382,6 @@ def _github_profile_from_code(
     )
 
 
-def _authelia_profile_from_code(
-    settings: TrainingHubSettings,
-    *,
-    code: str,
-    code_verifier: str,
-    expected_nonce: str,
-) -> ExternalAuthProfile:
-    discovery = _OIDC_DISCOVERY.get(settings.authelia_oidc_issuer_url)
-    token_payload = _http_post_form_json(
-        str(discovery["token_endpoint"]),
-        data={
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": _callback_url(settings, EXTERNAL_AUTH_PROVIDER_AUTHELIA),
-            "code_verifier": code_verifier,
-        },
-        auth=httpx.BasicAuth(settings.authelia_oidc_client_id, settings.authelia_oidc_client_secret),
-    )
-    access_token = str(token_payload.get("access_token", "")).strip()
-    if not access_token:
-        raise ValueError("Authelia did not return an access token.")
-    if str(token_payload.get("token_type", "Bearer")).strip().lower() != "bearer":
-        raise ValueError("Authelia returned an unsupported token type.")
-
-    userinfo_payload = _http_get_json(
-        str(discovery["userinfo_endpoint"]),
-        headers={"Authorization": f"Bearer {access_token}"},
-    )
-    if not isinstance(userinfo_payload, dict):
-        raise ValueError("Authelia returned an invalid userinfo response.")
-    subject = str(userinfo_payload.get("sub", "")).strip()
-    if not subject:
-        raise ValueError("Authelia did not return a stable user identifier.")
-
-    if "nonce" in userinfo_payload and str(userinfo_payload.get("nonce", "")).strip() != expected_nonce:
-        raise ValueError("Authelia userinfo nonce did not match the original login request.")
-
-    # "name" is a display name that people can choose themselves, so it never stands in for the user name.
-    username = str(userinfo_payload.get("preferred_username", "") or "").strip().lower()
-    return ExternalAuthProfile(
-        provider=EXTERNAL_AUTH_PROVIDER_AUTHELIA,
-        issuer=str(discovery["issuer"]).strip().rstrip("/"),
-        subject=subject,
-        username=username,
-    )
-
-
 def _refused_profile(provider: str) -> dict[str, Any]:
     label = external_auth_provider_display_name(provider)
     return {"ok": False, "error": f"This {label} account is not allowed to sign in.", "status_code": 403}
@@ -531,9 +393,6 @@ def _authorize_external_profile(settings: TrainingHubSettings, profile: External
             return {"ok": True}
         allowed_subjects = settings.github_oauth_allowed_subjects
         allowed_usernames = settings.github_oauth_allowed_logins
-    elif profile.provider == EXTERNAL_AUTH_PROVIDER_AUTHELIA:
-        allowed_subjects = settings.authelia_oidc_allowed_subjects
-        allowed_usernames = settings.authelia_oidc_allowed_usernames
     else:
         return {"ok": False, "error": "External provider is not supported.", "status_code": 404}
 
@@ -548,10 +407,8 @@ def _username_belongs_to_another_identity(settings: TrainingHubSettings, profile
     """Whether the allowed user name was last used by somebody else.
 
     GitHub hands out a released name again. The person who signs in with it then is not the one the operator
-    allowed. Authelia keeps the id of a name, so a new id there only means that its storage is new.
+    allowed.
     """
-    if profile.provider != EXTERNAL_AUTH_PROVIDER_GITHUB:
-        return False
     username = str(profile.username or "").strip().lower()[:_MAX_USERNAME_LENGTH]
     with sqlite3.connect(settings.database_path) as connection:
         rows = connection.execute(
@@ -569,8 +426,6 @@ def _log_access_warnings(settings: TrainingHubSettings) -> None:
             "TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS allows people by GitHub user name. Names can change hands, "
             "TRAINING_HUB_GITHUB_OAUTH_ALLOWED_SUBJECTS with the numeric account id is safer."
         )
-    if settings.authelia_oidc_enabled and settings.is_production and not settings.authelia_oidc_issuer_url.lower().startswith("https://"):
-        logger.warning("TRAINING_HUB_AUTHELIA_OIDC_ISSUER_URL does not use https, so sign-ins are sent unencrypted.")
     if settings.external_auth_enabled and _effective_registration_mode(settings.registration_mode, {}) != "open":
         logger.warning(
             "TRAINING_HUB_REGISTRATION_MODE is not 'open': only existing accounts and the people in "
@@ -580,8 +435,41 @@ def _log_access_warnings(settings: TrainingHubSettings) -> None:
         has_accounts = connection.execute("SELECT id FROM users LIMIT 1").fetchone() is not None
         if has_accounts and not _has_admin(connection):
             logger.warning(
-                "This hub has no admin. The first person in TRAINING_HUB_ADMIN_SUBJECTS who signs in becomes one."
+                "This hub has no admin. The people in TRAINING_HUB_ADMIN_SUBJECTS become admins when they sign in."
             )
+
+
+def _apply_admin_settings(connection, settings: TrainingHubSettings) -> int:
+    """Give the admin role to exactly the accounts in TRAINING_HUB_ADMIN_SUBJECTS. Whoever it changes signs in again."""
+    if not settings.admin_subjects:
+        return 0
+    wanted = {
+        int(row[0])
+        for row in connection.execute(
+            "SELECT user_id, subject FROM external_identities WHERE provider = ? AND issuer = ?",
+            (EXTERNAL_AUTH_PROVIDER_GITHUB, _GITHUB_ISSUER),
+        ).fetchall()
+        if str(row[1]) in settings.admin_subjects
+    }
+    current = {int(row[0]) for row in connection.execute("SELECT id FROM users WHERE is_admin = 1").fetchall()}
+    changed = sorted(wanted ^ current)
+    for user_id in changed:
+        _change_role(connection, user_id, is_admin=user_id in wanted)
+    return len(changed)
+
+
+def _change_role(connection, user_id: int, *, is_admin: bool) -> None:
+    connection.execute("UPDATE users SET is_admin = ? WHERE id = ?", (1 if is_admin else 0, user_id))
+    connection.execute(
+        "UPDATE sessions SET revoked_at = ?, revoke_reason = 'role-change' WHERE user_id = ? AND revoked_at IS NULL",
+        (_now_utc_iso(), user_id),
+    )
+
+
+def _sync_admins(settings: TrainingHubSettings) -> int:
+    return sqlite3.run_in_transaction(
+        settings.database_path, lambda connection: _apply_admin_settings(connection, settings)
+    )
 
 
 def _end_sessions_without_allowed_identity(settings: TrainingHubSettings) -> int:
@@ -660,11 +548,9 @@ def _sign_in_external_identity(settings: TrainingHubSettings, profile: ExternalA
         if user is not None:
             user_id = int(user["id"])
             is_admin = int(user["is_admin"]) == 1
-            if not is_admin and profile.subject in settings.admin_subjects and not _has_admin(connection):
-                # The setting was wrong when the account was created. Nobody else could correct that.
-                connection.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (user_id,))
-                is_admin = True
-                logger.warning("Account %s became admin, because it is in the admin settings and there was no admin.", user_id)
+            if settings.admin_subjects and is_admin != (profile.subject in settings.admin_subjects):
+                is_admin = not is_admin
+                _change_role(connection, user_id, is_admin=is_admin)
             if login_disabled and not is_admin:
                 return _login_disabled(user_id)
             connection.execute(

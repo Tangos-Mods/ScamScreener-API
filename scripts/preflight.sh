@@ -135,11 +135,6 @@ main() {
     local github_client_secret
     local github_allowed_logins
     local github_allowed_subjects
-    local authelia_issuer_url
-    local authelia_client_id
-    local authelia_client_secret
-    local authelia_allowed_usernames
-    local authelia_allowed_subjects
     local admin_subjects
 
     caddy_site_address="$(read_env_value "CADDY_SITE_ADDRESS")"
@@ -164,11 +159,6 @@ main() {
     github_client_secret="$(read_env_value "TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET" 2>/dev/null || true)"
     github_allowed_logins="$(read_env_value "TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS" 2>/dev/null || true)"
     github_allowed_subjects="$(read_env_value "TRAINING_HUB_GITHUB_OAUTH_ALLOWED_SUBJECTS" 2>/dev/null || true)"
-    authelia_issuer_url="$(read_env_value "TRAINING_HUB_AUTHELIA_OIDC_ISSUER_URL" 2>/dev/null || true)"
-    authelia_client_id="$(read_env_value "TRAINING_HUB_AUTHELIA_OIDC_CLIENT_ID" 2>/dev/null || true)"
-    authelia_client_secret="$(read_env_value "TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET" 2>/dev/null || true)"
-    authelia_allowed_usernames="$(read_env_value "TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_USERNAMES" 2>/dev/null || true)"
-    authelia_allowed_subjects="$(read_env_value "TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_SUBJECTS" 2>/dev/null || true)"
     admin_subjects="$(read_env_value "TRAINING_HUB_ADMIN_SUBJECTS" 2>/dev/null || true)"
 
     if [[ -z "${db_managed}" && "${env_name}" == "production" ]]; then
@@ -225,27 +215,16 @@ main() {
         fi
     fi
 
-    if [[ -n "${authelia_issuer_url}" || -n "${authelia_client_id}" || -n "${authelia_client_secret}" ]]; then
-        if [[ -z "${authelia_issuer_url}" || -z "${authelia_client_id}" || -z "${authelia_client_secret}" ]]; then
-            echo "TRAINING_HUB_AUTHELIA_OIDC_ISSUER_URL, TRAINING_HUB_AUTHELIA_OIDC_CLIENT_ID, and TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET must be set together." >&2
-            exit 1
-        fi
-        if [[ -z "${authelia_allowed_usernames}" && -z "${authelia_allowed_subjects}" ]]; then
-            echo "Configure at least one Authelia OIDC allowlist: TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_USERNAMES or TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_SUBJECTS." >&2
-            exit 1
-        fi
-    fi
-
-    if [[ -z "${github_client_id}" && -z "${authelia_issuer_url}" ]]; then
-        echo "Configure at least one external sign-in provider: GitHub OAuth and/or Authelia OIDC." >&2
+    if [[ -z "${github_client_id}" ]]; then
+        echo "Configure the sign-in with GitHub: TRAINING_HUB_GITHUB_OAUTH_CLIENT_ID and TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET." >&2
         exit 1
     fi
 
     if [[ -z "${admin_subjects}" ]]; then
-        echo "Set TRAINING_HUB_ADMIN_SUBJECTS to the account id of the admin, for GitHub the number from https://api.github.com/users/<name>." >&2
+        echo "Set TRAINING_HUB_ADMIN_SUBJECTS to the GitHub account id of the admin, the number from https://api.github.com/users/<name>." >&2
         exit 1
     fi
-    if [[ -z "${authelia_issuer_url}" && ! "${admin_subjects}" =~ ^[0-9]+(\ *,\ *[0-9]+)*$ ]]; then
+    if [[ ! "${admin_subjects}" =~ ^[0-9]+(\ *,\ *[0-9]+)*$ ]]; then
         echo "TRAINING_HUB_ADMIN_SUBJECTS must contain numeric GitHub user ids, not names. https://api.github.com/users/<name> shows the id." >&2
         exit 1
     fi

@@ -18,7 +18,7 @@ from app.training_hub.core.pipeline import _run_training_pipeline
 from app.training_hub.core.recovery import _run_retention_cleanup
 from app.training_hub.core.upload_workflow import _accept_training_upload
 from app.training_hub.infra import db as sqlite3
-from training_hub_support import Hub, case_payload, csrf_token, encode_cases, hub  # noqa: F401
+from training_hub_support import Hub, case_payload, confirm_admin, csrf_token, encode_cases, hub  # noqa: F401
 
 LONG_AGO = "2001-01-01T00:00:00Z"
 NOW_ISH = "2099-01-01T00:00:00Z"
@@ -244,6 +244,7 @@ def test_quarantine_bundle_keeps_one_case_per_line(hub: Hub) -> None:
         (hub.settings.quarantine_dir / f"{index}.jsonl").write_bytes(encode_cases(case))
     client = TestClient(hub.create_app())
     hub.login(client, hub.add_user("owner", admin=True))
+    confirm_admin(hub.settings, client)
 
     response = client.get("/admin/quarantine/bundle")
 
@@ -284,6 +285,27 @@ def test_account_with_every_kind_of_reference_can_be_deleted(hub: Hub) -> None:
     assert hub.scalar("SELECT COUNT(*) FROM training_cases") == 0
     assert not stored_path.exists()
     assert _names(hub.settings.bundles_dir) == []
+    assert hub.scalar("SELECT COUNT(*) FROM client_identities") == 0
+
+    # The mod knows nothing of the deletion. Its next upload starts anew, without an account.
+    _upload(hub, case_payload("later"), client_id="client-1")
+    assert hub.rows("SELECT normalized_client_id, linked_user_id FROM client_identities") == [
+        {"normalized_client_id": "client-1", "linked_user_id": None}
+    ]
+
+
+def test_cases_others_sent_too_survive_the_deletion_of_an_account(hub: Hub) -> None:
+    hub.add_user("owner", admin=True)
+    leaving, bob = hub.add_user("leaving"), hub.add_user("bob")
+    _upload(hub, case_payload("shared"), client_id="client-1")
+    hub.execute("UPDATE client_identities SET linked_user_id = ?", (leaving,))
+    _upload(hub, case_payload("shared"), user_id=bob)
+
+    assert _delete_user_account(hub.settings, leaving)["ok"]
+
+    assert hub.rows("SELECT case_id, created_by_client_identity_id FROM training_cases") == [
+        {"case_id": "shared", "created_by_client_identity_id": None}
+    ]
 
 
 def test_two_admins_leaving_at_once_never_leave_the_hub_without_an_admin(hub: Hub) -> None:

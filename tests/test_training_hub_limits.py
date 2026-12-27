@@ -32,6 +32,7 @@ from tests.training_hub_support import (
     anonymous_headers,
     anonymous_upload,
     case_payload,
+    confirm_admin,
     csrf_token,
     encode_cases,
     hub,  # noqa: F401
@@ -156,6 +157,7 @@ def test_large_files_of_admins_wait_on_the_data_volume(hub: Hub, monkeypatch: py
     )
     with TestClient(hub.create_app()) as client:
         hub.login(client, hub.add_user("owner", admin=True))
+        confirm_admin(hub.settings, client)
         response = client.post(
             "/admin/backups/restore",
             data={"csrf_token": csrf_token(client)},

@@ -20,6 +20,7 @@ from ..config.settings import TrainingHubSettings
 from ..core.common import _is_path_within
 from .public_utils import (
     RowId,
+    ask_admin_to_confirm as _ask_admin_to_confirm,
     read_upload_bytes as _read_upload_bytes,
     request_meta as _request_meta,
 )
@@ -99,12 +100,14 @@ def register_public_dashboard_upload_routes(app: FastAPI, settings: TrainingHubS
         upload_row = await run_in_threadpool(_load_upload_sync, upload_id)
         if upload_row is None:
             raise HTTPException(status_code=404, detail="Upload not found.")
-        if (
-            upload_row["user_id"] != int(user["id"])
-            and upload_row["linked_user_id"] != int(user["id"])
-            and int(user["is_admin"]) != 1
-        ):
-            raise HTTPException(status_code=403, detail="Not allowed.")
+        if int(user["id"]) not in (upload_row["user_id"], upload_row["linked_user_id"]):
+            if int(user["is_admin"]) != 1:
+                raise HTTPException(status_code=403, detail="Not allowed.")
+            redirect = await run_in_threadpool(
+                _ask_admin_to_confirm, request, settings, user, back="/dashboard/uploads"
+            )
+            if redirect is not None:
+                return redirect
 
         file_path = Path(str(upload_row["stored_path"]))
         if not _is_path_within(settings.uploads_dir, file_path) and not _is_path_within(settings.quarantine_dir, file_path):

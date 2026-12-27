@@ -6,6 +6,7 @@ import html
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,40 +24,24 @@ from app.training_hub.core.external_auth import ExternalAuthProfile, _upsert_ext
 
 from tests.training_hub_support import Hub, csrf_token, hub  # noqa: F401
 
-ISSUER = "https://auth.example.com"
 SAME_ORIGIN = {"Origin": "http://testserver"}
 _NO_LONGER_VALID = "This sign-in is no longer valid. Please start again."
 
 
 class Provider:
-    """Answers the hub's requests to GitHub and Authelia with the person who is signed in there."""
+    """Answers the hub's requests to GitHub with the person who is signed in there."""
 
     def __init__(self) -> None:
         self.github = {"id": 1001, "login": "Owner", "name": "Owner"}
-        self.authelia: dict[str, Any] = {"sub": "sub-owner", "preferred_username": "owner", "name": "Owner"}
-        self.discovery_requests = 0
-        self.unavailable = False
 
     def person(self, name: str, number: int) -> None:
         self.github = {"id": number, "login": name, "name": name}
 
     def get_json(self, url: str, *, headers: dict[str, str] | None = None) -> Any:
-        if url.endswith("/.well-known/openid-configuration"):
-            self.discovery_requests += 1
-            if self.unavailable:
-                raise ValueError("Provider request failed.")
-            return {
-                "issuer": ISSUER,
-                "authorization_endpoint": f"{ISSUER}/authorize",
-                "token_endpoint": f"{ISSUER}/token",
-                "userinfo_endpoint": f"{ISSUER}/userinfo",
-            }
-        return {
-            "https://api.github.com/user": self.github,
-            f"{ISSUER}/userinfo": self.authelia,
-        }[url]
+        assert url == "https://api.github.com/user"
+        return self.github
 
-    def post_form_json(self, url: str, *, data: dict[str, str], headers=None, auth=None) -> dict[str, Any]:
+    def post_form_json(self, url: str, *, data: dict[str, str], headers=None) -> dict[str, Any]:
         assert data["code"] == "code"
         return {"access_token": "token", "token_type": "bearer"}
 
@@ -66,17 +51,7 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Provider:
     fake = Provider()
     monkeypatch.setattr(external_auth, "_http_get_json", fake.get_json)
     monkeypatch.setattr(external_auth, "_http_post_form_json", fake.post_form_json)
-    external_auth._OIDC_DISCOVERY.clear()
     return fake
-
-
-def with_authelia(hub: Hub, **overrides: Any) -> Hub:
-    return hub.with_settings(
-        authelia_oidc_issuer_url=ISSUER,
-        authelia_oidc_client_id="hub",
-        authelia_oidc_client_secret="secret",
-        **{"authelia_oidc_allowed_usernames": ("owner",), **overrides},
-    )
 
 
 def next_page(response) -> str:
@@ -175,12 +150,6 @@ def test_everybody_with_a_github_account_gets_in_once_signup_is_open(hub: Hub, p
     assert hub.scalar("SELECT COUNT(*) FROM users") == 2
 
 
-def test_open_github_does_not_open_authelia(hub: Hub, provider: Provider) -> None:
-    client = TestClient(with_authelia(hub, github_oauth_allowed_logins=("*",)).create_app())
-    provider.authelia["preferred_username"] = "guest"
-    assert login_error(sign_in(client, "authelia")) == "This Authelia account is not allowed to sign in."
-
-
 def test_cancelled_sign_in_says_so(hub: Hub, provider: Provider) -> None:
     client = TestClient(hub.create_app())
     response = finish(client, begin(client), code="")
@@ -248,11 +217,6 @@ def test_expired_state_is_refused(hub: Hub, provider: Provider) -> None:
     hub.execute("UPDATE external_auth_states SET expires_at = '2020-01-01T00:00:00Z'")
     assert login_error(finish(client, state)) == "This sign-in took longer than 10 minutes. Please start again."
     assert login_error(finish(client, state)) == _NO_LONGER_VALID
-
-
-def test_state_of_another_provider_is_refused(hub: Hub, provider: Provider) -> None:
-    client = TestClient(with_authelia(hub).create_app())
-    assert login_error(finish(client, begin(client, "github"), "authelia")) == _NO_LONGER_VALID
 
 
 # --- who may sign in ----------------------------------------------------------------------------------------------
@@ -363,29 +327,32 @@ def test_the_admin_is_recognised_by_the_number_and_not_by_the_name(hub: Hub, pro
     ]
 
 
-def test_a_corrected_admin_setting_reaches_an_account_while_there_is_no_admin(
-    hub: Hub, provider: Provider, caplog: pytest.LogCaptureFixture
-) -> None:
-    def _sign_in_with(admin_subjects: set[str]) -> int:
-        site = hub.with_settings(github_oauth_allowed_logins=("owner", "friend"), admin_subjects=admin_subjects)
-        with TestClient(site.create_app()) as client:
-            assert next_page(sign_in(client)) == "/dashboard"
-        return int(hub.scalar("SELECT is_admin FROM users WHERE username = ?", (provider.github["login"].lower(),)))
+def test_admins_are_exactly_the_people_in_the_server_settings(hub: Hub, provider: Provider) -> None:
+    def _site(*admin_subjects: str) -> TestClient:
+        site = hub.with_settings(github_oauth_allowed_logins=("owner", "friend"), admin_subjects=set(admin_subjects))
+        return TestClient(site.create_app())
 
-    assert _sign_in_with({"1010"}) == 0
-    assert "has no admin" not in caplog.text
-    assert _sign_in_with({"1010"}) == 0
-    assert "has no admin" in caplog.text
+    def _admins() -> list[str]:
+        return [row["username"] for row in hub.rows("SELECT username FROM users WHERE is_admin = 1 ORDER BY id")]
 
-    assert _sign_in_with({"1001"}) == 1
-
+    with _site("1001") as owner:
+        sign_in(owner)
+        assert owner.get("/admin", follow_redirects=False).status_code == 200
     provider.person("friend", 2002)
-    assert _sign_in_with({"1001"}) == 0
-    assert _sign_in_with({"1001", "2002"}) == 0  # The admin decides from now on.
+    with _site("1001") as friend:
+        sign_in(friend)
+        assert _admins() == ["owner"]
 
-    # An admin of an older release who never linked a sign-in cannot get in, so the hub would have none.
-    hub.execute("DELETE FROM external_identities WHERE username = 'owner'")
-    assert _sign_in_with({"1001", "2002"}) == 1
+    # The change counts from the start on, and older sessions do not carry the old role on.
+    with _site("2002"):
+        assert _admins() == ["friend"]
+        assert hub.scalar("SELECT COUNT(*) FROM sessions WHERE revoked_at IS NULL") == 0
+
+    # Whoever becomes admin in the database is none after the next sign-in.
+    hub.execute("UPDATE users SET is_admin = 1")
+    provider.person("owner", 1001)
+    sign_in(_site("2002"))
+    assert _admins() == ["friend"]
 
 
 def test_sign_ins_leave_no_time_with_the_account(hub: Hub, provider: Provider) -> None:
@@ -431,42 +398,6 @@ def test_account_created_by_another_process_is_used(hub: Hub, monkeypatch: pytes
     assert hub.scalar("SELECT COUNT(*) FROM external_identities") == 1
 
 
-@pytest.mark.parametrize("subject", ["SUB-OWNER", "sub-öwner"])
-def test_similar_identity_does_not_open_another_account(hub: Hub, provider: Provider, subject: str) -> None:
-    owner = hub.add_user("owner", admin=True)
-    hub.execute(
-        "UPDATE external_identities SET provider = 'authelia', issuer = ?, subject = 'sub-owner' WHERE user_id = ?",
-        (ISSUER, owner),
-    )
-    client = TestClient(with_authelia(hub, authelia_oidc_allowed_subjects=(subject,)).create_app())
-    provider.authelia = {"sub": subject, "preferred_username": "guest"}
-    response = sign_in(client, "authelia")
-    if hub.driver == "mariadb":
-        assert login_error(response) == "This identity is too similar to one that belongs to another account."
-        assert hub.scalar("SELECT COUNT(*) FROM users") == 1
-    else:
-        assert next_page(response) == "/dashboard"
-        assert hub.scalar("SELECT is_admin FROM users WHERE username = 'guest'") == 0
-    assert hub.scalar("SELECT COUNT(*) FROM external_identities WHERE user_id = ?", (owner,)) == 1
-
-
-def test_the_same_name_at_another_provider_is_another_person(hub: Hub, provider: Provider) -> None:
-    owner = hub.add_user("owner", admin=True)
-    client = TestClient(with_authelia(hub).create_app())
-    assert next_page(sign_in(client, "authelia")) == "/dashboard"
-    assert hub.scalar("SELECT COUNT(*) FROM external_identities WHERE user_id = ?", (owner,)) == 1
-    assert hub.rows("SELECT username, is_admin FROM users ORDER BY id") == [
-        {"username": "owner", "is_admin": 1},
-        {"username": "owner-1", "is_admin": 0},
-    ]
-
-
-def test_display_name_is_no_user_name(hub: Hub, provider: Provider) -> None:
-    client = TestClient(with_authelia(hub).create_app())
-    provider.authelia = {"sub": "sub-9", "name": "owner"}
-    assert login_error(sign_in(client, "authelia")) == "This Authelia account is not allowed to sign in."
-
-
 def test_released_user_name_does_not_pass_on_the_permission(hub: Hub, provider: Provider) -> None:
     client = TestClient(hub.create_app())
     assert next_page(sign_in(client)) == "/dashboard"
@@ -497,14 +428,6 @@ def test_people_with_similar_or_very_short_names_get_an_account_each(hub: Hub, p
     ]
 
 
-def test_long_user_name_is_shortened(hub: Hub, provider: Provider) -> None:
-    provider.authelia.update(preferred_username="n" * 100)
-    client = TestClient(with_authelia(hub, authelia_oidc_allowed_subjects=("sub-owner",)).create_app())
-    assert next_page(sign_in(client, "authelia")) == "/dashboard"
-    assert next_page(sign_in(TestClient(client.app), "authelia")) == "/dashboard"
-    assert hub.scalar("SELECT username FROM external_identities") == "n" * 64
-
-
 def test_sessions_end_when_the_allowlist_no_longer_covers_the_account(hub: Hub) -> None:
     owner, member, local = hub.add_user("owner", admin=True), hub.add_user("member"), hub.add_user("local")
     hub.execute("DELETE FROM external_identities WHERE user_id = ?", (local,))
@@ -521,34 +444,6 @@ def test_sessions_end_when_the_allowlist_no_longer_covers_the_account(hub: Hub) 
         pass
     assert [row["user_id"] for row in hub.rows(active)] == [owner]
     assert clients[owner].get("/dashboard", follow_redirects=False).status_code == 200
-
-
-# --- provider requests --------------------------------------------------------------------------------------------
-
-
-def test_discovery_is_cached(hub: Hub, provider: Provider) -> None:
-    client = TestClient(with_authelia(hub).create_app())
-    for _ in range(3):
-        begin(client, "authelia")
-    assert next_page(sign_in(client, "authelia")) == "/dashboard"
-    assert provider.discovery_requests == 1
-
-
-def test_unreachable_provider_is_not_asked_by_every_visitor(
-    hub: Hub, provider: Provider, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    provider.unavailable = True
-    client = TestClient(with_authelia(hub).create_app())
-    for _ in range(3):
-        response = client.get("/auth/external/authelia", follow_redirects=False)
-        assert login_error(response) == "The sign-in could not be started. Please try again."
-    assert provider.discovery_requests == 1
-    assert hub.scalar("SELECT COUNT(*) FROM external_auth_states") == 0
-
-    provider.unavailable = False
-    later = external_auth.time.monotonic() + 16
-    monkeypatch.setattr(external_auth.time, "monotonic", lambda: later)
-    begin(client, "authelia")
 
 
 # --- messages, forms and sessions ---------------------------------------------------------------------------------
@@ -704,11 +599,11 @@ def test_cancelled_confirmation_changes_nothing_and_can_be_tried_again(hub: Hub,
 
 
 def test_confirmation_needs_a_provider_that_still_works(hub: Hub, provider: Provider) -> None:
-    client = TestClient(with_authelia(hub).create_app())
+    client = TestClient(hub.create_app())
     sign_in(client)
     request_purge(client)
 
-    without_github = TestClient(with_authelia(hub).with_settings(github_oauth_client_id="").create_app(), cookies=client.cookies)
+    without_github = TestClient(hub.with_settings(github_oauth_client_id="").create_app(), cookies=client.cookies)
     page = without_github.get("/account/confirm")
 
     assert "<h1>Privacy</h1>" in page.text
@@ -772,32 +667,106 @@ def test_confirming_twice_at_the_provider_does_not_look_like_being_signed_out(hu
     assert "account.data.purged" not in audit_actions(hub)
 
 
-# --- admin roles --------------------------------------------------------------------------------------------------
+# --- admins -------------------------------------------------------------------------------------------------------
 
 
-def test_admins_cannot_revoke_each_other_at_the_same_time(hub: Hub) -> None:
+def test_sensitive_admin_actions_need_a_fresh_confirmation(hub: Hub, provider: Provider) -> None:
     app = hub.create_app()
-    ids = [hub.add_user("first", admin=True), hub.add_user("second", admin=True)]
-    clients = [TestClient(app), TestClient(app)]
-    tokens = []
-    for client, user_id in zip(clients, ids, strict=True):
-        hub.login(client, user_id)
-        tokens.append(csrf_token(client))
-    barrier = threading.Barrier(2)
+    admin, other_session = TestClient(app), TestClient(app)
+    sign_in(admin)
+    sign_in(other_session)
+    member = hub.add_user("member")
 
-    def _revoke(index: int) -> int:
-        barrier.wait()
-        return (
-            clients[index]
-            .post(
-                f"/admin/users/{ids[1 - index]}/admin",
-                data={"action": "revoke", "csrf_token": tokens[index]},
-                headers=SAME_ORIGIN,
-                follow_redirects=False,
-            )
-            .status_code
+    def _delete(client: TestClient):
+        return client.post(
+            f"/admin/users/{member}/delete",
+            data={"csrf_token": csrf_token(client), "confirm_delete": "yes"},
+            headers=SAME_ORIGIN,
+            follow_redirects=False,
         )
 
-    with ThreadPoolExecutor(2) as pool:
-        list(pool.map(_revoke, range(2)))
-    assert hub.scalar("SELECT COUNT(*) FROM users WHERE is_admin = 1") == 1
+    def _policy(client: TestClient, enabled: str) -> str:
+        data = {"csrf_token": csrf_token(client), "policy_key": "disable_signup", "enabled": enabled}
+        return client.post(
+            "/admin/users/access-policy", data=data, headers=SAME_ORIGIN, follow_redirects=False
+        ).headers["location"]
+
+    def _create_backup(client: TestClient):
+        return client.post(
+            "/admin/backups/create", data={"csrf_token": csrf_token(client)}, headers=SAME_ORIGIN, follow_redirects=False
+        )
+
+    def _restore(client: TestClient):
+        return client.post(
+            "/admin/backups/restore",
+            data={"csrf_token": csrf_token(client)},
+            files={"backup_file": ("backup.tar.gz", b"x")},
+            headers=SAME_ORIGIN,
+            follow_redirects=False,
+        )
+
+    for path in ("/admin/quarantine/bundle", "/admin/runs/1/bundle"):
+        assert admin.get(path, follow_redirects=False).headers["location"] == "/account/confirm"
+    assert _create_backup(admin).headers["location"] == "/account/confirm"
+    assert _restore(admin).headers["location"] == "/account/confirm"
+    assert _policy(admin, "0") == "/account/confirm"
+    # Locking people out must not wait for GitHub.
+    assert _policy(admin, "1").startswith("/admin/users?")
+    assert _delete(admin).headers["location"] == "/account/confirm"
+    assert hub.scalar("SELECT COUNT(*) FROM users") == 2
+
+    page = admin.get(next_page(finish(admin, begin_confirmation(admin))))
+    assert page.url.path == "/admin/users"
+    assert "Confirmed for 10 minutes. Please repeat the action." in page.text
+    assert "admin.confirmed" in audit_actions(hub)
+
+    other_session.cookies.set("training_hub_admin_confirm", admin.cookies["training_hub_admin_confirm"])
+    assert _delete(other_session).headers["location"] == "/account/confirm"
+    assert _delete(admin).headers["location"].startswith("/admin/users?")
+    assert hub.scalar("SELECT COUNT(*) FROM users") == 1
+    assert _create_backup(admin).status_code == 200
+
+    hub.execute("UPDATE auth_flow_tokens SET expires_at = '2020-01-01T00:00:00Z'")
+    assert _create_backup(admin).headers["location"] == "/account/confirm"
+
+
+def test_admin_sessions_are_shorter(hub: Hub, provider: Provider) -> None:
+    site = hub.with_settings(session_ttl_minutes=720, github_oauth_allowed_logins=("owner", "member"))
+    app = site.create_app()
+    admin = sign_in(TestClient(app))
+    provider.person("member", 2002)
+    member = sign_in(TestClient(app))
+
+    assert "Max-Age=3600" in admin.headers["set-cookie"]
+    assert "Max-Age=43200" in member.headers["set-cookie"]
+    hours = [
+        round((datetime.fromisoformat(row["expires_at"]) - datetime.fromisoformat(row["created_at"])).total_seconds() / 3600)
+        for row in hub.rows("SELECT created_at, expires_at FROM sessions ORDER BY id")
+    ]
+    assert hours == [1, 12]
+
+
+def test_older_and_longer_sessions_of_admins_end_after_an_hour_too(hub: Hub) -> None:
+    app = hub.create_app()
+    admin, member = TestClient(app), TestClient(app)
+    hub.login(admin, hub.add_user("owner", admin=True))
+    hub.login(member, hub.add_user("member"))
+    created_at = (datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat().replace("+00:00", "Z")
+    hub.execute("UPDATE sessions SET created_at = ?, expires_at = '2099-01-01T00:00:00Z'", (created_at,))
+
+    assert admin.get("/dashboard", follow_redirects=False).headers["location"] == "/login"
+    assert member.get("/dashboard", follow_redirects=False).status_code == 200
+
+
+def test_only_admins_see_the_latest_admin_sign_ins(hub: Hub, provider: Provider) -> None:
+    app = hub.with_settings(github_oauth_allowed_logins=("owner", "member")).create_app()
+    admin, member = TestClient(app), TestClient(app)
+    sign_in(TestClient(app))
+    sign_in(admin)
+    provider.person("member", 2002)
+    sign_in(member)
+
+    listed = admin.get("/dashboard").text.split("Latest admin sign-ins")[1]
+    assert listed.count("UTC, owner") == 2
+    assert "UTC, member" not in listed
+    assert "Latest admin sign-ins" not in member.get("/dashboard").text

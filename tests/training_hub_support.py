@@ -24,11 +24,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.training_hub.config.settings import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, TrainingHubSettings
+from app.training_hub.core.auth_flow import _create_auth_flow
 from app.training_hub.core.session_auth import _create_session
+from app.training_hub.core.session_auth_revoke import _session_token_hash
 from app.training_hub.core.storage import _init_database
 from app.training_hub.core.storage_fs import _ensure_storage
 from app.training_hub.infra import db as sqlite3
 from app.training_hub.main import create_training_hub_app
+from app.training_hub.routes.public_utils import ADMIN_CONFIRM_COOKIE_NAME, ADMIN_CONFIRM_TTL_MINUTES
 
 MARIADB_URL_ENV = "TRAINING_HUB_TEST_MARIADB_URL"
 _MARIADB_SERVER_URL = os.environ.get(MARIADB_URL_ENV, "").strip().rstrip("/")
@@ -68,6 +71,8 @@ class Hub:
 
     def add_user(self, name: str, *, admin: bool = False, provider: str = "github") -> int:
         created_at = "2026-01-01T00:00:00Z"
+        if admin:
+            self.settings.admin_subjects.add(f"subject-{name}")
         user_id = self.execute(
             """
             INSERT INTO users (created_at, username, password_hash, is_admin)
@@ -93,6 +98,23 @@ class Hub:
         )
         client.cookies.set(SESSION_COOKIE_NAME, token)
         return token
+
+
+def confirm_admin(settings: TrainingHubSettings, client: TestClient) -> None:
+    """What the confirmation with GitHub leaves behind."""
+    token_hash = _session_token_hash(str(client.cookies[SESSION_COOKIE_NAME]), settings.secret_key)
+    with sqlite3.connect(settings.database_path) as connection:
+        session_id, user_id = connection.execute(
+            "SELECT id, user_id FROM sessions WHERE token_sha256 = ?", (token_hash,)
+        ).fetchone()
+    flow = _create_auth_flow(
+        settings,
+        user_id=int(user_id),
+        flow_type="admin-confirm",
+        payload={"session_id": int(session_id)},
+        ttl_minutes=ADMIN_CONFIRM_TTL_MINUTES,
+    )
+    client.cookies.set(ADMIN_CONFIRM_COOKIE_NAME, str(flow["token"]))
 
 
 def csrf_token(client: TestClient) -> str:
