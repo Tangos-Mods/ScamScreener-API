@@ -332,15 +332,13 @@ def register_marketguard_routes(
                 player_query_metrics.record_upstream_failure()
                 raise HTTPException(status_code=503, detail="Player data is temporarily unavailable.") from exc
 
-            player_results = payload.get("players")
-            if (
-                marketguard_settings.hypixel_api_key.strip()
-                and isinstance(player_results, list)
-                and any(isinstance(result, dict) and result.get("status") == "unavailable" for result in player_results)
-            ):
+            is_stale = payload.get("status") == "stale"
+            is_incomplete = any(result.get("status") == "unavailable" for result in payload["players"])
+            if is_stale or is_incomplete:
                 player_query_metrics.record_upstream_failure()
-            await _write_cached_response(request, cache_key, payload, is_stale=False)
-            return _json_cache_response(marketguard_settings, payload, is_stale=False)
+            else:
+                await _write_cached_response(request, cache_key, payload, is_stale=False)
+            return _json_cache_response(marketguard_settings, payload, is_stale=is_stale)
         finally:
             player_query_metrics.record_response((time.perf_counter() - started_at) * 1_000)
 

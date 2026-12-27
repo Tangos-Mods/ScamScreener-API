@@ -276,7 +276,7 @@ Important notes:
 - if a key appears twice in the file, the last one counts, as in Docker Compose
 - `/docs`, `/redoc`, and `/openapi.json` should stay disabled publicly unless you intentionally expose them
 - keep `WEB_CONCURRENCY=1` while `/api/v1/players` uses its process-local per-IP limiter; Redis shares cached responses but not rate-limit state
-- Redis only holds player and player-finance responses. Lowest BIN and Bazaar are served from memory, and the API also starts and runs while Redis is down
+- Redis only holds player data and player-finance responses, for at most 30 days. Lowest BIN and Bazaar are served from memory, and the API also starts and runs while Redis is down
 - keep `MARKETGUARD_BACKGROUND_REFRESH_ENABLED=true`; the single worker relies on snapshots being refreshed off the request path
 - use Admin Analytics > Metrics to inspect Player QUERY cache hit rate, response time, active upstream loads, and upstream failures before raising `MARKETGUARD_PLAYERS_MAX_UPSTREAM_CONCURRENCY`
 

@@ -48,12 +48,12 @@ class LocalResponseCache:
             self._entries.move_to_end(str(key))
             return cached
 
-    async def set(self, key: str, entry: CachedResponse) -> None:
+    async def set(self, key: str, entry: CachedResponse, ttl_seconds: int | None = None) -> None:
         now = time.monotonic()
         cache_key = str(key)
         with self._lock:
             self._prune_expired(now)
-            self._entries[cache_key] = (now + self._ttl_seconds, entry)
+            self._entries[cache_key] = (now + (ttl_seconds or self._ttl_seconds), entry)
             self._entries.move_to_end(cache_key)
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
@@ -105,12 +105,12 @@ class RedisResponseCache:
             logger.warning("Discarding invalid MarketGuard Redis cache entry for %s.", key)
             return None
 
-    async def set(self, key: str, entry: CachedResponse) -> None:
+    async def set(self, key: str, entry: CachedResponse, ttl_seconds: int | None = None) -> None:
         await self._call(
             lambda: self._client.set(
                 self._qualified_key(key),
                 json.dumps({"payload": entry.payload, "is_stale": entry.is_stale}, separators=(",", ":")),
-                ex=self._ttl_seconds,
+                ex=ttl_seconds or self._ttl_seconds,
             )
         )
 
@@ -155,9 +155,9 @@ class ResponseCacheChain:
             return entry
         return None
 
-    async def set(self, key: str, entry: CachedResponse) -> None:
+    async def set(self, key: str, entry: CachedResponse, ttl_seconds: int | None = None) -> None:
         for backend in self._backends:
-            await backend.set(key, entry)
+            await backend.set(key, entry, ttl_seconds)
 
     async def aclose(self) -> None:
         for backend in self._backends:
