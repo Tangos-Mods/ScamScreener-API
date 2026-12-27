@@ -44,7 +44,7 @@ class LiveApiRequestMetrics:
         if bucket is None:
             return None
         endpoint = _normalize_endpoint(path)
-        agent = _classify_agent(user_agent)
+        agent = classify_agent(user_agent)
         entry_key = (endpoint, agent)
 
         now = time.monotonic()
@@ -198,7 +198,7 @@ def _normalize_endpoint(path: str) -> str:
     return normalized_path[:_ENDPOINT_MAX_LENGTH] or "/"
 
 
-def _classify_agent(user_agent: str) -> str:
+def classify_agent(user_agent: str) -> str:
     normalized = str(user_agent or "").strip()
     if not normalized:
         return "Unknown"
@@ -223,7 +223,9 @@ def _classify_agent(user_agent: str) -> str:
     if lowered.startswith("java/"):
         return "Java client"
 
-    return "Other"
+    if not (normalized.isascii() and normalized.isprintable()):
+        return OTHER_ENTRY[1]
+    return normalized[:_AGENT_MAX_LENGTH]
 
 
 def live_api_metrics_snapshot(app_state: Any) -> dict[str, Any]:
@@ -406,6 +408,7 @@ def merge_live_api_metrics_snapshots(*snapshots: dict[str, Any]) -> dict[str, An
 __all__ = (
     "LiveApiRequestMetrics",
     "LiveApiRequestToken",
+    "classify_agent",
     "live_api_metrics_snapshot",
     "merge_live_api_metrics_snapshots",
 )
