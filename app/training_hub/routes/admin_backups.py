@@ -23,6 +23,7 @@ from ..core.hub_core import (
     _validate_csrf_token,
 )
 from .public_utils import (
+    ask_admin_to_confirm as _ask_admin_to_confirm,
     redirect_with_message as _redirect_with_message,
     request_meta as _request_meta,
     require_admin as _require_admin,
@@ -38,6 +39,10 @@ def register_admin_backup_routes(app: FastAPI, settings: TrainingHubSettings) ->
         if redirect is not None:
             return redirect
         _validate_csrf_token(request, csrf_token)
+
+        redirect = await run_in_threadpool(_ask_admin_to_confirm, request, settings, user, back="/admin/system")
+        if redirect is not None:
+            return redirect
 
         backup_result = await run_in_threadpool(_create_backup_archive, settings)
         source_ip, user_agent = _request_meta(request, settings)
@@ -82,6 +87,10 @@ def register_admin_backup_routes(app: FastAPI, settings: TrainingHubSettings) ->
         if redirect is not None:
             return redirect
         _validate_csrf_token(request, csrf_token)
+
+        redirect = await run_in_threadpool(_ask_admin_to_confirm, request, settings, user, back="/admin/system")
+        if redirect is not None:
+            return redirect
 
         def _render_error(message: str, status_code: int) -> HTMLResponse:
             return _render_admin(

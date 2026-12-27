@@ -33,7 +33,7 @@ from .core.hub_core import (
     _run_retention_cleanup,
 )
 from .core.common import _format_day_time, _format_file_size, _format_integer_grouped
-from .core.external_auth import _end_sessions_without_allowed_identity, _log_access_warnings
+from .core.external_auth import _end_sessions_without_allowed_identity, _log_access_warnings, _sync_admins
 from .core.rendering import _render_admin, _render_dashboard
 from .core.storage_fs import _clear_temp_dir, _temp_dir
 from .core.upload_queue import UploadQueue
@@ -100,6 +100,9 @@ def create_training_hub_app(settings: TrainingHubSettings | None = None) -> Fast
     @contextlib.asynccontextmanager
     async def app_lifespan(app: FastAPI):
         await run_in_threadpool(_clear_temp_dir, settings)
+        changed_admins = await run_in_threadpool(_sync_admins, settings)
+        if changed_admins:
+            logger.warning("TRAINING_HUB_ADMIN_SUBJECTS changed the role of %s accounts.", changed_admins)
         await run_in_threadpool(_log_access_warnings, settings)
         ended = await run_in_threadpool(_end_sessions_without_allowed_identity, settings)
         if ended:

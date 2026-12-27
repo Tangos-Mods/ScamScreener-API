@@ -8,7 +8,7 @@ This repository contains two separate applications in one repo:
 ## What it provides
 
 - Clear package split between `app/training_hub` and `app/marketguard_api`
-- Web sign-in with GitHub OAuth and/or Authelia OIDC only; the hub stores neither passwords nor email addresses
+- Web sign-in with GitHub only; the hub stores neither passwords nor email addresses
 - Local app session management after external provider sign-in
 - Admin backup create/restore for DB + uploads + quarantine + bundles
 - Player dashboard with own contribution stats
@@ -64,10 +64,10 @@ Set at least:
 
 Optional:
 
-- `TRAINING_HUB_ADMIN_SUBJECTS` (comma-separated account ids that become admin, for GitHub the numeric user id)
+- `TRAINING_HUB_ADMIN_SUBJECTS` (comma-separated numeric GitHub user ids of the admins)
 - `TRAINING_HUB_DB_DRIVER=sqlite` if you intentionally want a local development fallback instead of MariaDB
 
-Bootstrap note: web access now comes from external identity providers. Configure either GitHub OAuth or Authelia OIDC plus an explicit allowlist before first sign-in.
+Bootstrap note: web access now comes from GitHub. Configure GitHub OAuth plus an explicit allowlist before first sign-in.
 
 ## 2) Run locally
 
@@ -123,7 +123,7 @@ What this path expects:
 - an edge proxy that terminates HTTPS and forwards to `scamscreener-caddy:80` on the Docker network `scamscreener-edge`
 - a real public domain in `CADDY_SITE_ADDRESS` such as `scamscreener.creepans.net`
 - `TRAINING_HUB_PUBLIC_BASE_URL` is set to the real public `https://...` URL
-- GitHub OAuth and/or Authelia OIDC are configured with explicit allowlists
+- GitHub OAuth is configured with an explicit allowlist
 - `TRAINING_HUB_ADMIN_SUBJECTS` names the account id of the admin
 - `TRAINING_HUB_SITE_*` values are reviewed for `/impressum` and `/datenschutz`
 - persistent storage is kept on the Docker volumes
@@ -173,12 +173,9 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_DB_SSL_KEY` optional client key for MariaDB TLS
 - `TRAINING_HUB_DB_SSL_VERIFY_HOSTNAME` default `true`
 - `TRAINING_HUB_SECRET_KEY` required
-- `TRAINING_HUB_SESSION_TTL_MINUTES` default `720`
+- `TRAINING_HUB_SESSION_TTL_MINUTES` default `720`; admins are signed out after 60 minutes at the latest
 - `TRAINING_HUB_GITHUB_OAUTH_CLIENT_ID` / `TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET` enable GitHub sign-in
 - `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS` / `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_SUBJECTS` restrict GitHub access; `*` as login allows every GitHub account
-- `TRAINING_HUB_AUTHELIA_OIDC_ISSUER_URL` / `TRAINING_HUB_AUTHELIA_OIDC_CLIENT_ID` / `TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET` enable Authelia OIDC
-- `TRAINING_HUB_AUTHELIA_OIDC_SCOPES` default `openid,profile`
-- `TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_USERNAMES` / `TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_SUBJECTS` restrict Authelia access
 - `TRAINING_HUB_REGISTRATION_MODE` default `open`; `closed` stops new accounts, except for the people in `TRAINING_HUB_ADMIN_SUBJECTS`. Existing accounts keep working
 - `TRAINING_HUB_SITE_PROJECT_CLASSIFICATION` default `Private non-commercial community project`
 - `TRAINING_HUB_SITE_OPERATOR_NAME` optional operator/provider name rendered on `/impressum`
@@ -212,7 +209,7 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_SECURITY_ALERT_COOLDOWN_MINUTES` default `15`
 - `TRAINING_HUB_SECURITY_ALERT_FAILED_LOGIN_THRESHOLD` default `10`
 - `TRAINING_HUB_STORAGE_DIR` default `./data`
-- `TRAINING_HUB_ADMIN_SUBJECTS` account ids that become admin at their first sign-in, for GitHub the numeric user id from `https://api.github.com/users/<name>`; required in production and whenever every GitHub account may sign in. They get the admin role whenever an account is created for them, so take a former admin out here as well
+- `TRAINING_HUB_ADMIN_SUBJECTS` numeric GitHub user ids of the admins, from `https://api.github.com/users/<name>`; required in production and whenever every GitHub account may sign in. Exactly these accounts are admins. The hub checks it at every start, at every sign-in, and after a restore
 - `TRAINING_HUB_TRUSTED_PROXIES` optional, comma-separated exact IPs or CIDR ranges (`docker-compose.yml` keeps `127.0.0.1` for the internal healthcheck and appends the internal Caddy IP automatically)
 - `TRAINING_HUB_PROJECT_ROOT` optional
 - `SCAMSCREENER_INTERNAL_API_METRICS_URL` optional absolute internal URL for aggregating live API metrics from a separate API process or container
@@ -266,6 +263,8 @@ Sign-ins and refused confirmations are written to the audit log.
 Admin can run retention cleanup from `/admin` or `/admin/system` to prune ended sessions, confirmations, old IP addresses, logs, uploads, bundles, backups, and rate-limit rows.
 Automatic retention cleanup runs in the background when `TRAINING_HUB_RETENTION_AUTO_ENABLED=true`.
 Admin can create and restore backups from `/admin/system`. The archive has a DB export plus the files of uploads, quarantine, and bundles, but no sessions, sign-in tokens, or IP addresses. A restore needs a valid signed manifest and signs out everyone except the admin who runs it.
+
+Deleting accounts, opening the sign-up or the sign-in, backups, and the downloads of bundles and the quarantine need a fresh confirmation with GitHub. It lasts 10 minutes and only counts for the session it was given in.
 Prometheus-compatible monitoring is available at the internal-only `/api/v1/metrics` endpoint.
 
 Container hardening defaults:

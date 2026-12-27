@@ -20,6 +20,8 @@ from app.training_hub.core.session_auth import _create_session
 from app.training_hub.infra import db as sqlite3
 from app.training_hub.main import create_training_hub_app
 
+from tests.training_hub_support import confirm_admin
+
 SITES = Path(__file__).resolve().parents[1] / "sites"
 PAGE_TEMPLATES = sorted(SITES.glob("*.html"))
 
@@ -82,6 +84,8 @@ def _signed_in(settings: TrainingHubSettings, *, username: str, is_admin: bool) 
     )
     client.cookies.set(SESSION_COOKIE_NAME, token)
     client.get("/dashboard")
+    if is_admin:
+        confirm_admin(settings, client)
     return client
 
 
@@ -892,7 +896,7 @@ def test_questions_have_a_name_and_errors_belong_to_their_field(member: TestClie
     _upload(member, _case("case-a", "hello"))
 
     assert 'class="ask-box" aria-label="Delete upload 1?"' in member.get("/dashboard/uploads").text
-    assert 'class="form" aria-label="Delete your account?"' in member.get("/account/privacy").text
+    assert 'class="form" aria-label="Delete account completely?"' in member.get("/account/privacy").text
 
     refused = _post(member, "/account/privacy/data/purge", confirmation="erase it").text
     assert refused.count('aria-invalid="true" aria-describedby="question-error"') == 1
@@ -1200,42 +1204,18 @@ def _user_ids(settings: TrainingHubSettings) -> dict[str, int]:
     return {row[0]: row[1] for row in rows}
 
 
-def test_admins_cannot_change_their_own_role_or_delete_themselves(
+def test_admins_cannot_delete_themselves(
     settings: TrainingHubSettings, admin: TestClient
 ) -> None:
     own_id = _user_ids(settings)["boss"]
     page = admin.get("/admin/users").text
 
     assert "This is you." in page
-    assert not _forms(page, f"/admin/users/{own_id}/admin")
     assert not _forms(page, f"/admin/users/{own_id}/delete")
 
     token = {"csrf_token": admin.cookies[CSRF_COOKIE_NAME]}
-    assert admin.post(f"/admin/users/{own_id}/admin", data={**token, "action": "revoke"}).status_code == 400
     assert admin.post(f"/admin/users/{own_id}/delete", data={**token, "confirm_delete": "yes"}).status_code == 400
     assert _user_ids(settings) == {"boss": own_id}
-
-
-def test_the_admin_role_is_given_and_taken_away(
-    settings: TrainingHubSettings, admin: TestClient, member: TestClient
-) -> None:
-    action = f"/admin/users/{_user_ids(settings)['mia']}/admin"
-    page = admin.get("/admin/users").text
-
-    for sent, message, audited in [
-        ("grant", "The admin role was given.", "Granted admin to mia."),
-        ("revoke", "The admin role was taken away.", "Revoked admin from mia."),
-    ]:
-        (form,) = _forms(page, action)
-        assert _hidden_fields(form)["action"] == sent
-        location = admin.post(action, data=_hidden_fields(form)).headers["location"]
-        # The server logs addresses, so they must not name anybody.
-        assert "mia" not in location
-        page = admin.get(location).text
-        assert message in page
-        assert _admin_audit_logs(settings.database_path)[0]["details"] == audited
-
-    assert member.get("/dashboard").headers["location"] == "/login"
 
 
 def test_deleting_an_account_needs_the_tick(

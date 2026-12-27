@@ -33,6 +33,7 @@ from typing import IO, Any
 from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
 from .common import MOD_USER_AGENT_RE, _now_utc_iso
+from .external_auth import _apply_admin_settings
 from .storage_migrations import _DROPPED_TABLES, _allow_repeated_client_uploads, _clear_unneeded_personal_data
 from .stored_files import _FILES_LOCK
 
@@ -438,6 +439,8 @@ def _restore_backup_archive(
                 if table not in _EXCLUDED_TABLES
             }
             _restore_kept_rows(connection, kept_rows)
+            # A backup must not bring back an admin whom the server settings no longer name.
+            _apply_admin_settings(connection, settings)
             _restore_kept_session(connection, kept_session)
             _clear_unneeded_personal_data(connection)
             with (

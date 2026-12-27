@@ -47,7 +47,7 @@ New stack characteristics:
 
 - same Compose deployment model
 - same persistent Docker volumes
-- external sign-in through GitHub OAuth and/or Authelia OIDC
+- external sign-in through GitHub OAuth
 - external identities stored and linked to existing local users
 
 In normal cases you do not restore into a fresh empty stack. You update the existing stack in place and let the application run its schema migrations.
@@ -185,12 +185,7 @@ If Redis is enabled and you want a fully conservative rollback point, back that 
 
 ## 5) Prepare The Future External Login Mapping
 
-Before deployment, decide which provider will be authoritative for the first cutover.
-
-Supported production choices in the current codebase:
-
-- GitHub OAuth
-- Authelia OIDC
+Sign-in works through GitHub OAuth only.
 
 For each admin who must retain access immediately, make sure:
 
@@ -233,15 +228,6 @@ TRAINING_HUB_GITHUB_OAUTH_CLIENT_ID=YOUR_GITHUB_CLIENT_ID
 TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET=YOUR_GITHUB_CLIENT_SECRET
 TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS=your-github-login
 TRAINING_HUB_GITHUB_OAUTH_ALLOWED_EMAILS=admin@example.com
-```
-
-Authelia OIDC example:
-
-```env
-TRAINING_HUB_AUTHELIA_OIDC_ISSUER_URL=https://auth.example.com
-TRAINING_HUB_AUTHELIA_OIDC_CLIENT_ID=YOUR_AUTHELIA_CLIENT_ID
-TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET=YOUR_AUTHELIA_CLIENT_SECRET
-TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_EMAILS=admin@example.com
 ```
 
 Keep these admin anchors explicit:

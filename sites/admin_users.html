@@ -20,7 +20,7 @@
 
 {% block title %}Training Hub Users{% endblock %}
 {% block page_title %}Users{% endblock %}
-{% block page_intro %}Decide who can get in and who helps as an admin.{% endblock %}
+{% block page_intro %}Decide who can get in. The server settings decide who is an admin.{% endblock %}
 
 {% block content %}
 <section class="card" aria-labelledby="access-title">
@@ -65,23 +65,12 @@
                 <td class="wide-only roomy-only nowrap">{{ row.created_at|day_time }}</td>
                 <td class="ask-cell">
                     {% if row.id == current_user.id %}
-                        <p class="sub">This is you. Only another admin can change your role.</p>
+                        <p class="sub">This is you.</p>
                     {% else %}
-                        {% set action, role_action = ("revoke", "Remove admin") if row.is_admin == 1 else ("grant", "Make admin") %}
-                        {% set role_label %}{{ role_action }}<span class="visually-hidden"> {{ row.username }}</span>{% endset %}
-                        {% call ui.ask_first(role_label, "/admin/users/" ~ row.id ~ "/admin", csrf_token, button=role_action, keep="Cancel", tone="soft") %}
-                            <input type="hidden" name="action" value="{{ action }}">
-                            {% if row.is_admin == 1 %}
-                                <p><strong>Take the admin role away from {{ row.username }}?</strong> {{ row.username }} keeps the account and all uploads, but can no longer open the admin pages.</p>
-                            {% else %}
-                                <p><strong>Make {{ row.username }} an admin?</strong> Admins can use everything under Admin in the menu: review and delete cases, manage accounts, create and restore backups.</p>
-                            {% endif %}
-                            <p>{{ row.username }} gets signed out everywhere and has to sign in again.</p>
-                        {% endcall %}
                         {% set delete_label %}{{ ui.icon("trash") }}<span class="visually-hidden">Delete {{ row.username }}</span>{% endset %}
                         {% call ui.ask_first(delete_label, "/admin/users/" ~ row.id ~ "/delete", csrf_token, button="Delete account") %}
                             <p><strong>Delete the account of {{ row.username }}?</strong> It has {{ shared(row) }}.</p>
-                            <p>This cannot be undone. The uploads and cases go with it, including those the content filter held back, and so do training bundles this person built and their entries in the audit log. Cases that somebody else uploaded too stay.</p>
+                            <p>This cannot be undone. The uploads and cases go with it, including those the content filter held back, and so do linked client IDs, training bundles this person built and their entries in the audit log. Cases that somebody else uploaded too stay.</p>
                             <label class="check"><input type="checkbox" name="confirm_delete" value="yes" required>Yes, delete this account</label>
                         {% endcall %}
                     {% endif %}

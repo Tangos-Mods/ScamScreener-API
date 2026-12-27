@@ -20,7 +20,7 @@
                 <span><strong>{{ provider.label }}</strong>{{ provider.description }}</span>
             </a>
         {% else %}
-            <p>No sign-in provider is configured yet. Configure GitHub OAuth or Authelia OIDC to sign in.</p>
+            <p>No sign-in provider is configured yet. Configure GitHub OAuth to sign in.</p>
         {% endfor %}
         <div class="notice notice-warn" role="note">
             {{ ui.icon("warn") }}

@@ -26,7 +26,7 @@ from app.training_hub.core.recovery_backup import (
 from app.training_hub.core.storage import _init_database
 from app.training_hub.core.storage_migrations import _allow_repeated_client_uploads
 from app.training_hub.core.upload_workflow import _accept_training_upload
-from training_hub_support import Hub, case_payload, csrf_token, encode_cases, hub  # noqa: F401
+from training_hub_support import Hub, case_payload, confirm_admin, csrf_token, encode_cases, hub  # noqa: F401
 
 _RESTORED_TABLES = sorted(
     (set(BACKUP_TABLE_COLUMNS) | set(BACKUP_ADDITIONAL_TABLE_COLUMNS)) - set(recovery_backup._EXCLUDED_TABLES)
@@ -398,6 +398,7 @@ def _admin_client(hub: Hub) -> tuple[TestClient, int]:
     owner = _fill(hub)
     client = TestClient(hub.create_app())
     hub.login(client, owner)
+    confirm_admin(hub.settings, client)
     return client, owner
 
 
@@ -432,6 +433,7 @@ def test_restore_by_an_admin_the_backup_does_not_know(hub: Hub) -> None:
     second = hub.add_user("second", admin=True)
     second_client = TestClient(hub.create_app())
     hub.login(second_client, second)
+    confirm_admin(hub.settings, second_client)
 
     restored = second_client.post(
         "/admin/backups/restore",
@@ -445,6 +447,23 @@ def test_restore_by_an_admin_the_backup_does_not_know(hub: Hub) -> None:
     assert [row["actor_user_id"] for row in audit] == [None]
     assert "second" in audit[0]["details"]
     assert hub.scalar("SELECT COUNT(*) FROM sessions") == 0
+
+
+def test_a_restore_brings_back_no_former_admin(hub: Hub) -> None:
+    client, owner = _admin_client(hub)
+    former = hub.add_user("former", admin=True)
+    created = client.post("/admin/backups/create", data={"csrf_token": csrf_token(client)})
+    hub.settings.admin_subjects.discard("subject-former")
+
+    restored = client.post(
+        "/admin/backups/restore",
+        data={"csrf_token": csrf_token(client)},
+        files={"backup_file": ("backup.tar.gz", created.content, "application/gzip")},
+    )
+
+    assert "The backup was restored." in restored.text
+    assert hub.scalar("SELECT is_admin FROM users WHERE id = ?", (former,)) == 0
+    assert hub.scalar("SELECT is_admin FROM users WHERE id = ?", (owner,)) == 1
 
 
 @pytest.mark.parametrize(
@@ -504,6 +523,7 @@ def test_quarantine_bundle_is_built_on_the_data_volume(hub: Hub, monkeypatch: py
     with TestClient(hub.create_app()) as client:
         assert not leftover.exists()
         hub.login(client, admin)
+        confirm_admin(hub.settings, client)
         response = client.get("/admin/quarantine/bundle")
 
     assert response.status_code == 200

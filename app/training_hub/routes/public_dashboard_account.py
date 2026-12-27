@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import FastAPI, Form, Request
+from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
@@ -33,15 +33,15 @@ from ..core.data_exports import DataExportError, _build_user_data_export_archive
 from .public_auth_external import remember_browser, start_external_auth
 from .public_utils import (
     ACCOUNT_CONFIRM_COOKIE_NAME,
-    ACCOUNT_CONFIRM_TTL_MINUTES,
     CONFIRMATION_OVER,
     RowId,
+    create_admin_confirmation,
     logger,
     redirect_with_message,
     request_meta as _request_meta,
     same_site_redirect,
-    set_account_confirm_cookie as _set_account_confirm_cookie,
     set_flow_cookie,
+    start_account_confirm_response,
 )
 
 _DATA_EXPORT_COOKIE_NAME = "training_hub_data_export"
@@ -87,7 +87,12 @@ def _account_action_metadata(action: str) -> dict[str, str]:
         "account-delete": {
             "page": "privacy",
             "title": "Delete your account",
-            "description": "Your account is deleted, with every file you uploaded or a linked client sent and every case that only you sent in. There is no undo.",
+            "description": "Your account is deleted completely, with its linked client IDs, every file you uploaded or a linked client sent and every case that only you sent in. There is no undo.",
+        },
+        "admin-confirm": {
+            "page": "security",
+            "title": "Confirm that it is you",
+            "description": "This admin action needs a fresh confirmation. Afterwards you are back on the page and can repeat it. The confirmation lasts 10 minutes.",
         },
     }
     return dict(metadata.get(str(action), {}))
@@ -105,30 +110,6 @@ def _account_action_summary(payload: dict[str, str]) -> str:
     if base_action in {"client-link", "client-unlink"} and values.get("client_id"):
         return f"Client ID: {values['client_id']}"
     return ""
-
-
-def _start_account_confirm_response(
-    settings: TrainingHubSettings,
-    *,
-    user_id: int,
-    page: str,
-    action: str,
-    values: dict[str, str] | None,
-) -> RedirectResponse:
-    flow = _create_auth_flow(
-        settings,
-        user_id=int(user_id),
-        flow_type="account-confirm",
-        payload={
-            "page": str(page or "security"),
-            "action": str(action or ""),
-            "values": dict(values or {}),
-        },
-        ttl_minutes=ACCOUNT_CONFIRM_TTL_MINUTES,
-    )
-    response = RedirectResponse(url="/account/confirm", status_code=303)
-    _set_account_confirm_cookie(response, settings, str(flow["token"]))
-    return response
 
 
 def _load_account_confirm_flow(request: Request, settings: TrainingHubSettings) -> dict:
@@ -176,6 +157,7 @@ def _account_confirm_context(
         "notice": notice,
         "error": error,
         "account_page": _account_action_page(payload),
+        "back_url": str(dict(payload.get("values") or {}).get("back") or f"/account/{_account_action_page(payload)}"),
         "confirm_title": metadata.get("title", "Confirm account action"),
         "confirm_description": metadata.get("description", "Verify this action before it is applied."),
         "confirm_summary": _account_action_summary(payload),
@@ -358,6 +340,30 @@ async def _execute_confirmed_account_action(
             ),
             page=page,
         )
+
+    if action == "admin-confirm":
+        if int(user["is_admin"]) != 1:
+            raise HTTPException(status_code=403, detail="Admin access required.")
+        await run_in_threadpool(
+            _create_audit_log,
+            settings.database_path,
+            actor_user_id=int(user["id"]),
+            action="admin.confirmed",
+            target_type="user",
+            target_id=int(user["id"]),
+            details=f"Confirmed admin actions using {method}.",
+            source_ip=source_ip,
+            user_agent=user_agent,
+        )
+        response = redirect_with_message(str(values["back"]), notice="Confirmed for 10 minutes. Please repeat the action.")
+        await run_in_threadpool(
+            create_admin_confirmation,
+            response,
+            settings,
+            user_id=int(user["id"]),
+            session_id=int(request.state.session_id),
+        )
+        return response
 
     if action == "account-delete":
         delete_result = await run_in_threadpool(_delete_user_account, settings, int(user["id"]))
@@ -712,7 +718,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 action_values=_action_values(client_id=client_id),
             )
         return await run_in_threadpool(
-            _start_account_confirm_response,
+            start_account_confirm_response,
             settings,
             user_id=int(user["id"]),
             page="clients",
@@ -733,7 +739,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
         clients = await run_in_threadpool(_user_linked_client_identities, settings.database_path, int(user["id"]))
         client_id = next((row["normalized_client_id"] for row in clients if row["id"] == client_identity_id), "")
         return await run_in_threadpool(
-            _start_account_confirm_response,
+            start_account_confirm_response,
             settings,
             user_id=int(user["id"]),
             page="clients",
@@ -751,7 +757,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
             return RedirectResponse(url="/login", status_code=303)
         _validate_csrf_token(request, csrf_token)
         return await run_in_threadpool(
-            _start_account_confirm_response,
+            start_account_confirm_response,
             settings,
             user_id=int(user["id"]),
             page="privacy",
@@ -824,7 +830,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 action_values=_action_values(confirmation=confirmation),
             )
         return await run_in_threadpool(
-            _start_account_confirm_response,
+            start_account_confirm_response,
             settings,
             user_id=int(user["id"]),
             page="privacy",
@@ -855,7 +861,7 @@ def register_public_dashboard_account_routes(app: FastAPI, settings: TrainingHub
                 action_values=_action_values(confirmation=confirmation),
             )
         return await run_in_threadpool(
-            _start_account_confirm_response,
+            start_account_confirm_response,
             settings,
             user_id=int(user["id"]),
             page="privacy",

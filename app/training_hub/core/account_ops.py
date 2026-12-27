@@ -265,6 +265,8 @@ def _delete_user_account_rows(connection, settings: TrainingHubSettings, user_id
             "status_code": 400,
         }
 
+    # An upload of a linked client locks the same rows, so none can arrive between the purge and the end.
+    connection.execute("SELECT id FROM client_identities WHERE linked_user_id = ? FOR UPDATE", (user_id,)).fetchall()
     purge_summary = _purge_all_uploads_of_user(connection, user_id)
 
     session_ids = _ids_owned_by_user(connection, "sessions", "user_id", user_id)
@@ -285,9 +287,13 @@ def _delete_user_account_rows(connection, settings: TrainingHubSettings, user_id
     for table in _TABLES_OWNED_BY_USER:
         connection.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
     connection.execute(
-        "UPDATE client_identities SET linked_user_id = NULL, linked_at = NULL WHERE linked_user_id = ?",
+        """
+        UPDATE training_cases SET created_by_client_identity_id = NULL
+        WHERE created_by_client_identity_id IN (SELECT id FROM client_identities WHERE linked_user_id = ?)
+        """,
         (user_id,),
     )
+    connection.execute("DELETE FROM client_identities WHERE linked_user_id = ?", (user_id,))
     connection.execute("UPDATE access_policies SET updated_by_user_id = NULL WHERE updated_by_user_id = ?", (user_id,))
     _hand_over_content_scrub_rules(connection, user_id, admin_ids - {user_id})
     connection.execute("DELETE FROM users WHERE id = ?", (user_id,))

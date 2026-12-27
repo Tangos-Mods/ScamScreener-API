@@ -13,7 +13,7 @@ from app.training_hub.core import content_scrubbing
 from app.training_hub.infra import db as sqlite3
 from app.training_hub.routes import admin_analytics
 
-from tests.training_hub_support import Hub, anonymous_upload, case_payload, csrf_token, encode_cases, hub  # noqa: F401
+from tests.training_hub_support import Hub, anonymous_upload, case_payload, confirm_admin, csrf_token, encode_cases, hub  # noqa: F401
 
 SITES = Path(__file__).resolve().parents[1] / "sites"
 
@@ -104,6 +104,7 @@ def test_admin_actions_log_the_visitor_and_not_the_proxy(hub: Hub) -> None:
     client = TestClient(site.create_app(), client=("172.18.0.5", 50000))
     alice = hub.add_user("alice")
     hub.login(client, hub.add_user("owner", admin=True))
+    confirm_admin(site.settings, client)
 
     client.post(
         f"/admin/users/{alice}/delete",

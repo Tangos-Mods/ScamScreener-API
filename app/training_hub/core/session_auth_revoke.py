@@ -30,19 +30,6 @@ def _revoke_session_by_token(
         connection.commit()
 
 
-def _revoke_all_user_sessions(database_path: Path, user_id: int, reason: str = "security") -> None:
-    with sqlite3.connect(database_path) as connection:
-        connection.execute(
-            """
-            UPDATE sessions
-            SET revoked_at = ?, revoke_reason = ?
-            WHERE user_id = ? AND revoked_at IS NULL
-            """,
-            (_now_utc_iso(), (reason or "").strip()[:100], int(user_id)),
-        )
-        connection.commit()
-
-
 def _revoke_non_admin_sessions(database_path: Path, reason: str) -> int:
     with sqlite3.connect(database_path) as connection:
         cursor = connection.execute(

@@ -3,7 +3,6 @@ from __future__ import annotations
 import html
 import re
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 
@@ -32,10 +31,6 @@ def _settings(tmp_path: Path) -> TrainingHubSettings:
         github_oauth_client_id="github-client",
         github_oauth_client_secret="github-secret",
         github_oauth_allowed_logins=("owner",),
-        authelia_oidc_issuer_url="https://auth.example.com",
-        authelia_oidc_client_id="authelia-client",
-        authelia_oidc_client_secret="authelia-secret",
-        authelia_oidc_allowed_subjects=("authelia-owner",),
         enforce_https=False,
         enable_rate_limit=True,
         enforce_origin_check=False,
@@ -144,7 +139,6 @@ def test_login_page_lists_external_providers(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert "Continue with GitHub" in response.text
-    assert "Continue with Authelia" in response.text
     assert "Register" not in response.text
 
 
@@ -228,36 +222,6 @@ def test_account_security_page_only_shows_external_provider_status(tmp_path: Pat
     assert "Backup codes" not in response.text
 
 
-def test_account_confirm_shows_provider_selection_for_multiple_identities(tmp_path: Path) -> None:
-    settings = _settings(tmp_path)
-    user_id = _create_user(settings, username="owner")
-    _link_identity(
-        settings,
-        user_id=user_id,
-        provider="github",
-        issuer="https://github.com",
-        subject="12345",
-        username="owner",
-    )
-    _link_identity(
-        settings,
-        user_id=user_id,
-        provider="authelia",
-        issuer="https://auth.example.com",
-        subject="authelia-owner",
-        username="owner",
-    )
-    client = TestClient(create_training_hub_app(settings))
-    _login_client(client, settings, user_id=user_id)
-    _set_confirm_flow_cookie(client, settings, user_id=user_id, page="privacy", action="data-purge")
-
-    response = client.get("/account/confirm")
-
-    assert response.status_code == 200
-    assert "Continue with GitHub" in response.text
-    assert "Continue with Authelia" in response.text
-
-
 def test_account_confirm_single_provider_starts_external_reauth(tmp_path: Path, monkeypatch) -> None:
     settings = _settings(tmp_path)
     user_id = _create_user(settings, username="owner")
@@ -286,34 +250,6 @@ def test_account_confirm_single_provider_starts_external_reauth(tmp_path: Path, 
     launch = client.get(_confirm_link(response), follow_redirects=False)
     assert launch.status_code == 200
     assert _next_page(launch) == "https://github.com/login/oauth/authorize?stepup=1&state=x"
-
-
-def test_account_confirm_with_authelia_starts_like_a_sign_in(tmp_path: Path, monkeypatch) -> None:
-    settings = _settings(tmp_path)
-    user_id = _create_user(settings, username="owner")
-    _link_identity(
-        settings,
-        user_id=user_id,
-        provider="authelia",
-        issuer="https://auth.example.com",
-        subject="authelia-owner",
-        username="owner",
-    )
-    client = TestClient(create_training_hub_app(settings))
-    _login_client(client, settings, user_id=user_id)
-    _set_confirm_flow_cookie(client, settings, user_id=user_id, page="privacy", action="data-purge")
-    monkeypatch.setattr(
-        "app.training_hub.core.external_auth._OIDC_DISCOVERY",
-        {settings.authelia_oidc_issuer_url: {"authorization_endpoint": "https://auth.example.com/authorize"}},
-    )
-
-    launch = client.get(_confirm_link(client.get("/account/confirm")), follow_redirects=False)
-
-    assert launch.status_code == 200
-    address = urlsplit(_next_page(launch))
-    assert address.netloc == "auth.example.com"
-    # Told to ask for the password again, Authelia 4.39 asks without end and 4.38 sends people back with an error.
-    assert not {"prompt", "max_age"} & parse_qs(address.query).keys()
 
 
 def test_external_step_up_callback_executes_confirmed_action_for_same_user(tmp_path: Path, monkeypatch) -> None:

@@ -58,7 +58,6 @@ _LOGIN_PAGE_MESSAGES = frozenset(
         "Signed out",
         "The backup was restored. Your account is not in it, so please sign in again.",
         "The sign-in was not completed.",
-        "This Authelia account is not allowed to sign in.",
         "This GitHub account is not allowed to sign in.",
         "This identity is too similar to one that belongs to another account.",
         "This sign-in is no longer valid. Please start again.",
@@ -276,10 +275,11 @@ def register_public_auth_external_routes(app: FastAPI, settings: TrainingHubSett
         if not bool(sign_in.get("ok")):
             return await _refuse(str(sign_in["error"]), f"Refused {label} sign-in: {sign_in['error']}")
 
-        if await run_in_threadpool(_refresh_user, settings.database_path, int(user_id)) is None:
+        user = await run_in_threadpool(_refresh_user, settings.database_path, int(user_id))
+        if user is None:
             return _login_page_error("Account could not be loaded")
         response = same_site_redirect(str(result["redirect_path"]))
-        await run_in_threadpool(_set_session_cookie, response, settings, int(user_id))
+        await run_in_threadpool(_set_session_cookie, response, settings, user)
         await run_in_threadpool(
             _create_audit_log,
             settings.database_path,

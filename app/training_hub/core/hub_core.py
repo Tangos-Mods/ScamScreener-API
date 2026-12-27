@@ -28,7 +28,6 @@ from .session_auth import (
     _current_user_from_request,
     _new_csrf_token,
     _refresh_user,
-    _revoke_all_user_sessions,
     _revoke_other_user_sessions,
     _revoke_session_by_token,
     _revoke_user_session_by_id,

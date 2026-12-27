@@ -2,7 +2,7 @@
 
 This document describes the current production deployment for the repository.
 
-Use this document when you want to deploy the current multi-service stack with external OAuth/OIDC sign-in on a server from scratch.
+Use this document when you want to deploy the current multi-service stack with sign-in through GitHub on a server from scratch.
 
 If you are upgrading an older production installation that already uses the split Docker Compose stack but still relies on the old local sign-in flow, follow [migrate.md](migrate.md) first. That migration keeps the existing Compose topology and persistent volumes, but it changes the production authentication model.
 
@@ -243,23 +243,12 @@ MARKETGUARD_API_DOCS_ENABLED=false
 TRAINING_HUB_API_DOCS_ENABLED=false
 ```
 
-Then configure at least one external provider block.
-
-GitHub OAuth example:
+Then configure the sign-in with GitHub:
 
 ```env
 TRAINING_HUB_GITHUB_OAUTH_CLIENT_ID=YOUR_GITHUB_CLIENT_ID
 TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET=YOUR_GITHUB_CLIENT_SECRET
 TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS=your-github-login
-```
-
-Authelia OIDC example:
-
-```env
-TRAINING_HUB_AUTHELIA_OIDC_ISSUER_URL=https://auth.example.com
-TRAINING_HUB_AUTHELIA_OIDC_CLIENT_ID=YOUR_AUTHELIA_CLIENT_ID
-TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET=YOUR_AUTHELIA_CLIENT_SECRET
-TRAINING_HUB_AUTHELIA_OIDC_ALLOWED_USERNAMES=your-authelia-username
 ```
 
 Optional MarketGuard Redis cache:
@@ -279,8 +268,8 @@ Important notes:
 - `SCAMSCREENER_DB_MANAGED=true` tells the app containers to use the bundled internal MariaDB service
 - the managed MariaDB container generates and persists strong app/root passwords on first boot
 - if `TRAINING_HUB_SECRET_KEY` is omitted, the app generates one in `/app/data/runtime`; for production, set it explicitly
-- at least one external provider must be configured, otherwise the public login flow has no usable sign-in method
-- set `TRAINING_HUB_ADMIN_SUBJECTS` to your account id, for GitHub the number that `https://api.github.com/users/<name>` shows. The hub does not go by the name, because somebody else can take it after a rename
+- the sign-in with GitHub must be configured, otherwise nobody can sign in
+- set `TRAINING_HUB_ADMIN_SUBJECTS` to your GitHub account id, the number that `https://api.github.com/users/<name>` shows. Exactly these accounts are admins, checked at every start and sign-in. The hub does not go by the name, because somebody else can take it after a rename
 - `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS=*` lets everybody with a GitHub account in, once you have switched on "New accounts can be created" under Admin > Users
 - the hub sends no emails, and it stores neither email addresses nor passwords
 - keep `TRAINING_HUB_TRUSTED_PROXIES=127.0.0.1` unless you know you need more; proxies in front of the stack belong into `CADDY_EXTRA_TRUSTED_PROXIES` instead
@@ -304,8 +293,7 @@ This checks:
 - required files exist
 - required production values exist
 - Caddy host and public base URL match
-- GitHub OAuth and Authelia OIDC blocks are complete when enabled
-- at least one external provider is configured
+- the sign-in with GitHub is configured completely
 - the account id of the admin is set
 - MariaDB and Redis settings are coherent for Compose
 - Compose resolves successfully
@@ -392,19 +380,21 @@ Expected:
 After startup:
 
 1. open `https://scamscreener.example.com/hub`
-2. sign in through the configured external provider
+2. sign in with GitHub
 3. verify the user reaches `/dashboard`
 4. verify admin access works for the intended account
-5. open Account > Privacy, press "Get my data" or start another protected action, and verify that the hub asks for the external sign-in again
+5. open Account > Privacy, press "Get my data" or start another protected action, and verify that the hub asks for the confirmation with GitHub
 
-If the account is no admin, either `TRAINING_HUB_ADMIN_SUBJECTS` has another account id, or somebody else is admin already and has to make this account one under Admin > Users.
+If the account is no admin, `TRAINING_HUB_ADMIN_SUBJECTS` has another account id. Correct it and start the hub again.
 
 ## 14) Regular Updates
 
-**Coming from commit `efea843` or older:** the first start deletes email addresses, passwords, passkeys, and the addresses stored with sessions, and there is no way back to them except a database backup. Accounts then only exist through their GitHub or Authelia sign-in. Before the update:
+**Coming from commit `feed119` or older:** the sign-in with Authelia is gone, and `TRAINING_HUB_ADMIN_SUBJECTS` alone decides who is an admin. Before the update, check that it has the GitHub user id of every admin. Everybody else loses the admin role at the first start. Delete the lines `TRAINING_HUB_AUTHELIA_OIDC_*`, which nothing reads any more. Accounts that only have an Authelia sign-in are out of reach afterwards.
+
+**Coming from commit `efea843` or older:** the first start deletes email addresses, passwords, passkeys, and the addresses stored with sessions, and there is no way back to them except a database backup. Accounts then only exist through their GitHub sign-in. Before the update:
 
 - copy `.env.production` to your home directory and make a dump as in section 18. The old release does not start without the lines that you delete below
-- let everybody whose account matters sign in once through GitHub or Authelia. So far the first sign-in found an old account by its email address, afterwards such an account and its uploads are out of reach. This lists the accounts that have not done it:
+- let everybody whose account matters sign in once through GitHub. So far the first sign-in found an old account by its email address, afterwards such an account and its uploads are out of reach. This lists the accounts that have not done it:
 
 ```bash
 docker exec scamscreener-db sh -c 'exec mariadb --user=root --password="$(cat /scamscreener-shared/runtime/mariadb/root-password)" --execute="SELECT id, username, is_admin FROM users WHERE id NOT IN (SELECT user_id FROM external_identities)" scamscreener_hub'
@@ -415,7 +405,6 @@ Then edit `.env.production`:
 - set `TRAINING_HUB_ADMIN_SUBJECTS`, otherwise preflight stops
 - add whoever was only allowed by email address to `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS` or `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_SUBJECTS`
 - delete the lines `TRAINING_HUB_SMTP_*`, `TRAINING_HUB_ADMIN_USERNAMES`, `TRAINING_HUB_ADMIN_EMAILS`, `*_ALLOWED_EMAILS`, `TRAINING_HUB_SESSION_BIND_*`, `TRAINING_HUB_ADMIN_MFA_REQUIRED`, and `TRAINING_HUB_PASSWORD_RESET_*`, which nothing reads any more
-- with Authelia, take `email` out of `TRAINING_HUB_AUTHELIA_OIDC_SCOPES`
 - before you set `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS=*`, switch off "New accounts can be created" under Admin > Users. If somebody switched it on in the old release, everybody gets in right away
 - set `TRAINING_HUB_RETENTION_AUTO_ENABLED=true`, otherwise preflight stops, because the cleanup is what removes old IP addresses
 

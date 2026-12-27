@@ -12,6 +12,7 @@ from starlette.requests import ClientDisconnect
 
 from ...asset_version import asset_version
 from ..config.settings import TrainingHubSettings
+from ..core.auth_flow import _create_auth_flow, _load_auth_flow
 from ..core.common import _format_file_size, _request_client_ip
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,8 @@ CONFIRMATION_OVER = "/account/security?error=" + quote_plus(
 _HUB_CSS = f"/css/hub.css?v={asset_version(Path(__file__).resolve().parents[3])}"
 ACCOUNT_CONFIRM_COOKIE_NAME = "training_hub_account_confirm"
 ACCOUNT_CONFIRM_TTL_MINUTES = 10
+ADMIN_CONFIRM_COOKIE_NAME = "training_hub_admin_confirm"
+ADMIN_CONFIRM_TTL_MINUTES = 10
 
 
 def set_flow_cookie(
@@ -78,6 +81,63 @@ def require_admin(request: Request) -> tuple[Any, RedirectResponse | None]:
     if int(user["is_admin"]) != 1:
         raise HTTPException(status_code=403, detail="Admin access required.")
     return user, None
+
+
+def start_account_confirm_response(
+    settings: TrainingHubSettings,
+    *,
+    user_id: int,
+    page: str,
+    action: str,
+    values: dict[str, str] | None,
+) -> RedirectResponse:
+    flow = _create_auth_flow(
+        settings,
+        user_id=int(user_id),
+        flow_type="account-confirm",
+        payload={
+            "page": str(page or "security"),
+            "action": str(action or ""),
+            "values": dict(values or {}),
+        },
+        ttl_minutes=ACCOUNT_CONFIRM_TTL_MINUTES,
+    )
+    response = RedirectResponse(url="/account/confirm", status_code=303)
+    set_account_confirm_cookie(response, settings, str(flow["token"]))
+    return response
+
+
+def create_admin_confirmation(response: Response, settings: TrainingHubSettings, *, user_id: int, session_id: int) -> None:
+    """Open the sensitive admin actions for some minutes, for this session only."""
+    flow = _create_auth_flow(
+        settings,
+        user_id=user_id,
+        flow_type="admin-confirm",
+        payload={"session_id": session_id},
+        ttl_minutes=ADMIN_CONFIRM_TTL_MINUTES,
+    )
+    set_flow_cookie(response, settings, ADMIN_CONFIRM_COOKIE_NAME, str(flow["token"]), ADMIN_CONFIRM_TTL_MINUTES)
+
+
+def ask_admin_to_confirm(
+    request: Request, settings: TrainingHubSettings, user: dict[str, Any], *, back: str
+) -> RedirectResponse | None:
+    """Return ``None`` if the admin has just confirmed with GitHub, otherwise the way to do it.
+
+    A stolen session is not enough for the actions behind this. ``back`` is the page to repeat the action on.
+    """
+    flow = _load_auth_flow(
+        settings, token=str(request.cookies.get(ADMIN_CONFIRM_COOKIE_NAME, "")), flow_type="admin-confirm"
+    )
+    if (
+        bool(flow["ok"])
+        and int(flow["user_id"]) == int(user["id"])
+        and flow["payload"].get("session_id") == request.state.session_id
+    ):
+        return None
+    return start_account_confirm_response(
+        settings, user_id=int(user["id"]), page="security", action="admin-confirm", values={"back": back}
+    )
 
 
 def request_meta(request: Request, settings: TrainingHubSettings) -> tuple[str, str]:

@@ -72,6 +72,11 @@
             <li><a href="/account/clients">Linked clients<strong>{{ linked_client_identity_count }}</strong>{{ ui.icon("next") }}</a></li>
             <li><a href="/account/privacy">Download or delete your data{{ ui.icon("next") }}</a></li>
         </ul>
+        {% if admin_sign_ins %}
+            <h3>Latest admin sign-ins</h3>
+            {% for row in admin_sign_ins %}<p class="sub">{{ row.created_at|day_time }} UTC, {{ row.username }}</p>{% endfor %}
+            <p class="sub">Was one of them not you? <a href="/account/sessions">End the other sessions</a> and check your GitHub account.</p>
+        {% endif %}
     </section>
 </div>
 {% endblock %}

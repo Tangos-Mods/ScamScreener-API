@@ -49,13 +49,8 @@ def _configured_external_providers(context: compose_ops.ComposeContext) -> list[
     providers: list[str] = []
     github_client_id = compose_ops.read_env_value(context.env_file, "TRAINING_HUB_GITHUB_OAUTH_CLIENT_ID")
     github_client_secret = compose_ops.read_env_value(context.env_file, "TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET")
-    authelia_issuer = compose_ops.read_env_value(context.env_file, "TRAINING_HUB_AUTHELIA_OIDC_ISSUER_URL")
-    authelia_client_id = compose_ops.read_env_value(context.env_file, "TRAINING_HUB_AUTHELIA_OIDC_CLIENT_ID")
-    authelia_client_secret = compose_ops.read_env_value(context.env_file, "TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET")
     if github_client_id and github_client_secret:
         providers.append("GitHub")
-    if authelia_issuer and authelia_client_id and authelia_client_secret:
-        providers.append("Authelia")
     return providers
 
 

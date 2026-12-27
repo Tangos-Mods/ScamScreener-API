@@ -11,7 +11,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 from ..infra import db as sqlite3
-from ..config.settings import SESSION_COOKIE_NAME, TrainingHubSettings
+from ..config.settings import ADMIN_SESSION_TTL_MINUTES, SESSION_COOKIE_NAME, TrainingHubSettings
 from .common import _authorization_bearer_token
 from .session_auth_revoke import _session_token_hash
 
@@ -105,11 +105,14 @@ def _refresh_user(database_path: Path, user_id: int) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
-def _set_session_cookie(response: RedirectResponse, settings: TrainingHubSettings, user_id: int) -> None:
+def _set_session_cookie(response: RedirectResponse, settings: TrainingHubSettings, user: dict[str, Any]) -> None:
+    ttl_minutes = settings.session_ttl_minutes
+    if int(user["is_admin"]) == 1:
+        ttl_minutes = min(ttl_minutes, ADMIN_SESSION_TTL_MINUTES)
     token = _create_session(
         settings.database_path,
-        user_id=user_id,
-        ttl_minutes=settings.session_ttl_minutes,
+        user_id=int(user["id"]),
+        ttl_minutes=ttl_minutes,
         secret_key=settings.secret_key,
     )
     response.set_cookie(
@@ -118,7 +121,7 @@ def _set_session_cookie(response: RedirectResponse, settings: TrainingHubSetting
         httponly=True,
         samesite="strict",
         secure=settings.enforce_https,
-        max_age=settings.session_ttl_minutes * 60,
+        max_age=ttl_minutes * 60,
         path="/",
     )
 

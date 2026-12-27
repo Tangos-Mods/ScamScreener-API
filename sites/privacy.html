@@ -84,7 +84,7 @@
                 <h2 id="retention">Retention windows</h2>
                 <ul>
                     <li>Account: until you or an admin deletes it.</li>
-                    <li>Client IDs: no fixed limit. Deleting your account removes the link to it.</li>
+                    <li>Client IDs: no fixed limit. Deleting your account deletes the linked ones too.</li>
                     <li>Sessions and confirmations: up to {{ ui.amount(retention_sessions_days, "day") }} after they ended.</li>
                     <li>IP addresses and browsers in uploads and the audit log: up to {{ ui.amount(retention_ip_days, "day") }}. The version of the mod stays as long as the upload. The backups this hub writes contain no addresses and browsers, a copy of the whole database can.</li>
                     <li>Audit logs: up to {{ retention_audit_logs_days }} days.</li>
@@ -101,7 +101,7 @@
                 <ul>
                     <li>Login uses the technically necessary session cookie <code>{{ session_cookie_name }}</code>.</li>
                     <li>Forms use the technically necessary CSRF cookie <code>{{ csrf_cookie_name }}</code>.</li>
-                    <li>Signing in, confirming an account action, and downloading your data use the technically necessary cookies <code>training_hub_sign_in</code>, <code>training_hub_account_confirm</code>, and <code>training_hub_data_export</code> for up to 15 minutes.</li>
+                    <li>Signing in, confirming an account action, and downloading your data use the technically necessary cookies <code>training_hub_sign_in</code>, <code>training_hub_account_confirm</code>, <code>training_hub_admin_confirm</code>, and <code>training_hub_data_export</code> for up to 15 minutes.</li>
                     <li>The current application path does not implement advertising or marketing cookies.</li>
                 </ul>
                 <p>These storage mechanisms exist to operate the service securely and to protect it against abuse.</p>
