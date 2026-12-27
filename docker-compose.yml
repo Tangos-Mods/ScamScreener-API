@@ -3,6 +3,7 @@
 x-without-hub-secrets: &without-hub-secrets
   TRAINING_HUB_SECRET_KEY: ""
   TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET: ""
+  TRAINING_HUB_CLOUDFLARE_API_TOKEN: ""
   # Nothing reads it any more, but an env file from an older release may still have it.
   TRAINING_HUB_SMTP_PASSWORD: ""
 

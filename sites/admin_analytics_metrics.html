@@ -121,6 +121,48 @@
     <template id="live-endpoint-row">{{ endpoint_row(dict(endpoint="", agent="", requestsLast10s=0, requestsLast60s=0, requestsToday=0, totalSinceStart=0)) }}</template>
 </section>
 
+{% if cloudflare_configured %}
+<section class="card" aria-labelledby="cloudflare-title">
+    <h2 id="cloudflare-title">Cloudflare</h2>
+    {% if cloudflare %}
+    {% set total = cloudflare.total %}
+    <p class="muted">Everything that visitors asked for in the last 24 hours, also what Cloudflare answered from its cache without this server. From when you opened this page. Cloudflare estimates these numbers from a sample.</p>
+    <dl class="figures figures-explained figures-rows">
+        {{ figure("cloudflare-requests", total.requests|int_grouped, "Requests", "Received by Cloudflare") }}
+        {{ figure("cloudflare-cached", total.cached|int_grouped, "Cache hits", "Answered by Cloudflare") }}
+        {{ figure("cloudflare-hit-rate", "%.2f"|format(total.cached / total.requests * 100 if total.requests else 0), "Cache hit rate", "Share of all requests", "%") }}
+        {{ figure("cloudflare-traffic", total.bytes|file_size, "Traffic", "Sent to visitors") }}
+        {{ figure("cloudflare-cached-traffic", total.cached_bytes|file_size, "Traffic from the cache", "Sent to visitors without this server") }}
+    </dl>
+    <table class="list">
+        <thead>
+        <tr>
+            <th scope="col">Address<span class="narrow-only sub">Agent</span></th>
+            <th scope="col" class="wide-only">Agent</th>
+            <th scope="col" class="num nowrap">Requests<span class="narrow-only sub">Traffic</span></th>
+            <th scope="col" class="num nowrap">Cache hits</th>
+            <th scope="col" class="num nowrap wide-only">Traffic</th>
+        </tr>
+        </thead>
+        <tbody>
+        {% for row in cloudflare.rows %}
+        <tr>
+            <th scope="row">{{ path(row.path) }}<span class="narrow-only sub">{{ row.agent }}</span></th>
+            <td class="wide-only wrap">{{ row.agent }}</td>
+            <td class="num nowrap">{{ row.requests|int_grouped }}<span class="narrow-only sub">{{ row.bytes|file_size }}</span></td>
+            <td class="num">{{ row.cached|int_grouped }}</td>
+            <td class="num wide-only">{{ row.bytes|file_size }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    <p class="list-end">The busiest ones come first, up to 40 rows.</p>
+    {% else %}
+    <p class="empty">Cloudflare did not answer or refused the token. Reload the page in a minute.</p>
+    {% endif %}
+</section>
+{% endif %}
+
 <div class="columns same-height">
     <section class="card" id="server" aria-labelledby="server-title">
         <div class="card-head">
