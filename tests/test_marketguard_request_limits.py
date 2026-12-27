@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.marketguard_api import body_limit, routes
+from app.marketguard_api.agent_names import AgentNames
 from app.marketguard_api.body_limit import BodyLimitMiddleware
 from app.marketguard_api.main import create_marketguard_app
 from app.marketguard_hub.main import create_marketguard_hub_app
@@ -240,3 +241,27 @@ def test_made_up_clients_do_not_fill_the_request_metrics() -> None:
 
     assert len(entries) < 210
     assert {endpoint for endpoint, _agent in entries} == {"/api/v1/bazaar", "/api/unknown"}
+
+
+def test_the_request_metrics_name_the_real_clients() -> None:
+    names = {
+        "MarketGuard/1.4.0": "MarketGuard/1.4.0",
+        "Java-http-client/21.0.7": "Java-http-client/21.0.7",
+        "Wget": "Wget",
+        "Mozilla/5.0 (X11; Linux x86_64)": "Browser (HTTPS)",
+        "Caf\u00e9/1": "Other",
+    }
+    with _api_client() as client:
+        client.app.state.persistent_api_metrics.flush = lambda: True
+        for agent in names:
+            client.get("/api/v1/bazaar", headers={"User-Agent": agent.encode("latin-1")})
+        assert _metric_entries(client) == {("/api/v1/bazaar", name) for name in names.values()}
+
+
+def test_made_up_names_do_not_push_out_the_mod_versions() -> None:
+    agents = AgentNames()
+    names = {agents.bounded(f"Client/{index}") for index in range(1000)}
+    assert len(names) == 201
+    assert agents.bounded("Client/999") == "Other"
+    assert agents.bounded("Client/1") == "Client/1"
+    assert agents.bounded("ScamScreener/2.7.0+26.2") == "2.7.0 26.2"

@@ -3,34 +3,38 @@ from __future__ import annotations
 import re
 import threading
 
+from app.training_hub.http.live_api_metrics import OTHER_ENTRY, classify_agent
+
 _MOD_AGENT_PATTERN = re.compile(r"ScamScreener/([^+\s]+)\+(\S+)", re.IGNORECASE)
 _VERSION_PATTERN = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}")
-_MAX_MOD_AGENTS = 200
+_MAX_AGENTS_PER_KIND = 200
+_OTHER = OTHER_ENTRY[1]
 
 
 class AgentNames:
-    """Bounds which mod versions the request metrics tell apart.
+    """Bounds which clients the request metrics tell apart.
 
-    The metrics keep one counter and one database row per version a client claims
-    to have. Everything but plausible versions, and more than a few hundred of
-    them, is counted without its name.
+    The metrics keep one counter and one database row per name a client gives
+    itself. Implausible mod versions, and everything after the first few hundred
+    names, is counted as "Other". Mod versions have a limit of their own, so
+    that made-up names of other clients cannot push them out.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._known: set[str] = set()
+        self._mods: set[str] = set()
+        self._others: set[str] = set()
 
     def bounded(self, user_agent: str) -> str:
         match = _MOD_AGENT_PATTERN.match(user_agent.strip())
-        if match is None:
-            # Every other client falls into one of a few fixed groups.
-            return user_agent
-        if not all(_VERSION_PATTERN.fullmatch(version) for version in match.groups()):
-            return "unrecognised"
-        name = match.group(0).lower()
+        if match is not None and not all(_VERSION_PATTERN.fullmatch(version) for version in match.groups()):
+            return _OTHER
+        agent = classify_agent(user_agent)
+        known = self._others if match is None else self._mods
+        name = agent.lower()
         with self._lock:
-            if name not in self._known:
-                if len(self._known) >= _MAX_MOD_AGENTS:
-                    return "unrecognised"
-                self._known.add(name)
-        return user_agent
+            if name not in known:
+                if len(known) >= _MAX_AGENTS_PER_KIND:
+                    return _OTHER
+                known.add(name)
+        return agent
