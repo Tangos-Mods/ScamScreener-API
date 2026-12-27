@@ -14,7 +14,7 @@ from ..infra import db as sqlite3
 from ..config.settings import TrainingHubSettings
 from .account_ops import _delete_paths, _delete_upload_rows, _unreferenced_bundle_paths
 from .admin_ops import _clear_restored_case_content, _insert_audit_log
-from .common import _now_utc_iso, _parse_utc_iso
+from .common import MOD_USER_AGENT_RE, _now_utc_iso, _parse_utc_iso
 from .stored_files import _delete_orphaned_payload_files, _delete_unreferenced_payload_files
 
 logger = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 _PROCESS_STARTED_AT = datetime.now(timezone.utc)
 _UPLOAD_BATCH_SIZE = 200
 _ADDRESS_COLUMNS = {
-    "uploads": ("source_ip", "user_agent"),
+    "uploads": ("source_ip",),
     "upload_quarantine_files": ("source_ip",),
     "audit_logs": ("source_ip", "user_agent"),
 }
@@ -261,6 +261,11 @@ def _clear_old_addresses(connection, cutoff: datetime) -> int:
             f"UPDATE {table} SET {assignments} WHERE created_at < ? AND ({filled})", (cutoff_iso,)
         )
         cleared += int(cursor.rowcount or 0)
+    uploads = connection.execute(
+        "SELECT id, user_agent FROM uploads WHERE created_at < ? AND user_agent <> ''", (cutoff_iso,)
+    ).fetchall()
+    browsers = [(int(row["id"]),) for row in uploads if MOD_USER_AGENT_RE.fullmatch(row["user_agent"]) is None]
+    connection.executemany("UPDATE uploads SET user_agent = '' WHERE id = ?", browsers)
     return cleared
 
 

@@ -323,7 +323,7 @@ def test_update_rejects_running_legacy_local_auth_stack(tmp_path: Path, monkeypa
     monkeypatch.setattr(compose_ops, "detect_running_auth_mode", lambda _context: "local")
     monkeypatch.setattr(compose_ops, "read_deployment_auth_marker", lambda _context: "")
 
-    with pytest.raises(RuntimeError, match="scripts/migrate.py"):
+    with pytest.raises(RuntimeError, match="migrate.md"):
         update_module.run_update(
             context,
             argparse.Namespace(skip_preflight=False, skip_pull=False, health_timeout=90, log_tail_lines=40),
@@ -447,6 +447,7 @@ def test_containers_only_get_the_secrets_they_use() -> None:
         "TRAINING_HUB_SECRET_KEY",
         "TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET",
         "TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET",
+        "TRAINING_HUB_SMTP_PASSWORD",
     }
     secrets = hub_secrets | {
         "MARKETGUARD_HYPIXEL_API_KEY",

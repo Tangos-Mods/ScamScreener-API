@@ -32,7 +32,7 @@ from typing import IO, Any
 
 from ..config.settings import TrainingHubSettings
 from ..infra import db as sqlite3
-from .common import _now_utc_iso
+from .common import MOD_USER_AGENT_RE, _now_utc_iso
 from .storage_migrations import _DROPPED_TABLES, _allow_repeated_client_uploads, _clear_unneeded_personal_data
 from .stored_files import _FILES_LOCK
 
@@ -319,7 +319,7 @@ def _export_tables(
 
 def _clear_addresses(row: dict[str, Any]) -> None:
     for column in _ADDRESS_COLUMNS:
-        if column in row:
+        if column in row and MOD_USER_AGENT_RE.fullmatch(str(row[column])) is None:
             row[column] = ""
 
 

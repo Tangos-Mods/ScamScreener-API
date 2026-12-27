@@ -24,7 +24,13 @@ LONG_AGO = "2001-01-01T00:00:00Z"
 NOW_ISH = "2099-01-01T00:00:00Z"
 
 
-def _upload(hub: Hub, *cases: dict, user_id: int | None = None, client_id: str | None = None) -> dict:
+def _upload(
+    hub: Hub,
+    *cases: dict,
+    user_id: int | None = None,
+    client_id: str | None = None,
+    user_agent: str = "ScamScreener/2.3.0+1.21.5",
+) -> dict:
     return _accept_training_upload(
         hub.settings,
         user_id=user_id,
@@ -32,8 +38,12 @@ def _upload(hub: Hub, *cases: dict, user_id: int | None = None, client_id: str |
         payload=encode_cases(*cases),
         original_name="training-cases-v2.jsonl",
         source_ip="203.0.113.7",
-        user_agent="ScamScreener/2.3.0+1.21.5",
+        user_agent=user_agent,
     )
+
+
+def _days_ago(days: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat().replace("+00:00", "Z")
 
 
 def _age_upload(hub: Hub, upload_id: int) -> None:
@@ -125,15 +135,13 @@ def test_retention_removes_finished_login_states_and_sessions(hub: Hub) -> None:
 
 
 def test_retention_forgets_addresses_after_a_week_and_keeps_the_rest(hub: Hub) -> None:
-    def _days_ago(days: float) -> str:
-        return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat().replace("+00:00", "Z")
-
     _create_content_scrub_rule(
         hub.settings.database_path, actor_user_id=hub.add_user("owner", admin=True), pattern_text="secret", match_mode="contains", use_regex=False
     )
     tables = ("uploads", "upload_quarantine_files", "audit_logs")
     for index, age in enumerate((7.1, 6.9)):
-        _upload(hub, case_payload(f"case-{index}", f"secret {index}"), case_payload(f"open-{index}"), client_id=f"client-{index}")
+        cases = case_payload(f"case-{index}", f"secret {index}"), case_payload(f"open-{index}")
+        _upload(hub, *cases, client_id=f"client-{index}", user_agent="Firefox")
         hub.execute(
             "INSERT INTO audit_logs (created_at, action, details, source_ip, user_agent) VALUES (?, 'a', '', '203.0.113.7', 'Firefox')",
             (_days_ago(age),),
@@ -151,6 +159,27 @@ def test_retention_forgets_addresses_after_a_week_and_keeps_the_rest(hub: Hub) -
         assert not any(row["source_ip"] or row.get("user_agent") for row in old), table
         assert rows[-1]["source_ip"] == "203.0.113.7" and rows[-1].get("user_agent", "none stored"), table
     assert _run_retention_cleanup(hub.settings)["ip_addresses"] == 0
+
+
+@pytest.mark.parametrize(
+    ("user_agent", "kept"),
+    [
+        ("ScamScreener/2.7.0+26.3", True),
+        ("ScamScreener/28.0-beta.1+26.4-rc-1", True),
+        ("ScamScreener/2.7.0+26.3 on my laptop", False),
+        ("ScamScreener/alice+home", False),
+        ("Mozilla/5.0 (X11; Linux x86_64)", False),
+    ],
+)
+def test_retention_keeps_the_mod_version_of_an_upload(hub: Hub, user_agent: str, kept: bool) -> None:
+    _upload(hub, case_payload("case-1"), client_id="client-1", user_agent=user_agent)
+    hub.execute("UPDATE uploads SET created_at = ?", (_days_ago(8),))
+
+    _run_retention_cleanup(hub.settings)
+
+    assert hub.rows("SELECT source_ip, user_agent FROM uploads") == [
+        {"source_ip": "", "user_agent": user_agent if kept else ""}
+    ]
 
 
 def test_retention_removes_training_bundles_and_interrupted_backup_folders(hub: Hub) -> None:

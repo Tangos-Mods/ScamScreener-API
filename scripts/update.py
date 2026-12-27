@@ -77,7 +77,7 @@ def _assert_not_running_legacy_local_auth_stack(context: compose_ops.ComposeCont
     if auth_mode == "local":
         raise RuntimeError(
             "The running stack still exposes legacy local sign-in routes. "
-            "Run python3 scripts/migrate.py for the one-time OAuth/OIDC cutover."
+            "Follow migrate.md for the one-time OAuth/OIDC cutover."
         )
 
 

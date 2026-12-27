@@ -26,7 +26,7 @@ That script:
 - stops the old stack without deleting volumes
 - starts the new release through the normal `update.py` path
 
-Use the manual steps below to understand or audit the process. In normal operation, fetch the new release as in step 9, update `.env.production`, and run:
+Use the manual steps below to understand or audit the process. In normal operation, fetch commit `efea843` as in step 9, update `.env.production`, and run:
 
 ```bash
 python3 scripts/migrate.py
@@ -54,7 +54,7 @@ In normal cases you do not restore into a fresh empty stack. You update the exis
 
 ## Critical Compatibility Rule
 
-**Do this migration with commit `41d9b5a`, not with a newer release.** Newer releases delete all email addresses at their first start and no longer link old local accounts. Update to them as in section 14 of [DEPLOY.md](DEPLOY.md) once every account that matters has signed in through its provider. They need `TRAINING_HUB_ADMIN_SUBJECTS` instead of the admin names and emails below.
+**Do this migration with commit `efea843`, not with a newer release.** Newer releases delete all email addresses at their first start and no longer link old local accounts. Update to them as in section 14 of [DEPLOY.md](DEPLOY.md) once every account that matters has signed in through its provider. They need `TRAINING_HUB_ADMIN_SUBJECTS` instead of the admin names and emails below.
 
 Existing local users will only map cleanly to the new external sign-in flow if their old account email addresses match the verified email returned by the external provider.
 
@@ -289,7 +289,7 @@ Do not delete any volumes.
 ## 9) Fetch The New Release
 
 ```bash
-cd /srv/scamscreener && git pull --ff-only origin main
+cd /srv/scamscreener && git fetch origin && git checkout efea843
 ```
 
 If git refuses, see section 14 of [DEPLOY.md](DEPLOY.md). It also shows how to turn uploaded files into a clone, which is needed once.

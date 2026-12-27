@@ -51,6 +51,7 @@ def test_export_contains_everything_about_the_account(hub: Hub) -> None:
     assert document["warnings"] == []
     assert document["account"].keys() == {"id", "createdAt", "username", "isAdmin"}
     assert document["externalIdentities"][0]["subject"] == "subject-alice"
+    assert {(entry["sourceIp"], entry["userAgent"]) for entry in document["uploads"]} == {("192.0.2.1", "test")}
     created = [case["caseId"] for case in document["trainingCasesCreatedByAccount"]]
     assert sorted(created) == sorted([case["caseId"] for case in cases] + ["clean"])
     assert document["counts"]["createdCases"] == document["counts"]["sourcedCases"] == len(cases) + 1

@@ -56,7 +56,7 @@
         <p class="muted">No active session found.</p>
     {% endif %}
     {% if others %}<p class="list-end">
-        Every sign-in is a session of its own. This hub does not store the device or its address.
+        Every sign-in is a session of its own. This list does not show the device or its address.
         {% if sessions|length >= 20 %}These are the 20 newest, “Sign out everywhere else” ends the older ones too.{% endif %}
         You did not sign in at one of these times? Sign that session out, then check your {{ linked_external_identities|map(attribute="provider_label")|unique|join(" and ") or "provider" }} account.
     </p>{% endif %}

@@ -54,6 +54,7 @@ def _build_user_data_export_archive(settings: TrainingHubSettings, user_id: int)
                 up.status,
                 up.duplicate_of_upload_id,
                 up.source_ip,
+                up.user_agent,
                 ci.normalized_client_id
             FROM uploads up
             LEFT JOIN client_identities ci ON ci.id = up.client_identity_id
@@ -195,6 +196,7 @@ def _build_user_data_export_archive(settings: TrainingHubSettings, user_id: int)
                 "status": str(row["status"]),
                 "duplicateOfUploadId": int(row["duplicate_of_upload_id"]) if row["duplicate_of_upload_id"] is not None else None,
                 "sourceIp": str(row["source_ip"] or ""),
+                "userAgent": str(row["user_agent"] or ""),
                 "linkedClientId": str(row["normalized_client_id"] or ""),
                 "serverPathRedacted": True,
             }

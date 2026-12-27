@@ -401,11 +401,22 @@ If the account is no admin, either `TRAINING_HUB_ADMIN_SUBJECTS` has another acc
 
 ## 14) Regular Updates
 
-**Coming from commit `41d9b5a` or older:** the first start deletes email addresses, passwords, passkeys, and the addresses stored with sessions, and there is no way back to them except a database backup. Accounts then only exist through their GitHub or Authelia sign-in. Before the update, edit `.env.production`:
+**Coming from commit `efea843` or older:** the first start deletes email addresses, passwords, passkeys, and the addresses stored with sessions, and there is no way back to them except a database backup. Accounts then only exist through their GitHub or Authelia sign-in. Before the update:
+
+- copy `.env.production` to your home directory and make a dump as in section 18. The old release does not start without the lines that you delete below
+- let everybody whose account matters sign in once through GitHub or Authelia. So far the first sign-in found an old account by its email address, afterwards such an account and its uploads are out of reach. This lists the accounts that have not done it:
+
+```bash
+docker exec scamscreener-db sh -c 'exec mariadb --user=root --password="$(cat /scamscreener-shared/runtime/mariadb/root-password)" --execute="SELECT id, username, is_admin FROM users WHERE id NOT IN (SELECT user_id FROM external_identities)" scamscreener_hub'
+```
+
+Then edit `.env.production`:
 
 - set `TRAINING_HUB_ADMIN_SUBJECTS`, otherwise preflight stops
 - add whoever was only allowed by email address to `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS` or `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_SUBJECTS`
 - delete the lines `TRAINING_HUB_SMTP_*`, `TRAINING_HUB_ADMIN_USERNAMES`, `TRAINING_HUB_ADMIN_EMAILS`, `*_ALLOWED_EMAILS`, `TRAINING_HUB_SESSION_BIND_*`, `TRAINING_HUB_ADMIN_MFA_REQUIRED`, and `TRAINING_HUB_PASSWORD_RESET_*`, which nothing reads any more
+- with Authelia, take `email` out of `TRAINING_HUB_AUTHELIA_OIDC_SCOPES`
+- before you set `TRAINING_HUB_GITHUB_OAUTH_ALLOWED_LOGINS=*`, switch off "New accounts can be created" under Admin > Users. If somebody switched it on in the old release, everybody gets in right away
 - set `TRAINING_HUB_RETENTION_AUTO_ENABLED=true`, otherwise preflight stops, because the cleanup is what removes old IP addresses
 
 `update.py` rebuilds and restarts whatever is checked out; it does not fetch new commits (its `--pull` only refreshes the base image of the app). Keep `.env.production`, then run the commands below. They first print the release that is running. Note it, so that you can go back to it; a second run already prints the new one. They only rebuild if the new release could be pulled:
@@ -504,7 +515,7 @@ The dump works while the stack is running:
 )
 ```
 
-Such a dump also has the IP addresses and browsers of the last days, and one from commit `41d9b5a` or older has email addresses and password hashes too. Delete a dump as soon as you no longer need it, at the latest after the 30 days that the privacy page names for backups.
+Such a dump also has the IP addresses and browsers of the last days, and one from commit `efea843` or older has email addresses and password hashes too. Delete a dump as soon as you no longer need it, at the latest after the 30 days that the privacy page names for backups.
 
 Keep the parentheses. They end the `umask` together with the dump; `git pull` would otherwise write a `Caddyfile` that Caddy cannot read.
 

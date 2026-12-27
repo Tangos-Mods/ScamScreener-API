@@ -693,12 +693,13 @@ def test_regex_and_plain_rules_are_counted_together(hub: Hub) -> None:
         case_payload("both", "secret discord.gg/abc discord.gg/def"),
         case_payload("none", "häää \ud83d\ude00 \ud800"),
         case_payload("plain", "secret secret"),
+        case_payload("regex", "discord.gg/abc"),
     ]
     assert _accept(hub, "client-1", encode_cases(*cases)) == "accepted"
 
-    assert [row["match_count"] for row in hub.rows("SELECT match_count FROM content_scrub_rules ORDER BY id")] == [2, 3]
-    assert hub.scalar("SELECT case_id FROM training_cases") == "none"
-    assert "Quarantined 2 cases after 5 rule matches across 2 fields using 2 rules." in hub.scalar(
+    assert [row["match_count"] for row in hub.rows("SELECT match_count FROM content_scrub_rules ORDER BY id")] == [3, 3]
+    assert [row["case_id"] for row in hub.rows("SELECT case_id FROM training_cases")] == ["none"]
+    assert "Quarantined 3 cases after 6 rule matches across 3 fields using 2 rules." in hub.scalar(
         "SELECT details FROM audit_logs WHERE action = 'upload.accepted'"
     )
 

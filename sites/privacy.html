@@ -58,7 +58,8 @@
                     <li>Account: the number and name of your {{ sign_in_providers }} account, your name and role on this hub, and when the account was created. This hub does not ask for your email address and stores no password.</li>
                     <li>Sessions: a hashed sign-in key, when you signed in, and when the session ends. Neither your IP address nor your browser is stored with it.</li>
                     <li>Clients: the client ID of the mod, when it was first and last used, and the account you linked it to.</li>
-                    <li>Uploads: the uploaded file with its training cases, its name, the time, the client ID of the mod if it came from there, and the IP address and browser or mod version it was sent from.</li>
+                    <li>Uploads: the uploaded file, its name, the time, the client ID of the mod if it came from there, and the IP address and browser or mod version it was sent from.</li>
+                    <li>Cases: the chat messages from the uploaded files with their labels, and the account or client that sent them first.</li>
                     <li>Audit log: sign-ins, refused sign-ins, changes to accounts, uploads and downloads, with the time, the IP address and the browser.</li>
                     <li>Rate limits: counters for each account or IP address.</li>
                 </ul>
@@ -85,9 +86,10 @@
                     <li>Account: until you or an admin deletes it.</li>
                     <li>Client IDs: no fixed limit. Deleting your account removes the link to it.</li>
                     <li>Sessions and confirmations: up to {{ ui.amount(retention_sessions_days, "day") }} after they ended.</li>
-                    <li>IP addresses and browsers in uploads and the audit log: up to {{ ui.amount(retention_ip_days, "day") }}. The backups this hub writes contain none, a copy of the whole database can.</li>
+                    <li>IP addresses and browsers in uploads and the audit log: up to {{ ui.amount(retention_ip_days, "day") }}. The version of the mod stays as long as the upload. The backups this hub writes contain no addresses and browsers, a copy of the whole database can.</li>
                     <li>Audit logs: up to {{ retention_audit_logs_days }} days.</li>
                     <li>Uploads: up to {{ retention_uploads_days }} days.</li>
+                    <li>Cases: no fixed limit, they stay when the upload is gone. You can delete them under Privacy in your account.</li>
                     <li>Bundles: up to {{ retention_bundles_days }} days.</li>
                     <li>Backups: up to {{ retention_backups_days }} days.</li>
                     <li>Rate-limit data: up to {{ retention_rate_limit_days }} days.</li>

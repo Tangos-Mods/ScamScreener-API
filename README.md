@@ -199,7 +199,7 @@ The production topology is Compose-first. Running a single `docker run` containe
 - `TRAINING_HUB_MAX_UPLOAD_BYTES_PER_DAY_PER_IP` default `104857600`
 - `TRAINING_HUB_GLOBAL_UPLOAD_STORAGE_CAP_BYTES` default `5368709120`; uploads also stop while less than 1 GiB of the disk is free
 - `TRAINING_HUB_RETENTION_SESSIONS_DAYS` default `1`, for ended sessions, confirmations, and unfinished sign-ins
-- `TRAINING_HUB_RETENTION_IP_DAYS` default `7`, for the IP address and browser in uploads and audit log entries
+- `TRAINING_HUB_RETENTION_IP_DAYS` default `7`, for the IP address and browser in uploads and audit log entries; the mod version stays as long as the upload
 - `TRAINING_HUB_RETENTION_AUDIT_LOGS_DAYS` default `180`
 - `TRAINING_HUB_RETENTION_UPLOADS_DAYS` default `365`
 - `TRAINING_HUB_RETENTION_BUNDLES_DAYS` default `365`
@@ -256,7 +256,8 @@ Production-mode startup checks (`TRAINING_HUB_ENV=production`) enforce:
 - explicit `TRAINING_HUB_ALLOWED_HOSTS` (no wildcard)
 - MariaDB selected by default unless `TRAINING_HUB_DB_DRIVER` is explicitly overridden
 - MariaDB TLS enabled for external MariaDB connections unless the managed internal compose database is used
-- at least one external sign-in provider must be configured
+
+`scripts/preflight.sh` also wants at least one external sign-in provider. Without one the hub starts, but nobody can sign in.
 
 Admin trigger creates a training bundle and records the run as `prepared`.
 
