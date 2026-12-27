@@ -140,7 +140,7 @@ Operational helpers for this path:
 
 - `python scripts/update.py` runs preflight, rebuilds the image, restarts the stack, waits for app health, and marks the deployment as OAuth-ready
 - `python scripts/update.py --skip-pull` skips upstream base-image pulls during rebuild
-- `python scripts/migrate.py` creates repo/volume backups, stops the legacy local-login split stack without deleting volumes, and then starts the OAuth/OIDC release in place
+- `python scripts/migrate.py` creates repo/volume backups, stops the legacy local-login split stack without deleting volumes, and then starts the OAuth release in place
 - `python scripts/reset.py` asks for confirmation and then deletes the full compose deployment state for a clean restart
 - `python scripts/reset.py --yes --prune-images` also removes the locally built app image
 

@@ -372,7 +372,7 @@ def test_update_allows_runtime_probe_mismatch_when_external_marker_exists(
 
     assert result == 0
     captured = capsys.readouterr()
-    assert "deployment marker says OAuth/OIDC is already active" in captured.err
+    assert "deployment marker says OAuth is already active" in captured.err
 
 
 def test_caddyfile_routes_marketguard_hub() -> None:
@@ -446,7 +446,6 @@ def test_containers_only_get_the_secrets_they_use() -> None:
     hub_secrets = {
         "TRAINING_HUB_SECRET_KEY",
         "TRAINING_HUB_GITHUB_OAUTH_CLIENT_SECRET",
-        "TRAINING_HUB_AUTHELIA_OIDC_CLIENT_SECRET",
         "TRAINING_HUB_SMTP_PASSWORD",
     }
     secrets = hub_secrets | {

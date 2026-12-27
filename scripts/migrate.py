@@ -20,7 +20,7 @@ _BACKUP_ARCHIVES = {
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Backup and cut over an existing split Compose deployment from local sign-in to OAuth/OIDC.",
+        description="Backup and cut over an existing split Compose deployment from local sign-in to OAuth.",
     )
     parser.add_argument(
         "--skip-preflight",
@@ -65,14 +65,14 @@ def _preflight_script(context: compose_ops.ComposeContext) -> Path:
 def _assert_migration_candidate(context: compose_ops.ComposeContext) -> tuple[str, str]:
     if not compose_ops.deployment_state_exists(context):
         raise RuntimeError(
-            "No existing deployment state was detected. Use python3 scripts/update.py for a fresh OAuth/OIDC deploy."
+            "No existing deployment state was detected. Use python3 scripts/update.py for a fresh OAuth deploy."
         )
 
     auth_mode = compose_ops.detect_running_auth_mode(context)
     marker_mode = compose_ops.read_deployment_auth_marker(context).strip().lower()
     if marker_mode == "external" or auth_mode == "external":
         raise RuntimeError(
-            "The existing deployment already looks like an OAuth/OIDC stack. Use python3 scripts/update.py instead."
+            "The existing deployment already looks like an OAuth stack. Use python3 scripts/update.py instead."
         )
     return auth_mode, marker_mode
 

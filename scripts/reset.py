@@ -35,7 +35,7 @@ def _confirm_reset(skip_prompt: bool, *, input_fn=input, stderr=sys.stderr) -> b
     print(
         "This will stop the production stack and delete all persistent ScamScreener data, including "
         "accounts, uploads, bundles, generated app and database secrets, MarketGuard history, MariaDB data, "
-        "rate-limit state, and Caddy certificate/config volumes. Do not use this command for OAuth/OIDC migration "
+        "rate-limit state, and Caddy certificate/config volumes. Do not use this command for OAuth migration "
         "cutovers.",
         file=stderr,
     )

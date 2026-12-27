@@ -389,7 +389,7 @@ If the account is no admin, `TRAINING_HUB_ADMIN_SUBJECTS` has another account id
 
 ## 14) Regular Updates
 
-**Coming from commit `feed119` or older:** the sign-in with Authelia is gone, and `TRAINING_HUB_ADMIN_SUBJECTS` alone decides who is an admin. Before the update, check that it has the GitHub user id of every admin. Everybody else loses the admin role at the first start. Delete the lines `TRAINING_HUB_AUTHELIA_OIDC_*`, which nothing reads any more. Accounts that only have an Authelia sign-in are out of reach afterwards.
+**Coming from commit `feed119` or older:** `TRAINING_HUB_ADMIN_SUBJECTS` alone decides who is an admin. Before the update, check that it has the GitHub user id of every admin. Everybody else loses the admin role at the first start.
 
 **Coming from commit `efea843` or older:** the first start deletes email addresses, passwords, passkeys, and the addresses stored with sessions, and there is no way back to them except a database backup. Accounts then only exist through their GitHub sign-in. Before the update:
 

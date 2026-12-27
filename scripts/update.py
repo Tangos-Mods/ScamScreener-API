@@ -64,7 +64,7 @@ def _assert_not_running_legacy_local_auth_stack(context: compose_ops.ComposeCont
     if marker_mode == "external":
         if auth_mode == "local":
             print(
-                "Warning: deployment marker says OAuth/OIDC is already active, "
+                "Warning: deployment marker says OAuth is already active, "
                 "but the runtime route probe still looks like legacy local auth. Continuing update.",
                 file=sys.stderr,
             )
@@ -72,7 +72,7 @@ def _assert_not_running_legacy_local_auth_stack(context: compose_ops.ComposeCont
     if auth_mode == "local":
         raise RuntimeError(
             "The running stack still exposes legacy local sign-in routes. "
-            "Follow migrate.md for the one-time OAuth/OIDC cutover."
+            "Follow migrate.md for the one-time OAuth cutover."
         )
 
 

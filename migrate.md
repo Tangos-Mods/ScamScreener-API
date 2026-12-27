@@ -1,9 +1,9 @@
-# Migration To The OAuth/OIDC Production Stack
+# Migration To The OAuth Production Stack
 
 This guide describes the real migration path for this repository:
 
 - old production: already the split Docker Compose stack with `scamscreener-hub`, `scamscreener-api`, `marketguard-hub`, `scamscreener-db`, `caddy`, and optional Redis
-- new production: the same split Docker Compose topology, but with external OAuth/OIDC sign-in as the production entrypoint
+- new production: the same split Docker Compose topology, but with external OAuth sign-in as the production entrypoint
 
 This is not a topology migration from single-container to multi-container.
 
@@ -22,7 +22,7 @@ That script:
 
 - creates a repo snapshot
 - archives the detected Compose volumes
-- runs the hardened OAuth/OIDC preflight
+- runs the hardened OAuth preflight
 - stops the old stack without deleting volumes
 - starts the new release through the normal `update.py` path
 
@@ -296,7 +296,7 @@ If you changed files while the old stack was still running, rerun preflight once
 bash scripts/preflight.sh
 ```
 
-## 10) Start The New OAuth/OIDC Release In Place
+## 10) Start The New OAuth Release In Place
 
 Preferred command:
 
